@@ -1,0 +1,9 @@
+# A front door with a lamp beside it, built-in parts placed by contact, with light and a camera.
+use "parts"
+let wall = box(2.4m, 2.6m, 15cm) - (box(90cm, 2.05m, 30cm) |> move(0m, -28cm, 0m)) |> move(0m, 1.3m, 0m)
+let step = box(1.4m, 12cm, 50cm) |> move(0m, -6cm, 25cm)
+let way = door(90cm, 2.05m) |> move(0m, 0m, 2cm)
+let lamp = place(wall_lamp(), on: wall, at: spot(wall, 0.84, 0.68, 1), facing: "front")
+let number = place(box(18cm, 12cm, 1cm) |> bevel(2mm, 1) |> paint("#1f3b57"), on: wall, at: spot(wall, 0.14, 0.6, 1), facing: "front", by: "back")
+show (wall |> paint("#d9cdb8", 0.9)) + (step |> paint("#8d8a84", 0.9)) + way + lamp + number
+show camera(from: [1.5m, 1.6m, 4m], to: [0m, 1.2m, 0m], angle: 40deg, name: "street")

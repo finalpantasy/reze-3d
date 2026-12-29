@@ -1,0 +1,56 @@
+# Fir pass. A full-length road with shoulders, reflectors, and trees rooted on the actual hills.
+let cells = 48
+let seed = 5
+let land = terrain(30m, 10m, 26m, seed: seed, cells: cells, pad: [9m, 0m, 26m], falloff: 3m, grass: "#8fae58", soil: "#79513b")
+show land
+show box(8m, 9cm, 26m) |> move(y: 4.5cm) |> paint("#383d44", 0.88)
+let edge = box(11cm, 6mm, 26m) |> move(3.65m, 93mm, 0m) |> mirror("x")
+let dash = for i in 0..7: box(15cm, 6mm, 1.8m) |> move(0m, 93mm, (i - 3)*3.7m)
+show edge |> paint("#f1ecdc")
+show dash |> paint("#ffbc40")
+
+fn fir(h, i) = {
+  let trunk = cylinder(h*0.033, h*0.42, 7) |> move(y: -0.24m) |> paint("#663d2c", 0.88)
+  let low = lathe(8, 0m,h*0.16, h*0.22,h*0.2, h*0.11,h*0.43, 0m,h*0.58)
+  let mid = lathe(8, 0m,h*0.31, h*0.18,h*0.36, h*0.08,h*0.61, 0m,h*0.76)
+  let high = lathe(7, 0m,h*0.5, h*0.135,h*0.55, h*0.058,h*0.78, 0m,h)
+  trunk + (low |> paint("#193f36")) + (mid |> rotate_y(19deg) |> paint("#245941"))
+    + (high |> paint(if i%2 == 0 then "#448154" else "#38704a"))
+}
+fn row(side, first, i) = {
+  let n = first + i
+  let tx = side*(6.6m + rand(n + 1)*7.3m)
+  let tz = (i - 5.5)*2m + rand(n + 101)*1.8m
+  let root = on(land, "down", from: [tx, 10m, tz])
+  fir(2.8m + rand(n + 200)*3.2m, n) |> rotate_y(n*51deg) |> move(root)
+}
+show for i in 0..11: row(1, 10, i) + row(-1, 30, i)
+# Keep the small rocks in the rough strip outside the rail.
+fn scatter_rock(i, side) = {
+  let x0 = side*(5.2m + 7m*rand(i + 61))
+  let z0 = 22m*rand(i + 42) - 11m
+  let p = on(land, "down", from: [x0, 10m, z0])
+  let r = 21cm + 55cm*rand(i + 75)
+  let stone = lathe(6, 0m,-r*0.5, r*0.88,-r*0.32, r,0m, r*0.64,r*0.67, 0m,r*0.73)
+  stone |> scale(1.26, 0.9, 0.8) |> rotate_z((rand(i + 28) - 0.5)*39deg) |> rotate_y(63deg*i)
+    |> move(p) |> paint(if i%2 == 1 then "#7c7963" else "#998d7e")
+}
+show for i in 0..15: scatter_rock(i, 1) + scatter_rock(i + 15, -1)
+
+let posts = for i in 0..7: box(14cm, 78cm, 14cm) |> move(4.17m, 39cm, (i - 3)*3.7m)
+let rail = box(8cm, 18cm, 22.7m) |> move(4.07m, 65cm, 0m)
+show (posts + rail |> mirror("x")) |> paint("#c2ccd2", 0.4, 0.65)
+let studs = for i in 0..7: box(6cm, 11cm, 19cm) |> move(4.02m, 65cm, (i - 3)*3.7m)
+show studs |> mirror("x") |> paint("#ffb035")
+
+# A pair of yellow bend warnings, facing approaching traffic.
+let pole = box(12cm, 2.5m, 12cm) |> move(y: 1.25m) |> paint("#788283", 0.55, 0.6)
+let rim = box(92cm, 92cm, 4cm) |> rotate_z(45deg) |> move(0m, 2.2m, 7cm) |> paint("#26292c")
+let face = box(84cm, 84cm, 3cm) |> rotate_z(45deg) |> move(0m, 2.2m, 10cm) |> paint("#ffbc21")
+let turn = prism(14mm,0m, -14cm,-29cm,0m, -14cm,1cm,5cm, 4cm,1cm,0m, 4cm,14cm,0m, -4cm,14cm,0m,
+  10cm,32cm,0m, 24cm,14cm,0m, 16cm,14cm,0m, 16cm,-11cm,4cm, -2cm,-11cm,0m, -2cm,-29cm,0m)
+  |> move(0m, 2.2m, 12cm) |> paint("#222529")
+let warning = pole + rim + face + turn |> move(-4.37m, 0m, 7m)
+show warning + (warning |> rotate_y(180deg))
+# expect body: size x 30m
+# expect body: size z 26m

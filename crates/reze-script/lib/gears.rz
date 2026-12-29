@@ -1,0 +1,66 @@
+# Helical, internal ring, bevel and worm gears, 20 degrees, axis y, lying on y = 0.
+# Gears that mesh take the same module. spur_gear and gear_rack are in "machine".
+use "machine"
+use "hardware"
+
+# one tooth of a spur profile pointing to +x, from radius `low` to the tip at `ra`, `wide` up y
+fn gear_tooth(module, teeth, wide, low, ra, slack = 0.03) = {
+  let rp = module*teeth/2
+  let a = max(low/1m, rp*cos(20deg)/1m)*1m
+  let m1 = rp*0.5 + a*0.5
+  let m2 = rp*0.5 + ra*0.5
+  let h0 = tooth_half(a, rp, teeth, slack)
+  let h1 = tooth_half(m1, rp, teeth, slack)
+  let h2 = tooth_half(rp, rp, teeth, slack)
+  let h3 = tooth_half(m2, rp, teeth, slack)
+  let h4 = tooth_half(ra, rp, teeth, slack)
+  prism(wide, 0m, low*cos(h0),low*sin(0deg - h0*1.1),0m, a*cos(h0),a*sin(0deg - h0),0m, m1*cos(h1),m1*sin(0deg - h1),0m, rp*cos(h2),rp*sin(0deg - h2),0m, m2*cos(h3),m2*sin(0deg - h3),0m, ra*cos(h4),ra*sin(0deg - h4),0m,
+    ra*cos(h4),ra*sin(h4),0m, m2*cos(h3),m2*sin(h3),0m, rp*cos(h2),rp*sin(h2),0m, m1*cos(h1),m1*sin(h1),0m, a*cos(h0),a*sin(h0),0m, low*cos(h0),low*sin(h0*1.1),0m) |> rotate_x(-90deg) |> move(y: wide/2)
+}
+
+# helical gear; partners take the same helix with the opposite sign. herringbone: 1 mirrors the upper half
+fn helical_gear(module = 3mm, teeth = 24, wide = 25mm, bore = 20mm, helix = 20deg, herringbone = 0) = {
+  let k = sin(helix)/cos(helix)/(module*teeth/2)*1rad
+  if herringbone == 1 then {
+    let half = spur_gear(module, teeth, wide/2, bore) |> twist(k)
+    (half |> move(y: wide/2)) + (half |> scale(1, -1, 1) |> move(y: wide/2))
+  } else spur_gear(module, teeth, wide, bore) |> twist(k)
+}
+
+# internal ring gear, teeth inward, `rim` of metal outside the tooth roots; a planet of z teeth sits
+# module*(teeth - z)/2 from the axis and takes the same helix sign
+fn ring_gear(module = 3mm, teeth = 48, wide = 25mm, rim = 8mm, helix = 0deg) = {
+  let rp = module*teeth/2
+  let root = rp + module*1.25
+  let inner = rp - module
+  let gap = gear_tooth(module, teeth, wide*1.4, inner - module*0.6, root, -0.04) |> move(y: wide*-0.2)
+  let blank = cylinder(root + rim, wide, max(teeth*3, 72))
+  let hole = cylinder(inner, wide*1.4, max(teeth*3, 72)) |> move(y: wide*-0.2)
+  let body = steel(blank - hole - (for i in 0..teeth: gap |> rotate_y(i*360deg/teeth)))
+  if helix == 0deg then body else body |> twist(sin(helix)/cos(helix)/rp*1rad)
+}
+
+# bevel gear for shafts at 90 degrees with a partner of `mate` teeth. The big face is on y = 0 and the
+# cone apex at y = module*mate/2. Partner, teeth swapped, mesh: 1:
+#   bevel_gear(m, mate, teeth, mesh: 1) |> rotate_z(90deg) |> move(x: m*teeth/2, y: m*mate/2)
+fn bevel_gear(module = 3mm, teeth = 24, mate = 24, wide = 12mm, bore = 10mm, mesh = 0) = {
+  let rp = module*teeth/2
+  let apex = module*mate/2
+  let rr = rp - module*1.25
+  let w = min(wide/1m, apex*0.4/1m)*1m
+  let tooth = gear_tooth(module, teeth, w, rr - module*0.4, rp + module)
+  let disc = cylinder(rr, w, max(teeth*3, 72))
+  let cone = (disc + (for i in 0..teeth: tooth |> rotate_y(i*360deg/teeth))) |> taper(1/apex)
+  let hub = cylinder(min(bore*0.9/1m, rr*0.8/1m)*1m, wide*0.5, 48) |> move(y: wide*-0.45)
+  let turn = if mesh == 1 then 180deg/teeth else 0deg
+  steel((cone + hub) - (cylinder(bore/2, apex*2, 48) |> move(y: 0m - apex))) |> rotate_y(turn)
+}
+
+# worm along y, pitch diameter `d`; its wheel is helical_gear(module, teeth, helix: worm_lead_angle(module, d, starts))
+# with its axis square to the worm's, (d + module*teeth)/2 away
+fn worm(module = 2mm, d = 20mm, long = 40mm, starts = 1, bore = 0mm) = {
+  let body = worm_thread(module, d, long, starts)
+  if bore > 0mm then steel(body - (cylinder(bore/2, long*1.4, 48) |> move(y: long*-0.2))) else steel(body)
+}
+# the angle of the worm's thread to its cross plane: the helix its wheel takes
+fn worm_lead_angle(module = 2mm, d = 20mm, starts = 1) = atan(module*starts/d)

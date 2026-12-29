@@ -1,0 +1,14 @@
+use "machine"
+# boom on a post, lifted by a hydraulic cylinder; a shock absorber on the other side
+show box(1.4m, 4cm, 30cm) |> move(10cm, -2cm, 0m)
+show for i in 0..2: box(8cm, 40cm, 2cm) |> move(-40cm, 19cm, (i - 0.5)*11cm)
+part boom at [-40cm, 35cm, 0m] on body hinge z -10deg..25deg within 9cm = box(1.1m, 6cm, 4cm) |> move(12cm, 35cm, 0m)
+let foot = [-10cm, 5cm, 0m]
+let top = [30cm, 35cm - 7cm, 0m]
+show for i in 0..2: box(6cm, 10cm, 1cm) |> move(-10cm, 4cm, (i - 0.5)*8cm)
+show cylinder(9.5mm, 9cm, 24) |> rotate_x(90deg) |> move(foot + [0m, 0m, -4.5cm])
+part lug on boom = (box(6cm, 1cm, 9cm) |> move(30cm, 32.2cm, 0m)) + (for i in 0..2: box(6cm, 9cm, 1cm) |> move(30cm, 29cm, (i - 0.5)*8cm)) + (cylinder(9.5mm, 9cm, 24) |> rotate_x(90deg) |> move(top + [0m, 0m, -4.5cm]))
+part tube1 at foot on body hinge z = ram_cylinder(5cm, 25cm, length(top - foot), only: "fixed") |> rotate_y(90deg) |> aim(foot, top)
+part rod1 at top on boom hinge z = ram_cylinder(5cm, 25cm, length(top - foot), only: "moving") |> rotate_y(90deg) |> aim(foot, top)
+ram tube1 rod1 37cm..62cm within 3cm
+clip lift(3s) { boom 0deg -> 20deg smooth }

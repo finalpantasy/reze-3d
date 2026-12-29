@@ -1,0 +1,11 @@
+use "machine"
+let r1 = sprocket_track(12.7mm, 19)
+show box(40cm, 20cm, 1cm) |> move(z: -3cm)
+show for i in 0..2: cylinder(9.8mm, 5cm) |> rotate_x(90deg) |> move((i - 0.5)*254mm, 0m, -3cm)
+let wheel = chain_sprocket() |> rotate_x(90deg) |> rotate_z(sprocket_turn(19))
+part s1 at (-127mm,0m,0m) on body spin z within 1.2cm = wheel |> move(-127mm, 0m, 0m)
+part s2 at (127mm,0m,0m) on body spin z within 1.2cm = wheel |> move(127mm, 0m, 0m)
+track chain on body z round (-127mm,0m,0m) r1, (127mm,0m,0m) r1 links 59 = chain_link_crank()
+drive s1 = chain / r1 * 1rad
+drive s2 = chain / r1 * 1rad
+clip run(2s) { chain spin 6*chain_pitch }

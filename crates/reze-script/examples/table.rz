@@ -1,0 +1,14 @@
+# Dining table with an apron under the top. furniture desk
+let w = 1.6m
+let d = 90cm
+let h = 75cm
+let top = 4cm
+let leg = 7cm
+let wood = "#7a5232"
+let x = w/2 - 10cm
+let z = d/2 - 10cm
+let legs = box(leg, h - top, leg) |> move(x, (h - top)/2, z) |> mirror("x") |> mirror("z")
+let long = box(2*x - leg, 8cm, 2cm) |> move(0m, h - top - 4cm, z) |> mirror("z")
+let short = box(2cm, 8cm, 2*z - leg) |> move(x, h - top - 4cm, 0m) |> mirror("x")
+let board = box(w, top, d) |> move(0m, h - top/2, 0m) |> bevel(8mm)
+show (board + legs + long + short) |> texture("wood", 80cm, wood, "#5a3a22")

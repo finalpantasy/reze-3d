@@ -1,0 +1,35 @@
+# Finishes and standard sizes shared by the libraries below. Nothing here is a part.
+
+fn zinc(m) = m |> paint("#b3b7ba", 0.34, 1)
+fn blued(m) = m |> paint("#2d3034", 0.42, 0.85)
+fn chromed(m) = m |> paint("#dcdfe2", 0.07, 1)
+fn cast_grey(m) = m |> paint("#4a4d50", 0.62, 0.5)
+fn brassy(m) = m |> paint("#c39c4c", 0.28, 1)
+fn rubbery(m) = m |> paint("#1a1b1c", 0.86)
+fn coat(m, color) = m |> lacquer(color, 0.38)
+
+#: whole even number of sides for a round thing: k at detail 1
+fn sides(k, detail) = max(6, 2*round(k*detail/2))
+fn axis_x(m) = m |> rotate_z(-90deg)
+fn axis_z(m) = m |> rotate_x(90deg)
+fn soft(m, size, detail) = if detail < 0.6 then m else m |> bevel(size, 1)
+
+#: ISO hex sizes from the thread size m: across flats (ISO 4014), head height, nut height (ISO 4032)
+fn hex_flats(m) = if m < 4.5mm then 7mm else if m < 5.5mm then 8mm else if m < 7mm then 10mm else if m < 9mm then 13mm else if m < 11mm then 16mm else if m < 13mm then 18mm else m*1.5
+fn hex_head(m) = m*0.63
+fn hex_deep(m) = if m == 3mm then 2.4mm else if m == 4mm then 3.2mm else if m == 5mm then 4.7mm else if m == 6mm then 5.2mm else if m == 8mm then 6.8mm else if m == 10mm then 8.4mm else if m == 12mm then 10.8mm else if m == 16mm then 14.8mm else if m == 20mm then 18mm else if m == 24mm then 21.5mm else if m == 30mm then 25.6mm else if m == 36mm then 31mm else m*0.88
+fn hex_bar(m, high, detail) = cylinder(hex_flats(m)/1.7320508, high, 6) |> soft(m*0.07, detail)
+fn disc_ring(inner, outer, high, k) = lathe(k, inner,0m, outer,0m, outer,high, inner,high, inner,0m)
+#: eye with a real hole, its axis along x, centered
+fn eye_x(inner, outer, wide, k) = disc_ring(inner, outer, wide, k) |> move(y: wide/-2) |> axis_x()
+fn halves(fixed, moving, only) = if only == "moving" then moving else if only == "fixed" then fixed else fixed + moving
+#: picks by nominal pipe size DN 15 to 200
+fn by_dn(dn, a, b, c, d, e, f, g, h, i, j, k, l) = if dn < 17mm then a else if dn < 22mm then b else if dn < 28mm then c else if dn < 36mm then d else if dn < 45mm then e else if dn < 57mm then f else if dn < 72mm then g else if dn < 90mm then h else if dn < 112mm then i else if dn < 137mm then j else if dn < 175mm then k else l
+#: outside diameter of steel pipe, EN 10220
+fn pipe_od(dn) = by_dn(dn, 21.3mm, 26.9mm, 33.7mm, 42.4mm, 48.3mm, 60.3mm, 76.1mm, 88.9mm, 114.3mm, 139.7mm, 168.3mm, 219.1mm)
+#: where point i of a run of up to five points is; how many differ
+fn run_point(i, p, q, s, t, u) = if i == 0 then p else if i == 1 then q else if i == 2 then s else if i == 3 then t else u
+fn run_count(q, s, t, u) = 2 + (if length(s - q) > 0.1mm then 1 else 0) + (if length(t - s) > 0.1mm then 1 else 0) + (if length(u - t) > 0.1mm then 1 else 0)
+fn run_tube(r, bend, n, p, q, s, t, u) = tube(r, bend, for i in 0..n: run_point(i, p, q, s, t, u))
+#: open half round channel along x, outside radius r, wall t, centered, mouth up at y = 0
+fn half_pipe(r, t, long) = prism(long, 0m, r*cos(180deg),r*sin(180deg),0m, r*cos(198deg),r*sin(198deg),0m, r*cos(216deg),r*sin(216deg),0m, r*cos(234deg),r*sin(234deg),0m, r*cos(252deg),r*sin(252deg),0m, r*cos(270deg),r*sin(270deg),0m, r*cos(288deg),r*sin(288deg),0m, r*cos(306deg),r*sin(306deg),0m, r*cos(324deg),r*sin(324deg),0m, r*cos(342deg),r*sin(342deg),0m, r*cos(360deg),r*sin(360deg),0m, (r - t)*cos(360deg),(r - t)*sin(360deg),0m, (r - t)*cos(342deg),(r - t)*sin(342deg),0m, (r - t)*cos(324deg),(r - t)*sin(324deg),0m, (r - t)*cos(306deg),(r - t)*sin(306deg),0m, (r - t)*cos(288deg),(r - t)*sin(288deg),0m, (r - t)*cos(270deg),(r - t)*sin(270deg),0m, (r - t)*cos(252deg),(r - t)*sin(252deg),0m, (r - t)*cos(234deg),(r - t)*sin(234deg),0m, (r - t)*cos(216deg),(r - t)*sin(216deg),0m, (r - t)*cos(198deg),(r - t)*sin(198deg),0m, (r - t)*cos(180deg),(r - t)*sin(180deg),0m) |> rotate_y(90deg)

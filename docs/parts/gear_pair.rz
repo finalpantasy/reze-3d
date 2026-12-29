@@ -1,0 +1,9 @@
+use "machine"
+show box(60cm, 1cm, 30cm) |> move(0m, -1cm, 0m)
+let g = gear_gap(3mm, 20, 31)
+show cylinder(9.9mm, 4cm) |> move(y: -5mm)
+show cylinder(9.9mm, 4cm) |> move(g, -5mm, 0m)
+part g1 at (0m,0m,0m) on body spin y within 1.2cm = spur_gear(3mm, 20) |> move(y: 4mm)
+part g2 at (g,0m,0m) on body spin y within 1.2cm = spur_gear(3mm, 31, mesh: 1) |> move(g, 4mm, 0m)
+drive g2 = gears(g1, 20, 31)
+clip run(4s) { g1 spin 1turn }

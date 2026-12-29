@@ -1,0 +1,10 @@
+# Wooden shipping crate with framed sides. container box storage
+let s = 60cm
+let t = 5cm
+let core = box(s - 2cm, s - 2cm, s - 2cm) |> move(0m, s/2, 0m) |> texture("planks", 30cm, "#c79a63", "#9a7040")
+let upright = box(t, s, t) |> move(s/2 - t/2, s/2, s/2 - t/2) |> mirror("x") |> mirror("z")
+let along_x = box(s - 2*t + 6mm, t - 3mm, t - 3mm) |> move(0m, t/2, s/2 - t/2) |> mirror("z")
+let along_z = box(t - 3mm, t - 3mm, s - 2*t + 6mm) |> move(s/2 - t/2, t/2, 0m) |> mirror("x")
+let rails = along_x + along_z + ((along_x + along_z) |> move(0m, s - t, 0m))
+let brace = box(t, 68cm, 1cm) |> rotate_z(45deg) |> move(0m, s/2, s/2 - 7mm) |> mirror("z")
+show core + (upright + rails + brace) |> texture("wood", 40cm, "#a87c4a", "#7d5630")

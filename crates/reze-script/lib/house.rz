@@ -1,0 +1,177 @@
+# House parts in British sizes: sash window, panelled door, rainwater goods, chimney pots and roof tiles.
+# Windows and doors stand on y = 0, centered, back on z = 0, outside to +z.
+use "stock"
+use "fasteners"
+use "hardware"
+
+fn joinery(m, color) = m |> paint(color, 0.42)
+fn stick(w, h, d, x, y, z, detail) = box(w, h, d) |> soft(2.5mm, detail) |> move(x, y, z)
+
+#: one sliding sash with horns and glazing bars, its bottom at y = 0, centered in depth
+fn sash_leaf(w, h, t, across, up, low, color, detail) = {
+  let s = 4.4cm
+  let foot = if low == 1 then 7.4cm else 3.6cm
+  let head = if low == 1 then 3.6cm else 5cm
+  let bars = (for i in 1..across: stick(1.8cm, h - foot - head + 6mm, t*0.8, w*(i/across - 0.5)*(1 - 2*s/w) , foot + (h - foot - head)/2, 0m, detail)) + (for i in 1..up: stick(w - 2*s + 6mm, 1.8cm, t*0.76, 0m, foot + (h - foot - head)*i/up, 0m, detail))
+  let horns = if low == 1 then nothing() else (for i in 0..2: prism(t*0.7, 0m, -2cm,0.4mm,0m, 2cm,0.4mm,0m, 2cm,-2.6cm,0m, 0.6cm,-5.4cm,1cm, -2cm,-5.4cm,0m) |> scale(2*i - 1, 1, 1) |> move((2*i - 1)*(0m - w/2 + 2.1cm)*-1, 0m, 0m))
+  let wood1 = (for i in 0..2: stick(s, h, t, (i - 0.5)*(w - s), h/2, 0m, detail)) + stick(w - 2*s + 8mm, foot, t*0.96, 0m, foot/2 + 0.2mm, 0m, detail) + stick(w - 2*s + 8mm, head, t*0.96, 0m, h - head/2 - 0.2mm, 0m, detail) + bars
+  joinery(wood1 + horns, color) + (box(w - 2*s + 1cm, h - foot - head + 1cm, 4mm) |> move(0m, foot + (h - foot - head)/2, 0m) |> glass("#a9bfc8", 0.28, 0.02))
+}
+
+# box sash window; the lower sash slides up y by `lift`, at most half the height less 10 cm; across and up are panes in each sash
+fn sash_window(wide = 95cm, high = 1.6m, lift = 0m, across = 2, up = 2, only = "all", color = "#ece9e0", detail = 1) = {
+  let deep = 13cm
+  let j = 4.2cm
+  let sill = 6.5cm
+  let w = wide - 2*j - 2.4mm
+  let t = 4cm
+  let inside = high - sill - j - 2.4mm
+  let h = inside/2 + 1.8cm
+  let jambs = (for i in 0..2: stick(j, high - 1mm, deep, (i - 0.5)*(wide - j), high/2, deep/2, detail)) + stick(wide - 2*j + 4mm, j, deep - 1mm, 0m, high - j/2 - 0.7mm, deep/2, detail)
+  let beads = for i in 0..2: (box(1.2cm, high - sill - j + 6mm, 5mm) |> move((2*i - 1)*(wide/2 - j - 5mm), (high + sill - j)/2, 6.4cm)) + (box(1.6cm, high - sill - j + 6mm, 1cm) |> move((2*i - 1)*(wide/2 - j - 7mm), (high + sill - j)/2, 1.3cm)) + (box(1.4cm, high - sill - j + 6mm, 1cm) |> move((2*i - 1)*(wide/2 - j - 6mm), (high + sill - j)/2, 11.5cm))
+  let sill1 = prism(wide + 9cm, 2mm, 0m,0m,0m, deep + 5cm,0m,0m, deep + 5cm,3.6cm,4mm, deep - 1cm,sill - 6mm,0m, 0m,sill - 1mm,0m) |> rotate_y(-90deg)
+  let top = sash_leaf(w, h, t, across, up, 0, color, detail) |> move(0m, high - j - 1.2mm - h, 8.8cm)
+  let low = sash_leaf(w, h, t, across, up, 1, color, detail) |> move(0m, sill + 1mm + lift, 3.95cm)
+  let lifts = brassy(for i in 0..2: tube(3mm, 7mm, -2cm,0m,1mm, -2cm,0m,-1.5cm, 2cm,0m,-1.5cm, 2cm,0m,1mm) |> move((i - 0.5)*w*0.5, sill + 5cm + lift, 2cm))
+  let catch = brassy(box(5cm, 5mm, 2cm) |> soft(1mm, detail) |> move(0m, sill + 1mm + lift + h + 2.4mm, 4cm)) + brassy(cylinder(8mm, 1.6cm, 14) |> move(0m, sill + lift + h + 3mm, 4cm))
+  halves(joinery(jambs + beads + sill1, color) + top |> name("sash_fixed"), low + lifts + catch |> name("sash_moving"), only)
+}
+
+# where the hinge line of panel_door runs: use it as `at` for a part that turns, hinge y 0 to -110
+fn panel_door_pin(wide = 838mm) = [wide/-2 + 3.35cm, 0m, 10.45cm]
+# panelled door 762 x 1981 x 44 mm in its frame, raised panels rows x 2, three butt hinges on the left, lever; open swings to +z
+fn panel_door(wide = 838mm, high = 2.022m, rows = 3, open = 0deg, only = "all", color = "#2f4a43", frame = "#ece9e0", detail = 1) = {
+  let j = 3.5cm
+  let deep = 10cm
+  let t = 4.4cm
+  let w = wide - 2*j - 6mm
+  let h = high - j - 6mm
+  let s = 9.5cm
+  let pin = panel_door_pin(wide)
+  let z = deep - t/2 - 1mm
+  let inner = w - 2*s
+  let cell = (inner - s)/2
+  let base = 20cm
+  let left = h - base - s*rows
+  let stiles = (for i in 0..2: stick(s, h, t, (i - 0.5)*(w - s), h/2, 0m, detail)) + stick(s, h - 4mm, t - 1mm, 0m, h/2, 0m, detail) + stick(inner + 6mm, base, t - 0.6mm, 0m, base/2 + 0.3mm, 0m, detail)
+  let part1 = left/rows
+  let rails = for i in 0..rows: stick(inner + 6mm, s, t - 0.6mm, 0m, base + (i + 1)*(part1 + s) - s/2 - 0.3mm, 0m, detail)
+  let panel1 = box(cell + 1cm, part1 + 1cm, 1.2cm) + (box(cell - 3.4cm, part1 - 3.4cm, 2.6cm) |> bevel(8mm, 1))
+  let mould = for i in 0..2: (box(cell + 2mm, 9mm, 2.9cm) |> soft(3mm, detail) |> move(y: (i - 0.5)*(part1 - 7mm))) + (box(9mm, part1 + 2mm, 2.8cm) |> soft(3mm, detail) |> move(x: (i - 0.5)*(cell - 7mm)))
+  let fills = for i in 0..rows: (for k in 0..2: panel1 + mould |> move((k - 0.5)*(cell + s), base + i*(part1 + s) + part1/2, 0m))
+  let handle1 = lever(11cm)
+  let furniture = (handle1 |> scale(-1, 1, 1) |> move(w/2 - s*0.55, 1.02m, t/2 - 0.3mm)) + (handle1 |> rotate_y(180deg) |> move(w/2 - s*0.55, 1.02m, 0.3mm - t/2)) + (brassy(cylinder(1.5cm, 3mm, 20) |> axis_z()) |> move(w/2 - s*0.55, 86cm, t/2 - 0.3mm))
+  let leaf = joinery(stiles + rails + fills, color) + furniture |> move(0m, 3mm, z)
+  let knuckle = zinc(cylinder(5.5mm, 18mm, sides(16, detail)))
+  let flap = knuckle + zinc(box(1.6cm, 17mm, 2mm) |> move(1cm, 9mm, -5mm))
+  let still = joinery((for i in 0..2: stick(j, high - 0.6mm, deep, (i - 0.5)*(wide - j), high/2, deep/2, detail)) + stick(wide - 2*j + 6mm, j, deep - 0.6mm, 0m, high - j/2 - 0.6mm, deep/2, detail)
+    + (for i in 0..2: box(1.3cm, high - j + 4mm, 3cm) |> move((2*i - 1)*(wide/2 - j - 4mm), (high - j)/2 + 0.5mm, deep - t - 2.1cm)) + (box(wide - 2*j + 2mm, 1.4cm, 2.9cm) |> move(0m, high - j - 5mm, deep - t - 2.1cm)), frame)
+  let pins = for i in 0..3: zinc(cylinder(3mm, 9.6cm, 10)) |> move(x(pin), high*(0.12 + 0.38*i) - 4.9cm, z(pin))
+  let fixed = still + pins + (for i in 0..3: (for k in 0..3: knuckle |> move(x(pin), high*(0.12 + 0.38*i) + k*40mm - 5cm, z(pin))))
+  let moving = leaf + (for i in 0..3: (for k in 0..2: flap |> move(x(pin), high*(0.12 + 0.38*i) + k*40mm - 3cm, z(pin))))
+  halves(fixed |> name("door_fixed"), moving |> move(0m - x(pin), 0m, 0m - z(pin)) |> rotate_y(0deg - open) |> move(x(pin), 0m, z(pin)) |> name("door_moving"), only)
+}
+
+# half round gutter 112 mm along x with fascia brackets at most 1 m apart, stop ends and an outlet; back on z = 0, rim at y = 0
+fn gutter_run(long = 3m, d = 112mm, outlet = 0.9, color = "#23262a", detail = 1) = {
+  let r = d/2
+  let k = sides(20, detail)
+  let bowl = half_pipe(r, 2.4mm, long)
+  let lip = for i in 0..2: tube(3.4mm, 1cm, long/-2,0m,(2*i - 1)*(r - 1mm), long/2,0m,(2*i - 1)*(r - 1mm))
+  let n = max(1, floor(long/1.01m) + 1)
+  let strap = half_pipe(r + 3mm, 3.4mm, 3cm) + (box(3cm, r + 1cm, 4mm) |> move(0m, r*-0.5, 0m - r - 1.6cm)) + (box(2.9cm, 5mm, 2.2cm) |> move(0m, r*-0.1, 0m - r - 0.7cm))
+  let ends = for i in 0..2: prism(3mm, 0m, r*-1.03,0m,0m, r*-0.95,r*-0.4,0m, r*-0.73,r*-0.73,0m, r*-0.4,r*-0.95,0m, 0m,r*-1.03,0m, r*0.4,r*-0.95,0m, r*0.73,r*-0.73,0m, r*0.95,r*-0.4,0m, r*1.03,0m,0m) |> rotate_y(90deg) |> move(x: (i - 0.5)*(long + 1mm))
+  let drop = lathe(k, 0m,r*-1.75, r*0.66,r*-1.75, r*0.66,r*-0.9, 0m,r*-0.9) + half_pipe(r + 2mm, 2.4mm, 11cm) |> move(x: (outlet - 0.5)*long)
+  coat(bowl + lip + ends + (if outlet > 0 then drop else nothing()) + (for i in 0..n: strap |> move(x: long*(0.96*(i + 0.0)/max(1, n - 1) - 0.48))), color) |> move(z: r + 1.8cm)
+} |> mount("back")
+
+# round downpipe 68 mm down y from the outlet at y = 0, offset back to the wall, clips each 1.8 m, shoe at the foot; wall at z = 0
+fn downpipe(high = 3m, offset = 25cm, d = 68mm, color = "#23262a", detail = 1) = {
+  let r = d/2
+  let k = sides(24, detail)
+  let z = r + 2.4cm
+  let start = if offset > r*2 then offset + z*0 else z
+  let fall = if offset > r*2 then 6cm + (offset - z)*1.0 else 0m
+  let pipe = if offset > r*2 then tube(r, d*1.1, 0m,0m,offset, 0m,-6cm,offset, 0m,-6cm - fall,z, 0m,0m - high + 9cm,z, 0m,0m - high + 2cm,z + 9cm) else tube(r, d*1.1, 0m,0m,z, 0m,0m - high + 9cm,z, 0m,0m - high + 2cm,z + 9cm)
+  let collar = lathe(k, 0m,-3cm, r + 3mm,-3cm, r + 4mm,-2.4cm, r + 4mm,2cm, r + 6mm,2.4cm, r + 6mm,3cm, 0m,3cm)
+  let top = 0m - 9cm - fall
+  let n = max(2, floor((high - fall)/1.8m) + 1)
+  let clip = collar + (box(d + 7cm, 4cm, 5mm) |> soft(1mm, detail) |> move(z: 2.5mm - z)) + (box(3cm, 3.6cm, z) |> move(z: z/-2))
+  let screws = for i in 0..2: hex_bolt(6mm, 4mm, detail) |> axis_z() |> move((2*i - 1)*(r + 2.2cm), 0m, 5mm - z)
+  coat(pipe + (for i in 0..n: clip |> move(0m, top - 6cm - (high - fall - 40cm)*i/(n - 1), z)) + (if offset > r*2 then collar |> move(0m, -2.8cm, offset) else nothing()), color) + (for i in 0..n: screws |> move(0m, top - 6cm - (high - fall - 40cm)*i/(n - 1), z))
+}
+
+# roll top clay chimney pot, 250 mm base, 200 mm opening, 300 to 900 mm high, open inside; stands on y = 0 in a mortar bed
+fn chimney_pot(high = 45cm, wide = 25cm, bed = 1, color = "#b5694a", detail = 1) = {
+  let u = wide/25cm
+  let k = sides(40, detail)
+  let pot = lathe(k, u*10.5cm,0m, u*14cm,0m, u*14cm,3cm, u*13cm,4.4cm, u*12.4cm,5.4cm, u*11.6cm,high - 9cm, u*11.8cm,high - 8cm, u*12.2cm,high - 7.4cm, u*11.8cm,high - 6.6cm, u*11.8cm,high - 4.4cm, u*13.2cm,high - 3.4cm, u*13.7cm,high - 2cm, u*13.2cm,high - 6mm, u*12cm,high, u*10.7cm,high - 4mm, u*10cm,high - 1.6cm, u*10cm,3cm, u*10.5cm,0m)
+  let mortar = lathe(k, 0m,-1cm, u*21cm,-1cm, u*20cm,6mm, u*15.6cm,4cm, u*13.4cm,5cm, u*12.4cm,5.2cm, u*12.4cm,1cm, 0m,1cm) |> paint("#a39c8f", 0.95)
+  (pot |> paint(color, 0.85)) + (if bed == 1 then mortar else nothing()) + (cylinder(u*10.2cm, 5mm, k) |> move(y: high*0.35) |> paint("#0d0c0b", 1))
+} |> mount("bottom")
+
+# plain clay tiles 265 x 165 mm at 100 mm gauge, lying on a slope: eaves along x at the origin, climbing to -z
+fn tile_rows(wide = 2m, slope = 1.5m, pitch = 40deg, gauge = 10cm, tile_w = 165mm, tile_l = 265mm, thick = 12mm, color = "#8f4a34", dark = "#74382a", detail = 1) = {
+  let n = max(1, round(wide/tile_w))
+  let p = wide/n
+  let rows = max(1, floor((slope - tile_l)/gauge) + 1)
+  let tilt = atan(thick*2/(gauge*2))*0.62
+  let body1 = if detail < 0.6 then box(p - 3mm, thick, tile_l) else prism(tile_l, 0m, (p - 3mm)/-2,-3mm,0m, (p - 3mm)*-0.2,0m,0m, (p - 3mm)*0.2,0m,0m, (p - 3mm)/2,-3mm,0m, (p - 3mm)/2,thick - 3mm,0m, (p - 3mm)*0.2,thick,0m, (p - 3mm)*-0.2,thick,0m, (p - 3mm)/-2,thick - 3mm,0m) |> move(y: thick/-2)
+  let laid = body1 |> move(z: tile_l/-2) |> rotate_x(0deg - tilt)
+  let one = laid |> paint(color, 0.88)
+  let two = laid |> paint(dark, 0.9)
+  let short = body1 |> scale(1, 1, 1 - gauge/tile_l) |> move(z: (tile_l - gauge)/-2) |> rotate_x(0deg - tilt) |> paint(color, 0.88)
+  let half1 = laid |> scale(0.5, 1, 1) |> paint(color, 0.88)
+  let deck = box(wide - 2cm, 1.6cm, slope - 3cm) |> move(0m, -1.7cm, slope/-2) |> paint("#4b3b2c", 0.9)
+  (for j in 0..rows: (for i in 0..n - j%2: (if rand(i*3.7 + j*11.3) < 0.2 then two else one) |> move((i + 0.5 + 0.5*(j%2) - n/2)*p, thick*1.55, j*gauge*-1)) + (if j%2 == 1 then (for i in 0..2: half1 |> move((2*i - 1)*(wide/2 - p/4), thick*1.55, j*gauge*-1)) else nothing())) + (for i in 0..n: short |> move((i + 0.5 - n/2)*p, thick*1.75, rows*gauge*-1)) + deck |> rotate_x(pitch)
+}
+
+# half round ridge tiles 450 mm long along x, bedded in mortar, sitting over the ridge line at the origin
+fn ridge_row(long = 2m, d = 24cm, color = "#8f4a34", detail = 1) = {
+  let n = max(1, round(long/45cm))
+  let p = long/n
+  let r = d/2
+  let k = sides(14, detail)
+  let one = half_pipe(r, 1.4cm, p - 6mm) |> rotate_x(180deg) |> paint(color, 0.88)
+  let bed = half_pipe(r - 1cm, 1.4cm, p + 1mm) |> rotate_x(180deg) |> paint("#a39c8f", 0.95)
+  for i in 0..n: one + bed |> move((i + 0.5 - n/2)*p, 0m - r*0.62, 0m)
+}
+
+#: the four looks of a split shingle
+fn shingle_look(s, q, color, dark) = s |> paint(if q < 0.24 then dark else if q < 0.62 then color else if q < 0.84 then "#97948c" else "#7c7972", 0.9) |> grain("wood", 50cm)
+
+# wooden shingle roof (cedar shakes, weathered grey), every shingle its own width and tone, straight side edges; lies on a slope: eaves along x at the origin, climbing to -z; a second one turned 180deg makes the other side; gauge = height of a course
+fn shingle_rows(wide = 3m, slope = 2m, pitch = 40deg, gauge = 14cm, shingle = 14cm, thick = 14mm, color = "#8b8880", dark = "#6f6c65", detail = 1) = {
+  let n = max(1, round(wide/shingle*(0.5 + 0.5*detail)))
+  let p = wide/n
+  let rows = max(1, round(slope/gauge))
+  let g = slope/rows
+  let long = g*1.3
+  let lean = atan(thick/g)
+  let deck = box(wide - 2cm, 1.8cm, slope - 2cm) |> move(0m, -0.8cm, slope/-2) |> paint("#4b3b2c", 0.9)
+  (for j in 0..rows: for i in 0..n + j%2: {
+    let q = rand(i*3.7 + j*11.3)
+    let a = if i == 0 then wide/-2 else (i - 0.5*(j%2) + (rand(i*7.9 + j*5.3) - 0.5)*0.5)*p - wide/2
+    let b = if i == n - 1 + j%2 then wide/2 else (i + 1 - 0.5*(j%2) + (rand((i + 1)*7.9 + j*5.3) - 0.5)*0.5)*p - wide/2
+    let l = if j == rows - 1 then g else long
+    let w = max(b - a - 3mm, 6mm)
+    let t = thick*(0.8 + 0.5*q)
+    let z = if j == 0 then 0m else (rand(i*2.9 + j*13.7) - 0.5)*g*0.12
+    shingle_look(box(l, t + 1mm, w) |> move(l/2, t/2 - 0.5mm, 0m), q, color, dark) |> rotate_y(90deg) |> rotate_x(0deg - lean) |> move(a + (w + 3mm)/2, thick*1.02, z - j*g)
+  }) + deck |> rotate_x(pitch)
+}
+
+#: one log along x with its middle at the origin
+fn one_log(i, l, r, color, dark, detail) = {
+  let q = rand(i*7.3 + 1.7)
+  cylinder(r, l, round(8 + 8*detail)) |> move(y: l/-2) |> rotate_z(90deg) |> rotate_x(round(q*7)*90deg) |> paint(if q < 0.45 then dark else color, 0.85) |> grain("wood", 50cm)
+}
+
+# log cabin wall: round logs along x stacked on y = 0, centered; log = thickness of one; peak = height of a gable on top; past = how far every other log runs past the corner; cut doors and windows with `- box`; the default colors are dark stained logs
+fn log_wall(long = 4m, high = 2.4m, log = 20cm, peak = 0m, past = 0m, color = "#4a3a2e", dark = "#3e3027", detail = 1) = {
+  let n = max(1, round(high/log))
+  let h = high/n
+  let r = h*0.503
+  let m = floor(peak/h)
+  (for i in 0..n: one_log(i, long + past*2*(i%2), r, color, dark, detail) |> move(y: (i + 0.503)*h)) + (for i in 0..m: one_log(i + 50, long*(1 - (i + 0.5)*h/peak), r, color, dark, detail) |> move(y: high + (i + 0.5)*h))
+}

@@ -1,0 +1,21 @@
+# A street of detailed houses. About 436 thousand triangles per house before sharing.
+let houses = 2
+fn wall(m) = m |> texture("brick", 1m, "#9a5b45", "#b9ad9c")
+fn trim(m) = m |> paint("#e8e4da", 0.5)
+let frame = trim((box(1.2m,1.6m,12cm) - box(1m,1.4m,1m)) |> bevel(1cm,3))
+let bars = trim(box(4cm,1.4m,5cm) + box(1m,4cm,5cm))
+let glassy = box(1m,1.4m,1cm) |> glass("#9fb4ba", 0.3, 0.02)
+let sill = trim(box(1.4m,8cm,26cm) |> bevel(2cm,4) |> move(0m,-0.84m,8cm))
+let window = frame + bars + glassy + sill
+let tile = prism(3cm, 8mm, -14cm,-20cm,4cm, 14cm,-20cm,4cm, 14cm,20cm,1cm, -14cm,20cm,1cm) |> paint("#7a3b2c", 0.8)
+let baluster = lathe(24, 0m,0m, 5cm,0m, 5cm,4cm, 3cm,8cm, 5cm,20cm, 3cm,50cm, 4cm,60cm, 4cm,70cm, 0m,70cm) |> paint("#d8d2c4", 0.6)
+fn house(i) = {
+  let h = 6m + rand(i)*2m
+  let holes = for k in 0..6: box(1.2m,1.6m,1m) |> move((k%3 - 1)*2.4m, 1.7m + (if k < 3 then 0m else 2.8m), 4m)
+  let shell = wall(box(8m, h, 8m) |> move(0m, h/2, 0m)) - holes
+  let windows = for k in 0..6: window |> move((k%3 - 1)*2.4m, 1.7m + (if k < 3 then 0m else 2.8m), 3.95m)
+  let roof = for r in 0..16: for c in 0..30: tile |> rotate_x(-55deg) |> move((c - 14.5)*27cm, h + 0.1m + r*17cm, 4.2m - r*25cm)
+  let rail = for c in 0..24: baluster |> move((c - 11.5)*32cm, 0m, 5.5m)
+  shell + windows + roof + rail
+}
+show for i in 0..houses: house(i) |> move(i*9m, 0m, 0m)

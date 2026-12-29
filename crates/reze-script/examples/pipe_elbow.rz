@@ -1,0 +1,13 @@
+# Bent pipe with bolted flanges at both ends. pipe plumbing flange
+let r = 6cm
+let steel = "#8f959b"
+let run = tube(r, 18cm, 0m,8cm,0m, 0m,60cm,0m, 55cm,60cm,0m)
+fn flange() = {
+  let disc = cylinder(11cm, 3cm, 48)
+  let bolts = for i in 0..6: cylinder(1cm, 9cm, 12) |> move(8.5cm, -3cm, 0m) |> rotate_y(i*60deg)
+  let heads = for i in 0..6: cylinder(1.5cm, 1.2cm, 6) |> move(8.5cm, 3cm, 0m) |> rotate_y(i*60deg)
+  (disc - bolts) + heads
+}
+let foot = flange() |> move(0m, 6cm, 0m)
+let end = flange() |> move(0m, -1.5cm, 0m) |> rotate_z(-90deg) |> move(55cm, 60cm, 0m)
+show (run |> paint("#2d6a4f", 0.5, 0.3)) + ((foot + end) |> paint(steel, 0.4, 1))

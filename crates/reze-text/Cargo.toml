@@ -1,0 +1,9 @@
+[package]
+name = "reze-text"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-files.workspace = true
+ttf-parser = "0.25"

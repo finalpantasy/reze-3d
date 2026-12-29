@@ -1,0 +1,50 @@
+task = 7
+name = "fish"
+size = [0.09, 0.18, 0.45]
+origin = "center"
+triangles = 8000
+image_sizes = [1024, 1024]
+# The stated budget cannot hold base + normal + ORM (C6), so only color images are counted.
+maps_free = true
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9","C10"]
+parts = ["body","eye_l","eye_r","fin_dorsal","fin_anal","fin_pec_l","fin_pec_r","fin_pelvic_l","fin_pelvic_r","fin_tail"]
+skinned = ["body"]
+
+[[clip]]
+name = "swim"
+duration = 1.0
+loop = true
+[[clip]]
+name = "bite"
+duration = 0.4
+
+[[x]]
+id = "X-body"
+kind = "one_piece"
+part = "body"
+[[x]]
+id = "X-fins"
+kind = "closed_or_double"
+parts = ["fin_dorsal","fin_anal","fin_pec_l","fin_pec_r","fin_pelvic_l","fin_pelvic_r","fin_tail"]
+[[x]]
+id = "X-color"
+kind = "top_darker"
+part = "body"
+min = 0.20
+[[x]]
+id = "X-spine"
+kind = "bones"
+clip = "swim"
+min = 8
+[[x]]
+id = "X-swim"
+kind = "swim"
+clip = "swim"
+part = "body"
+tail = "fin_tail"
+tip = 0.05
+[[x]]
+id = "X-jaw"
+kind = "some_turn"
+clip = "bite"
+deg = 25

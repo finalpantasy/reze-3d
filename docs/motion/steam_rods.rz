@@ -1,0 +1,75 @@
+# Steam locomotive running gear: three coupled axles, side rods, main rods, crossheads, pistons and
+# the full valve gear on both sides, cranks a quarter turn apart. One number moves all of it.
+use "rod_side.rz"(a: 45deg) as left
+use "rod_side.rz"(a: -45deg) as right
+fn steel(m) = m |> paint("#c3c8cc", 0.22, 1)
+fn dark(m) = m |> paint("#2b2d30", 0.5, 0.6)
+fn green(m) = m |> lacquer("#1f4a38", 0.28)
+fn red(m) = m |> lacquer("#8e1f1c", 0.3)
+let y = 82cm
+let r = 32cm
+let k = 22.6274cm       # r at 45 degrees
+let apart = 1.68m
+
+# ---- wheels ----
+let tire = lathe(96, 66cm,-7cm, 80cm,-7cm, 80cm,-4.5cm, 77cm,-3cm, 76.4cm,7cm, 66cm,7cm, 66cm,-7cm) |> rotate_x(90deg)
+fn spoke(n) = box(5cm, 58cm, 5cm) |> bevel(8mm, 2) |> move(0cm, 39cm, 0cm) |> rotate_z(n*24deg)
+let weight = (cylinder(67cm, 9cm, 64) |> rotate_x(90deg) |> move(0cm, 0cm, -4.5cm)) - (box(1.4m, 1.4m, 20cm) |> move(0cm, 36cm, 0cm))
+let wheel = steel(tire) + red((for n in 0..15: spoke(n)) + weight + (cylinder(15cm, 15cm, 48) |> bevel(8mm, 2) |> rotate_x(90deg) |> move(0cm, 0cm, -7.5cm))
+  + (box(19cm, 32cm, 14.4cm) |> bevel(2cm, 3) |> move(0cm, 16cm, 0cm)) + (cylinder(11.5cm, 15cm, 40) |> bevel(8mm, 2) |> rotate_x(90deg) |> move(0cm, r, -7.5cm)))
+# both wheels on their axle, each with its crank where its side has it
+fn wheels(x) = ((wheel |> rotate_z(-45deg) |> move(0m, 0m, 72cm)) + (wheel |> rotate_z(-135deg) |> scale(1, 1, -1) |> move(0m, 0m, -72cm))
+  + steel(cylinder(9cm, 1.6m, 40) |> rotate_x(90deg) |> move(0m, 0m, -80cm))) |> move(x, y, 0m)
+fn crankpins(x) = steel((cylinder(6cm, 18cm, 32) |> rotate_x(90deg) |> move(k, k, 74cm)) + (cylinder(6cm, 18cm, 32) |> rotate_x(90deg) |> move(k, 0m - k, -92cm))) |> move(x, y, 0m)
+part drivers at (0m, y, 0m) on body spin z within 9.5cm = wheels(0m)
+part front at (apart, y, 0m) on body spin z within 9.5cm = wheels(apart) + crankpins(apart)
+part rear at (0m - apart, y, 0m) on body spin z within 9.5cm = wheels(0m - apart) + crankpins(0m - apart)
+drive front = drivers
+drive rear = drivers
+
+# ---- both sides ----
+show left
+show right |> scale(1, 1, -1)
+drive left_crank = drivers
+drive right_crank = drivers
+touch left_crank drivers near (k, y + k, 80cm) within 14cm
+touch right_crank drivers near (k, y - k, -80cm) within 14cm
+
+# ---- side rods: always level ----
+fn eye(x) = cylinder(11cm, 5cm, 48) |> bevel(4mm, 2) |> rotate_x(90deg) |> move(x, 0m, -2.5cm)
+let side = steel((box(3.36m, 10cm, 5cm) |> bevel(5mm, 2)) - (for s in 0..2: for n in 0..2: box(1.3m, 5cm, 3cm) |> bevel(3mm, 1) |> move(-84cm + n*1.68m, 0m, 3.2cm - s*6.4cm)) + eye(0m) + eye(apart) + eye(0m - apart))
+part rod_l at (k, y + k, 0m) on drivers hinge z = side |> move(k, y + k, 87cm)
+part rod_r at (k, y - k, 0m) on drivers hinge z = side |> move(k, y - k, -87cm)
+drive rod_l = 0deg - drivers
+drive rod_r = 0deg - drivers
+touch rod_l left_crank near (k, y + k, 87cm) within 13cm
+touch rod_r right_crank near (k, y - k, -87cm) within 13cm
+touch rod_l front near (apart + k, y + k, 87cm) within 13cm
+touch rod_l rear near (k - apart, y + k, 87cm) within 13cm
+touch rod_r front near (apart + k, y - k, -87cm) within 13cm
+touch rod_r rear near (k - apart, y - k, -87cm) within 13cm
+
+# ---- frame, footplate, boiler ----
+fn bearing(x) = box(24cm, 34cm, 1.1m) |> bevel(1cm, 2) |> move(x, y, 0m)
+show dark((box(6.6m, 36cm, 4cm) |> bevel(8mm, 2) |> move(80cm, 98cm, 50cm)) + (box(6.6m, 36cm, 4cm) |> bevel(8mm, 2) |> move(80cm, 98cm, -50cm)) + bearing(0m) + bearing(apart) + bearing(0m - apart)
+  + (for n in 0..4: box(6cm, 80cm, 1.04m) |> move(-2.3m + n*1.65m, 1.55m, 0m)))
+show red((box(80cm, 1.5m, 1.36m) |> bevel(2cm, 3) |> move(3.65m, 1.25m, 0m)) + (box(12cm, 36cm, 2.7m) |> bevel(1.5cm, 3) |> move(4.2m, 1.8m, 0m)))
+show dark(box(6.7m, 4cm, 2.7m) |> bevel(8mm, 2) |> move(80cm, 1.96m, 0m))
+show green(cylinder(62cm, 5.2m, 96) |> bevel(1cm, 2) |> rotate_z(-90deg) |> move(-2.1m, 2.56m, 0m))
+show steel(for n in 0..5: lathe(96, 61cm,-2cm, 62.6cm,-2cm, 62.6cm,2cm, 61cm,2cm, 61cm,-2cm) |> rotate_z(-90deg) |> move(-1.9m + n*1.2m, 2.56m, 0m))
+show dark((cylinder(63.5cm, 1m, 96) |> bevel(1.5cm, 3) |> rotate_z(-90deg) |> move(3.1m, 2.56m, 0m)) + (cylinder(46cm, 6cm, 64) |> bevel(2cm, 3) |> rotate_z(-90deg) |> move(4.08m, 2.56m, 0m))
+  + (lathe(48, 19cm,0cm, 15cm,18cm, 14cm,60cm, 18cm,72cm, 18cm,78cm, 12cm,78cm, 12cm,4cm, 19cm,0cm) |> move(3.6m, 3.13m, 0m)))
+show green(lathe(48, 0cm,-10cm, 34cm,-10cm, 28cm,6cm, 26cm,28cm, 20cm,40cm, 8cm,46cm, 0cm,47cm) |> move(90cm, 3.13m, 0m))
+
+# ---- a short piece of track, with stands that keep the wheels just off the rails ----
+fn rail(z) = (box(7.6m, 4cm, 7cm) |> bevel(6mm, 2) |> move(70cm, -3cm, z)) + (box(7.6m, 9cm, 2cm) |> move(70cm, -9cm, z)) + (box(7.6m, 2cm, 14cm) |> move(70cm, -14cm, z))
+show steel(rail(73cm) + rail(-73cm))
+show (for n in 0..13: box(24cm, 14cm, 2.5m) |> bevel(1cm, 2) |> move(-2.9m + n*60cm, -22cm, 0m)) |> paint("#4a3a2c", 0.9)
+show dark(for n in 0..4: box(22cm, 1.0m, 40cm) |> bevel(1cm, 2) |> move(-2.3m + n*1.8m, 34cm, 0m)) + dark(for n in 0..4: box(22cm, 10cm, 1.02m) |> move(-2.3m + n*1.8m, 85cm, 0m))
+
+clip run(1.6s) loop { drivers spin -1turn }
+# standing still, the blocks go down in their links: the valves change over for running backward
+clip reverse(2.5s) {
+  left_block   0cm -> -32cm smooth
+  right_block  0cm -> -32cm smooth
+}

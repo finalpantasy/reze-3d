@@ -1,0 +1,14 @@
+# Hanging shop board on a wrought iron wall bracket with chains. sign shop hanging
+let board_w = 60cm
+let board_h = 35cm
+let iron = "#26282b"
+let plate = box(2cm, 40cm, 12cm) |> move(0m, 2.2m, 0m) |> bevel(4mm)
+let arm = tube(1.2cm, 3cm, 0m,2.32m,0m, 75cm,2.32m,0m)
+let brace = tube(8mm, 3cm, 0m,2.05m,0m, 40cm,2.31m,0m)
+let knob = sphere(2.2cm, 20) |> move(76cm, 2.32m, 0m)
+let links = for i in 0..2: for j in 0..4: torus(1.6cm, 4mm, 16, 6) |> rotate_x(90deg) |> rotate_y(j*90deg) |> move(18cm + i*46cm, 2.29m - j*2.4cm, 0m)
+show (plate + arm + brace + knob) |> paint(iron, 0.5, 1)
+let board = box(board_w, board_h, 4cm) |> texture("wood", 40cm, "#6e4a2c", "#4a301b")
+let border = (box(board_w - 6cm, board_h - 6cm, 4.6cm) |> paint("#d9b45a", 0.35, 1)) - box(board_w - 9cm, board_h - 9cm, 10cm)
+let dot = cylinder(8cm, 5cm, 40) |> move(0m, -2.5cm, 0m) |> rotate_x(90deg) |> paint("#d9b45a", 0.35, 1)
+part board at (41cm, 2.31m, 0m) on body = ((board + border + dot) |> move(41cm, 2.03m, 0m)) + (links |> paint(iron, 0.5, 1))

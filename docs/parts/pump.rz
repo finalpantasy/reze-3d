@@ -1,0 +1,28 @@
+# belt driven water pump on a base plate, built from the library
+use "pipes"
+use "machine"
+let h = 14.8cm
+let zm = -34cm
+# base, anchor bolts, shaft stand
+show box(80cm, 1.2cm, 64cm) |> move(26cm, -0.6cm, -16cm) |> paint("#4a5057", 0.7)
+show for i in 0..2: for j in 0..2: stud_nut(16mm, 12mm) |> move(-10cm + i*72cm, 0m, -44cm + j*56cm)
+show for x in 0..2: (box(8cm, 10.5cm, 17cm) |> move(9cm + x*16cm, 5.25cm, 0m) |> paint("#4a5057", 0.7)) + (pillow_block(30mm) |> move(9cm + x*16cm, 10.5cm, 0m))
+# motor
+show (cylinder(10cm, 28cm, 48) |> rotate_z(-90deg) |> move(6cm, h, zm)) + (for i in 0..14: box(25cm, 1.6cm, 4mm) |> move(20cm, 9.6cm, 0m) |> rotate_x(i*20deg - 130deg) |> move(0m, h, zm)) + (box(20cm, 7cm, 20cm) |> move(20cm, 3.5cm, zm)) |> paint("#2f6f8f", 0.45)
+show fan_guard(20cm) |> rotate_y(90deg) |> move(34cm, h, zm)
+show junction_box(12cm, 9cm, 6cm) |> rotate_x(-90deg) |> move(20cm, h + 9.8cm, zm)
+# pump casing with suction flange, delivery valve, pipe and gauge
+show (cylinder(11cm, 9cm, 48) |> rotate_z(-90deg) |> move(36cm, h, 0m)) + (cylinder(5cm, 4cm, 32) |> rotate_z(-90deg) |> move(33cm, h, 0m)) + (box(9cm, 6cm, 14cm) |> move(40.5cm, 3cm, 0m)) |> bevel(3mm, 2) |> paint("#2f6f8f", 0.45)
+show pipe_run([45cm, h, 0m], [53cm, h, 0m], ends: "plain") + (pipe_flange() |> rotate_z(90deg) |> move(53cm, h, 0m))
+show pipe_run([40.5cm, h + 10cm, 0m], [40.5cm, h + 26cm, 0m], ends: "plain") + (pipe_flange() |> rotate_x(180deg) |> move(40.5cm, h + 26cm, 0m))
+let v = [40.5cm, h + 33.63cm, 0m]
+show gate_valve(only: "fixed") |> rotate_z(90deg) |> rotate_y(90deg) |> move(v)
+part tap at v on body spin z within 3cm = gate_valve(only: "moving") |> rotate_z(90deg) |> rotate_y(90deg) |> move(v)
+show pipe_run([40.5cm, h + 41.26cm, 0m], [40.5cm, h + 70cm, 0m], [70cm, h + 70cm, 0m])
+show dial_gauge() |> move(40.5cm, h + 20cm, 9cm)
+show tube(5mm, 0m, 40.5cm,h + 13cm,0m, 40.5cm,h + 13cm,11.5cm) |> paint("#b08d3c", 0.4, 1)
+# what turns
+part motor at (0cm, h, zm) on body spin x within 1cm = (belt_pulley(14cm) |> rotate_z(90deg)) + (cylinder(14mm, 9cm, 24) |> rotate_z(-90deg) |> move(x: -3cm)) |> move(0cm, h, zm)
+part shaft at (0cm, h, 0m) on body spin x within 1cm = (belt_pulley(28cm) |> rotate_z(90deg)) + (cylinder(14.9mm, 37cm, 24) |> rotate_z(-90deg) |> move(x: -4cm)) |> move(0cm, h, 0m)
+drive shaft = motor*0.5
+clip run(2s) loop { motor spin 2turn }

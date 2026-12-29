@@ -1,0 +1,47 @@
+# A slim hound, 60 cm at the shoulder, nose at +z.
+let coat = "#8a5a34"
+let dark = "#3b2a20"
+# a curve through four points, for the bends of a leg
+fn l(y, a, b, c, d) = (y - b)*(y - c)*(y - d)/((a - b)*(a - c)*(a - d))
+warp bent(a, za, b, zb, c, zc, d, zd) = [x, y, z + za*l(y,a,b,c,d) + zb*l(y,b,a,c,d) + zc*l(y,c,a,b,d) + zd*l(y,d,a,b,c)]
+warp trunk() = [x*(1 + 0.25*z/36cm - 0.2*z*z/(36cm*36cm)), y*(1 + 0.18*z/36cm) - 1.5cm*z/36cm, z]
+fn near(y) = (y - 56cm)*(y - 56cm)/(16cm*16cm)
+fn swell(y, z) = (1 - z*z/(60cm*60cm))/(1 + near(y)*near(y)*near(y)*near(y))
+warp chest(a) = [x*(1 + a*swell(y, z)), y + a*0.6*(y - 56cm)*swell(y, z), z]
+fn egg(x, y, z) = sphere(10cm, 40) |> rotate_x(90deg) |> scale(x/10cm, y/10cm, z/10cm)
+let torso = egg(10cm, 12cm, 37cm) |> trunk() |> move(0cm, 55cm, -3cm)
+let neck = egg(6cm, 7.5cm, 17cm) |> rotate_x(-46deg) |> move(0cm, 64cm, 28cm)
+let skull = egg(6.4cm, 6.6cm, 9cm) |> move(0cm, 74.5cm, 41cm)
+let muzzle = egg(3.7cm, 3.7cm, 10cm) |> rotate_x(8deg) |> move(0cm, 72cm, 50cm)
+let tail = tube(1.7cm, 12cm, 0cm,58cm,-32cm, 0cm,51cm,-46cm, 0cm,37cm,-54cm, 0cm,28cm,-64cm) + (sphere(1.7cm, 24) |> move(0cm, 28cm, -64cm))
+let thigh = egg(5.2cm, 12cm, 8.5cm) |> rotate_x(-18deg) |> move(7.2cm, 47cm, -23cm)
+let shoulder = egg(4.6cm, 12cm, 7cm) |> rotate_x(18deg) |> move(6.8cm, 47cm, 17cm)
+# thin at the hock, thick at the thigh, round at both ends
+fn u(y) = (y - 26cm)/24cm
+fn fat(y) = 3 + 1.6*u(y) + 4*u(y)*u(y)
+warp shank(k) = [x*k*fat(y), y, z*k*fat(y)]
+let limb = sphere(24cm, 56) |> scale(1/24, 1, 1/24) |> move(0cm, 26cm, 0cm)
+let hind = limb |> shank(1) |> bent(50cm, -26cm, 34cm, -17cm, 17cm, -32cm, 3cm, -28cm) |> move(8cm, 0cm, 0cm)
+let fore = limb |> shank(0.88) |> bent(48cm, 19cm, 32cm, 12.5cm, 13cm, 15.5cm, 3cm, 17.5cm) |> move(7.6cm, 0cm, 0cm)
+fn paw(z) = (egg(3.5cm, 3.4cm, 6.2cm) |> move(0cm, 2.6cm, z)) - (box(20cm, 4cm, 30cm) |> move(0cm, -2cm, z))
+let feet = (paw(-23.5cm) |> move(8cm, 0cm, 0cm)) + (paw(21cm) |> move(7.6cm, 0cm, 0cm))
+let ear = egg(1.1cm, 6cm, 3.6cm) |> rotate_z(14deg) |> move(6.3cm, 73cm, 38cm)
+let eye = sphere(1.05cm, 24) |> lacquer("#120c08", 0.1) |> move(4.4cm, 76.4cm, 46.2cm)
+let nose = egg(1.7cm, 1.3cm, 1.5cm) |> lacquer("#141212", 0.3) |> move(0cm, 72cm, 59.4cm)
+show (torso + neck + skull + muzzle + tail |> paint(coat, 0.75)) + nose + ((thigh + shoulder + hind + fore |> paint(coat, 0.75)) + (feet |> paint("#d8c3a0", 0.8)) + (ear |> paint(dark, 0.8)) + eye |> mirror("x"))
+
+skeleton hound on body {
+  chain spine 4 = [0cm, 57cm, -30cm] [0cm, 58cm, -4cm] [0cm, 57cm, 21cm]
+  chain neck 2 on spine = [0cm, 57cm, 21cm] [0cm, 73cm, 37cm]
+  bone head on neck = [0cm, 73cm, 37cm] [0cm, 71cm, 56cm]
+  chain tail 6 on spine = [0cm, 58cm, -31cm] [0cm, 51cm, -46cm] [0cm, 37cm, -54cm] [0cm, 28cm, -64cm]
+  both bone ear on head = [5.6cm, 77cm, 38cm] [7cm, 69cm, 38cm]
+  both leg hind on spine = [8cm, 50cm, -26cm] [8cm, 34cm, -17cm] [8cm, 17cm, -32cm] [8cm, 3cm, -28cm] [8cm, 2.2cm, -19.5cm]
+  both leg fore on spine = [7.6cm, 48cm, 19cm] [7.6cm, 32cm, 12.5cm] [7.6cm, 13cm, 15.5cm] [7.6cm, 3cm, 17.5cm] [7.6cm, 2.2cm, 25cm]
+}
+morph breath = chest(0.05)
+clip walk 1s = walk() + sway(ear, up: 6deg, times: 2)
+clip trot 0.6s = trot() + sway(ear, up: 12deg, times: 2)
+clip run 0.45s = run() + sway(ear, up: 16deg)
+clip amble 0.8s = 0.5*walk() + 0.5*trot()
+clip rest 4s = idle() + look(neck, left: 30deg, up: 8deg) + key(breath, times: 2)

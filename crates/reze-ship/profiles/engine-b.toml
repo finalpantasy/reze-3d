@@ -1,0 +1,94 @@
+# Asset profile. Edit freely, or copy it and pass the path: reze ship F --for my.toml
+name = "engine-b"
+facing = "-z"
+units = "m"              # m, cm or mm
+origin = "ground-center" # ground-center (moved there), center (x and z only, height kept) or keep
+layout = "nodes"         # files: NAME_lod0.glb, NAME_lod1.glb ... | nodes: one NAME.glb (MSFT_lod) | kit: bare NAME.glb and loose pictures
+collision = "model"   # separate: NAME_col.glb | model: inside the model file
+texture_format = "ktx2_uastc"   # png, ktx2_uastc, ktx2_etc1s, ktx2_bc7; with layout kit also normal_format = "ktx2_bc5"
+extensions = ["KHR_materials_clearcoat", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_texture_transform", "KHR_texture_basisu", "MSFT_lod"]
+
+[naming]                 # {name} = part name, {n} = level, {nn} = piece number
+lod_node = "{name}_LOD{n}"
+lod_file = "{name}_lod{n}.glb"
+model_file = "{name}.glb"
+collision_file = "{name}_col.glb"
+box = "{name}_col{nn}-convcolonly"
+capsule = "{name}_cap{nn}-convcolonly"
+hull = "{name}_hull{nn}-convcolonly"
+socket_prefix = "socket_"
+
+[screen]                 # used for the switch distances
+height_px = 1080
+fov_deg = 60             # vertical
+error_px = 1.0           # a level is used once its shape error is at most this many pixels
+
+# lods = share of triangles per level (first is 1.0); max_error = share of model size
+# collision_error_cm = how far any point of a collision shape may stick out of the model
+[kind.vehicle]
+triangles = 350000
+lods = [1.0, 0.35, 0.12, 0.04]
+max_error = 0.04
+collision_pieces = 64
+collision_error_cm = 25
+px_per_m = 320
+texture_min = 64
+texture_max = 2048
+materials = 48
+file_mb = 40
+
+[kind.prop]
+triangles = 40000
+lods = [1.0, 0.4, 0.15]
+max_error = 0.05
+collision_pieces = 8
+collision_error_cm = 8
+px_per_m = 1024
+texture_min = 64
+texture_max = 1024
+materials = 16
+file_mb = 16
+
+[kind.building]
+triangles = 150000
+lods = [1.0, 0.4, 0.12, 0.04]
+max_error = 0.03
+collision_pieces = 64
+collision_error_cm = 40
+px_per_m = 128
+texture_min = 64
+texture_max = 1024
+materials = 32
+file_mb = 40
+
+[kind.creature]
+triangles = 60000
+lods = [1.0, 0.5, 0.2, 0.08]
+max_error = 0.03
+collision_pieces = 16
+collision_error_cm = 12
+px_per_m = 512
+texture_min = 64
+texture_max = 2048
+materials = 40
+file_mb = 30
+
+[kind.plant]
+triangles = 30000
+lods = [1.0, 0.4, 0.12]
+max_error = 0.08
+collision_pieces = 4
+collision_error_cm = 40
+px_per_m = 256
+texture_min = 64
+texture_max = 1024
+materials = 8
+file_mb = 16
+
+[importer]               # what the engine's importer does by itself; "names" and "detail levels" warn about it
+# Checked in Godot 4.8 (resource_importer_scene.cpp, _teststr): digits, spaces and _ at the end are skipped,
+# then a name ending in -word or _word is acted on, any case. Words that need a mesh on the node are left
+# out of `node`: with layout = "nodes" the meshes sit on the _LOD children.
+node = { noimp = "Godot drops it and what is under it", vehicle = "Godot makes it a VehicleBody3D", wheel = "Godot makes it a VehicleWheel3D" }
+mesh = { col = "Godot adds collision to it", convcol = "Godot adds convex collision to it", occ = "Godot makes an occluder of it" }
+levels = "Godot does not read MSFT_lod, so only LOD0 is imported; keep its own levels on (meshes/generate_lods, the default)"

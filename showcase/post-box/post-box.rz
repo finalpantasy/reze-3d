@@ -1,0 +1,118 @@
+# 青波 1号  / round postbox. +Y up. The slot and main door face -Z.
+# Dimensions in mm. For fit proof use --set draft=1.
+let draft = 0
+detail 0.48mm
+let r = 172mm
+let n = 128
+let c = 1150mm
+let h = 684mm
+fn rect(w,t,d,k) = prism(d,0mm,0mm-w/2,0mm-t/2,k,w/2,0mm-t/2,k,w/2,t/2,k,0mm-w/2,t/2,k)
+# The old iron shows through the chipped enamel on high spots.
+let pockets = noise(27mm,0.28,soft: 0.24)
+let flecks = noise(2.2mm,0.136,soft: 0.194) * (0.007 + near("edges",3.6mm)) * (0.085 + pockets)
+let rolled = 0.007 + 0.027 * noise(4.5mm,0.56,soft: 0.71) + 0.68 * flecks
+# Granular iron shows through the glaze without exposing extra metal.
+let sandcast = noise(2.7mm,0.5,soft: 0.57) * (0.34 + 0.61 * noise(32mm,0.53,soft: 0.74))
+fn red(a) = if draft>0 then a |> paint("#bf2c18",0.39) else a |> enamel_paint("#c9190d",0.367) |> coat(sandcast,paint("#bd1b0f",0.458),depth: 0.177mm) |> coat(rolled,texture("cast_iron",60mm,"#8c8a86","#6f6d69"),depth: 0m-1.14mm) |> res(1024)
+fn bright(a) = if draft>0 then a |> paint("#bf2c18",0.385) else a |> enamel_paint("#c52310",0.368) |> res(512)
+fn lip(a) = if draft>0 then bright(a) else red(a) |> res(512)
+fn recess(a) = if draft>0 then a |> paint("#77180f",0.42) else a |> texture("powder_coat",50mm,"#791c11","#631e13") |> res(256)
+fn gold(a) = if draft>0 then a |> paint("#d3a865",0.46,0.81) else a |> paint("#efd397",0.41,0.58) |> coat(0.22*noise(4.2mm,0.37),dirt(0.34)) |> res(256)
+fn coal(a) = if draft>0 then a |> paint("#211c19",0.55) else a |> texture("powder_coat",52mm,"#181718","#332e28") |> res(256)
+fn iron(a) = if draft>0 then a |> paint("#72593f",0.52,0.62) else a |> texture("brushed_steel",130mm,"#937555","#443b30") |> res(256)
+fn cream(a) = if draft>0 then a |> paint("#f0e0b9",0.46) else a |> enamel_paint("#e8d7ac",0.475) |> res(256)
+fn patina(a) = if draft>0 then a else a |> coat(0.30*ramp("up",461mm,201mm),dirt(0.3)) |> coat(0.53*ramp("up",365mm,198mm)*noise(18mm,0.49),rust(0.3)) |> res(2048)
+# Aggregate, broken chalk and bugholes use spatial masks to avoid a projection
+# break on the plinth. Mill-scale pores and a darker splash line at grade.
+let paste = 0.32*noise(68mm,0.51,soft: 0.94)+0.31*noise(14mm,0.58,soft: 0.75)
+let chips = noise(3.06mm,0.30,soft: 0.57)
+let holes = noise(2.43mm,0.096,soft: 0.31)*(0.41+0.59*noise(27mm,0.59,soft: 0.43))
+fn roughcast(a) = a |> paint("#bcb5a9",0.827) |> coat(paste,paint("#908c83",0.77),depth: 0m-0.91mm) |> coat(0.75*chips,paint("#d3cec2",0.85),depth: 0.24mm)
+fn ceramic(a) = if draft>0 then a |> paint("#a9a18c",0.78) else roughcast(a) |> coat(holes,paint("#736b5b",0.91),depth: 0m-0.98mm) |> coat(0.82*ramp("up",82mm,0mm),dirt(0.46)) |> res(1024)
+fn screw(d) = iron(lathe(20,0mm,0mm,d,0mm,d,d*0.21,d*0.9,d*0.38,d*0.68,d*0.5,d*0.47,d*0.54,0mm,d*0.56) - (box(d*1.32,d*0.6,d*0.245) |> move(0mm,d*0.63,0mm))) 
+fn backer(a) = a - (cylinder(172.08mm,1640mm,n) |> move(0mm,-74mm,0mm))
+fn mount(a) = a |> rotate_x(90deg) |> move(0mm,c,0mm)
+fn casting(a) = lip(backer(a))
+
+# Concrete, staged foot mouldings and column. The head is a separate hinged casting.
+part Stone at (0mm,0mm,0mm) = ceramic(lathe(n,0mm,0mm,268mm,0mm,274mm,3mm,277mm,14mm,277mm,48mm,275mm,139mm,273mm,156mm,268mm,165mm,261mm,171mm,252mm,174mm,228mm,175mm,0mm,175mm))
+part Shoe at (0mm,175mm,0mm) = patina(red(lathe(n,0mm,175mm,209mm,175mm,214mm,176mm,217mm,180mm,217mm,202mm,216mm,208mm,213mm,213mm,206mm,217mm,196mm,219mm,191mm,222mm,189mm,225mm,189mm,230mm,192mm,233mm,192mm,244mm,189mm,249mm,183mm,251mm,181mm,253mm,181mm,256mm,184mm,259mm,185mm,264mm,184mm,269mm,180mm,273mm,175mm,275mm,r,281mm,r,288mm,0mm,288mm)))
+part Column at (0mm,288mm,0mm) = patina(red(cylinder(r,656mm,n) |> move(0mm,288mm,0mm)))
+part Bead at (0mm,944mm,0mm) = lip(lathe(n,0mm,944mm,r,944mm,174mm,947mm,178mm,948mm,181mm,951mm,183mm,956mm,184mm,963mm,183mm,969mm,180mm,974mm,176mm,978mm,170mm,981mm,r,984mm,0mm,984mm))
+part Drum at (0mm,984mm,0mm) = red(cylinder(r,326mm,n) |> move(0mm,984mm,0mm))
+part Cornice at (0mm,1310mm,0mm) = red(lathe(n,0mm,1310mm,r,1310mm,174mm,1315mm,180mm,1318mm,186mm,1320mm,191mm,1325mm,192mm,1331mm,192mm,1339mm,190mm,1343mm,185mm,1346mm,181mm,1347mm,180mm,1351mm,181mm,1356mm,186mm,1360mm,189mm,1362mm,0mm,1362mm))
+part Roof at (0mm,1362mm,0mm) = red(lathe(n,0mm,1362mm,193mm,1362mm,197mm,1365mm,199mm,1369mm,199mm,1376mm,198mm,1380mm,195mm,1383.8mm,191mm,1385.6mm,187.5mm,1386.3mm,184.5mm,1385.9mm,181.7mm,1384.8mm,180mm,1384.6mm,178.5mm,1385.4mm,177.1mm,1387.8mm,174mm,1391.5mm,166mm,1396mm,137mm,1405mm,104mm,1413mm,70mm,1419mm,35mm,1422mm,22mm,1422.5mm,0mm,1422.5mm))
+part Knob at (0mm,1422.5mm,0mm) = bright(lathe(48,0mm,1422.5mm,22mm,1422.5mm,24mm,1424mm,25mm,1429mm,24.5mm,1434mm,22mm,1440mm,18mm,1445mm,13mm,1448mm,6mm,1450mm,0mm,1450mm))
+
+# Cast saddle, a true recessed opening and a curved drip lip above it.
+# The back tangent is measured along the cylindrical drum, not a flat ring.
+warp saddle() = [x,y,-203mm + (z+203mm)*(203mm-sqrt(172.08mm*172.08mm-x*x))/100mm]
+let socket = mount(lathe(n,0mm,-203mm,138mm,-203mm,138.5mm,-179mm,139.5mm,-157mm,141.4mm,-138mm,144mm,-123mm,147.5mm,-113mm,151.8mm,-107.1mm,155.4mm,-104mm,158.2mm,-103.15mm,159.18mm,-102.94mm,159.18mm,-97mm,0mm,-97mm)) |> saddle()
+part Socket at (0mm,c,-160mm) = casting(socket)
+let gorge = rect(181mm,34mm,5mm,4mm) |> move(0mm,c+38mm,-205.5mm)
+part Throat at (0mm,c+38mm,-203mm) = coal(gorge)
+part Collar at (0mm,c,-203mm) = red(mount(lathe(n,0mm,-208mm,139mm,-208mm,138.6mm,-206mm,138mm,-203mm,0mm,-203mm)) - (rect(181.2mm,34.2mm,8mm,4mm) |> move(0mm,c+38mm,-205.5mm)))
+let plate = mount(lathe(n,0mm,-231mm,136mm,-231mm,139mm,-228mm,139mm,-208mm,0mm,-208mm))
+let letterbox = rect(176mm,29mm,70mm,5.9mm) |> move(0mm,c+38mm,-221mm)
+let easing = rect(182.2mm,35.2mm,13mm,8.9mm) |> bevel(3.6mm,4) |> move(0mm,c+38mm,-233.9mm)
+part Shield at (0mm,c,-220mm) = red((plate - easing) - letterbox)
+part Moulding at (0mm,c,-231mm) = lip(mount(lathe(n,129mm,-231mm,130mm,-235mm,133mm,-238mm,137mm,-239mm,141mm,-238mm,144mm,-235mm,145mm,-231mm,145mm,-220mm,143mm,-217mm,139.08mm,-216mm,139.08mm,-228mm,136.08mm,-231mm,129mm,-231mm)))
+# The sector's swept arc follows the round opening. Roll the leading edge and return both ends.
+let canopy = lathe(48,120mm,-231mm,119mm,-238mm,116mm,-246mm,111mm,-256mm,104mm,-266mm,99mm,-271mm,96mm,-276mm,95mm,-281mm,97mm,-285mm,101mm,-288mm,106mm,-288mm,110mm,-285mm,112mm,-281mm,111mm,-276mm,114mm,-271mm,120mm,-264mm,126mm,-255mm,131mm,-245mm,133mm,-238mm,134mm,-231mm,120mm,-231mm,angle: 126deg) |> rotate_x(90deg) |> rotate_z(27deg)
+warp flare() = [x+x*(-231mm-z)/480mm,y+x*x/1060mm*(-231mm-z)/57mm,-231mm+(z+231mm)*(1-1.52*(x*x/(x*x+y*y))*(x*x/(x*x+y*y)))]
+let hood = canopy |> edges(border(facing(0.45399,-0.89101,0,1deg) or facing(-0.45399,-0.89101,0,1deg))) |> bevel_edges(2.23mm,3) |> flare()
+part Visor at (0mm,c+40mm,-231mm) = red(hood |> move(0mm,c-20mm,0mm))
+part Kanji at (0mm,c-21mm,-231mm) = cream(text3d("郵〒便",40.5mm,3.3mm) |> rotate_y(180deg) |> move(0mm,c-21mm,-232.65mm))
+part Mark at (0mm,c-77mm,-231mm) = cream(text3d("POST",29.5mm,2.21mm) |> scale(0.943,1,1) |> bevel(0.34mm,2) |> rotate_y(180deg) |> move(0mm,c-77mm,-232.105mm))
+
+# Service door. Hinges on the right, bronze key escutcheon on the left.
+fn atdoor(a,d) = a |> move(0mm,h,d)
+warp swell() = [x*(1+0.145*(z+188mm)/88mm),y*(1+0.159*(z+188mm)/88mm),z]
+part Portal at (0mm,h,-154mm) = casting(rect(208mm,243mm,87mm,15.8mm) |> bevel(7.2mm,4) |> move(0mm,0mm,-144.5mm) |> swell() |> move(0mm,h,0mm))
+let rim = rect(204mm,239mm,15mm,9mm) - rect(174mm,206mm,34mm,4.3mm)
+part DoorFrame at (0mm,h,-188mm) = red(atdoor(rim |> bevel(1.45mm,2),-195.5mm))
+part Packing at (0mm,h,-188mm) = coal(atdoor(rect(173.5mm,205.5mm,3mm,4.65mm),-189.5mm))
+let lift = rect(66mm,31mm,34mm,2mm) |> move(0mm,-72mm,0mm)
+part Hatch at (0mm,h,-191mm) = red(atdoor((rect(171mm,203mm,9mm,4mm) - lift) |> bevel(1.27mm,2),-195.5mm))
+# A shallow bead stiffens the hatch. Break it around the hinge leaves.
+let swage = tube(2.09mm,6.15mm,-75.95mm,72.8mm,0mm,-75.95mm,92.95mm,0mm,75.95mm,92.95mm,0mm,75.95mm,-92.95mm,0mm,-75.95mm,-92.95mm,0mm,-75.95mm,-72.8mm,0mm)
+let spine = cylinder(2.09mm,82.4mm,16) |> move(-75.95mm,-41.2mm,0mm)
+part Pressing at (0mm,h,-200mm) = bright(atdoor((swage + spine) |> slice("-z",0.42mm),-200.42mm))
+part Well at (0mm,h-72mm,-191mm) = recess(rect(65.6mm,30.6mm,1.8mm,2mm) |> bevel(0.43mm,1) |> move(0mm,h-72mm,-191.9mm))
+part Grip at (0mm,h-72mm,-200mm) = lip(rect(69mm,6mm,5.8mm,2.65mm) |> bevel(1.12mm,2) |> move(0mm,h-55mm,-202.9mm))
+let barrel = lathe(24,0mm,0mm,6.4mm,0mm,7.5mm,1.7mm,7.5mm,11mm,7mm,12mm,7.5mm,13mm,7.5mm,44mm,7mm,45mm,7.5mm,46mm,7.5mm,55mm,6mm,57mm,0mm,57mm)
+# The lugs wrap the barrel with 0.07 mm clearance.
+fn knuckle(a) = a - (cylinder(7.57mm,80mm,24) |> move(-94mm,-40mm,-211.2mm))
+let root = knuckle(rect(11.7mm,9mm,7.7mm,1.2mm) |> bevel(0.51mm,1) |> move(-94mm,0mm,-206.85mm))
+let tang = knuckle((rect(20.4mm,26.4mm,7.25mm,4.18mm) |> bevel(1.18mm,3) |> move(-78.05mm,0mm,-203.625mm)) - (box(24mm,40mm,12mm) |> move(-98.7mm,0mm,-197.2mm)))
+part Braces at (-94mm,h,-203mm) = for i in 0..2: bright((root |> move(0mm,-22mm,0mm)) + (root |> move(0mm,22mm,0mm))) |> move(0mm,h-57mm+i*114mm,0mm)
+part Hinge at (-94mm,h,-211.2mm) = for i in 0..2: lip(barrel |> move(-94mm,h-85.5mm+i*114mm,-211.2mm))
+part Leaves at (-86mm,h,-202mm) = for i in 0..2: lip(tang |> move(0mm,h-57mm+i*114mm,0mm))
+part Screws at (-75mm,h,-211mm) = for i in 0..2: screw(4.1mm) |> rotate_y(25deg+i*42deg) |> rotate_x(-90deg) |> move(-76mm,h-57mm+i*114mm,-207.25mm)
+part Pins at (-94mm,h,-211.2mm) = for i in 0..2: iron(lathe(20,0mm,0mm,3.8mm,0mm,4.8mm,0.9mm,4.6mm,2.1mm,3mm,3mm,0mm,3mm) |> move(-94mm,h-28.5mm+i*114mm,-211.2mm))
+let slot = prism(18mm,0mm,-3.2mm,-9.8mm,0.5mm,3.2mm,-9.8mm,0.5mm,2.2mm,-1.2mm,0.32mm,5mm,2.2mm,1.7mm,4.1mm,6.2mm,1.8mm,0mm,8.6mm,2.2mm,-4.1mm,6.2mm,1.8mm,-5mm,2.2mm,1.7mm,-2.2mm,-1.2mm,0.32mm)
+part Escutcheon at (58mm,h,-200mm) = iron(((lathe(36,0mm,0mm,11.7mm,0mm,11.95mm,0.3mm,11.85mm,0.66mm,11.35mm,1.02mm,10.94mm,1.4mm,10.54mm,1.52mm,10mm,1.6mm,9.7mm,1.3mm,0mm,1.3mm) |> rotate_x(-90deg)) - slot) |> move(58mm,h,-200.33mm))
+part Keyway at (58mm,h,-200mm) = coal(cylinder(11.4mm,0.33mm,36) |> rotate_x(-90deg) |> move(58mm,h,-200mm))
+# Collection schedule and side notice. The fasteners go through the enamel signs.
+fn card(a) = if draft>0 then a |> paint("#e9d8b3",0.39) else a |> enamel_paint("#e7d4ae",0.38) |> decal("prints/hours.png",129mm,"back") |> res(1024)
+part Board at (0mm,879mm,-169mm) = casting(rect(141mm,105mm,27mm,5mm) |> bevel(1.81mm,2) |> move(0mm,879mm,-164.5mm))
+part Schedule at (0mm,879mm,-178mm) = card(rect(135mm,99mm,2.3mm,3.9mm) |> bevel(0.47mm,1) |> move(0mm,879mm,-179.15mm))
+part Tacks at (0mm,879mm,-180.3mm) = for i in 0..2: screw(4.1mm) |> rotate_x(-90deg) |> move(60mm,837mm+i*84mm,-180.3mm) |> mirror("x")
+fn leftward(a) = a |> rotate_y(-61.875deg)
+fn label(a) = if draft>0 then a |> paint("#e7dbc0",0.43) else a |> enamel_paint("#e7d9b8",0.46) |> decal("prints/side.png",41.7mm,"right") |> coat((near([0mm,716mm,-174mm],6.8mm)+near([0mm,870mm,-174mm],7mm))*noise(1.6mm,0.47),dirt(0.34)) |> res(1024)
+part Notice at (0mm,793mm,0mm) = leftward(label(rect(46mm,169mm,2mm,3.8mm) |> bevel(0.51mm,1) |> move(0mm,793mm,-173mm)))
+part Pegs at (0mm,793mm,0mm) = for i in 0..2: screw(3.45mm) |> rotate_x(-90deg) |> move(0mm,716mm+i*154mm,-174mm) |> leftward()
+
+# Rear split, cast-in maker's boss, bronze foundry mark, drain plugs and foot bolts.
+fn line(y,w) = box(2.2mm,w,0.87mm) |> bevel(0.39mm,2) |> move(0mm,y,172.435mm)
+part Rib at (0mm,518mm,172mm) = bright(line(876mm,135.8mm) + line(518mm,459.8mm))
+part Parting at (0mm,1147mm,172mm) = bright(line(1147mm,325.8mm))
+part Pad at (0mm,778mm,170mm) = casting(rect(160mm,59.7mm,33mm,7mm) |> bevel(1.1mm,1) |> move(0mm,778mm,159mm))
+fn brass(a) = if draft>0 then iron(a) else a |> paint("#89623b",0.455,0.79) |> coat(0.45*noise(12.6mm,0.41,soft: 0.7),paint("#5f5036",0.54,0.48),depth: 0m-0.051mm) |> coat(0.41*near("edges",2.9mm),paint("#ce9650",0.423,0.72)) |> res(512)
+part Maker at (0mm,778mm,175.5mm) = brass(rect(155mm,54mm,3.7mm,4mm) |> bevel(0.91mm,2) |> move(0mm,778mm,177.35mm))
+part Inscription at (0mm,778mm,179.2mm) = cream(text3d("青波鋳造",16mm,1.4mm) |> move(0mm,786mm,179.9mm))
+part Serial at (0mm,768mm,179.2mm) = gold(text3d("A  2 4 1 7",10.7mm,1.45mm) |> move(0mm,765mm,179.925mm))
+part Rivets at (0mm,778mm,179.2mm) = screw(5.6mm) |> rotate_x(90deg) |> move(65mm,778mm,179.2mm) |> mirror("x")
+let washer = lathe(32,0mm,0mm,14mm,0mm,15mm,1mm,15mm,2.8mm,14mm,4mm,0mm,4mm)
+let plug = lathe(6,0mm,4mm,10mm,4mm,10.9mm,5.3mm,10.9mm,11mm,9.6mm,12.4mm,0mm,12.4mm)
+part Drains at (0mm,329mm,164mm) = iron((washer + plug) |> rotate_x(90deg) |> move(0mm,329mm,172mm) |> rotate_y(22.5deg) |> mirror("x"))

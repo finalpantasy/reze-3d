@@ -1,0 +1,18 @@
+# Panel door in a frame, on two hinges, with a clip that swings it open. building animation
+let w = 90cm
+let h = 2.05m
+let t = 4cm
+let front = 6cm
+let pin_x = -w/2 - 2.5mm
+let pin_z = front + 6mm
+let jamb = box(8cm, h + 5cm, 12cm) |> move(w/2 + 4.5cm, (h + 5cm)/2, 0m) |> mirror("x")
+let lintel = box(w + 1.4cm, 8cm, 11.6cm) |> move(0m, h + 8cm, 0m)
+let cap = box(w + 18cm, 4cm, 13cm) |> move(0m, h + 13.6cm, 0m)
+show (jamb + lintel + cap) |> paint("#e8e4da", 0.6)
+fn pin(y) = cylinder(7mm, 10cm, 24) |> move(pin_x, y, pin_z)
+show (pin(25cm) + pin(h - 25cm)) |> paint("#8d8a84", 0.35, 1)
+let leaf = box(w, h, t) |> move(0m, h/2 + 1cm, front - t/2)
+let recess = (box(w - 24cm, 70cm, 2cm) |> move(0m, 50cm, front)) + (box(w - 24cm, 90cm, 2cm) |> move(0m, 1.45m, front))
+let knob = (sphere(3cm, 24) |> move(w/2 - 8cm, 1m, front + 4cm)) + (cylinder(1cm, 4cm, 16) |> rotate_x(90deg) |> move(w/2 - 8cm, 1m, front))
+part leaf at (pin_x, 0m, pin_z) on body hinge y -100deg..0deg within 8mm = ((leaf - recess) |> texture("wood", 90cm, "#7d5232", "#5c3a20")) + (knob |> paint("#c9a24a", 0.3, 1))
+clip open(1.5s) { leaf 0s: 0deg, 1.5s: -100deg smooth }

@@ -1,0 +1,8 @@
+# Open ended wrench, flat steel with a hanging hole. tool spanner
+let t = 9mm
+let shaft = box(2.2cm, t, 18cm) |> bevel(2mm)
+fn jaw(r, gap) = cylinder(r, t, 40) - (box(gap, 3*t, 2*r) |> move(0m, t, r*0.75))
+let open = jaw(3cm, 2.6cm) |> move(0m, -t/2, 10.5cm)
+let eye = cylinder(2cm, t, 40) - (cylinder(8mm, 3*t, 24) |> move(0m, -t, 0m))
+let ring = eye |> move(0m, -t/2, -10.5cm)
+show (shaft + open + ring) |> paint("#a4a9ae", 0.35, 1) |> move(0m, t/2, 0m)

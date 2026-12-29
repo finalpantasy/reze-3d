@@ -1,0 +1,8 @@
+# A small square: two finished models, 48 copies, a lamp and the camera.
+part ground = box(24m, 10cm, 16m) |> move(0m, -5cm, 0m) |> paint("#77736b", 0.8)
+part posts = for i in 0..20: model("bollard.rz") |> move(i*1.2m - 11.4m, 0m, 6m)
+part benches = model("bench.rz") |> grid(4, 1, 2, 5m)
+part loose = model("bollard.rz") |> scatter(ground, 20, 3, 0.7, 1.1)
+show bulb("#ffc58a", 4000) |> move(0m, 3m, 0m)
+film --eye -9,2.2,11 --look 0,0.6,0 --lens 32 --fstop 5.6
+film --env sky --sun 200:8 --ground none

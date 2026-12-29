@@ -1,0 +1,33 @@
+# Wheels turn about the x axis and are centered on the origin; the outer face looks to +x.
+
+fn alloy(m) = m |> paint("#c4c8cc", 0.25, 1)
+fn rubber(m) = m |> paint("#1a1a1b", 0.85)
+fn out(m) = m |> rotate_z(-90deg)
+
+# road tyre with grooves; `rim` is the radius of the opening
+fn tyre(r = 32cm, wide = 21cm, rim = 21cm) = {
+  let w = wide/2
+  let s = r - rim
+  let g = s*0.07
+  let ring = lathe(96, rim,w*-0.72, rim + s*0.2,w*-0.9, rim + s*0.5,w*-1.0, rim + s*0.78,w*-0.94, r - g*0.5,w*-0.78, r,w*-0.6,
+    r,w*-0.44, r - g,w*-0.42, r - g,w*-0.32, r,w*-0.3, r,w*-0.06, r - g,w*-0.05, r - g,w*0.05, r,w*0.06, r,w*0.3, r - g,w*0.32, r - g,w*0.42, r,w*0.44,
+    r,w*0.6, r - g*0.5,w*0.78, rim + s*0.78,w*0.94, rim + s*0.5,w*1.0, rim + s*0.2,w*0.9, rim,w*0.72, rim - 4mm,w*0.6, rim - 4mm,w*-0.6, rim,w*-0.72)
+  let slot = box(s*0.05, wide*0.17, s*0.2)
+  out(rubber(ring - (for i in 0..40: (slot |> move(0m, w*0.72, r) |> rotate_y(i*9deg)) + (slot |> move(0m, w*-0.72, r) |> rotate_y(i*9deg + 4.5deg)))))
+}
+
+# spoked rim with a hub and wheel nuts
+fn rim(r = 21cm, wide = 19cm, spokes = 5, nuts = 5) = {
+  let w = wide/2
+  let barrel = lathe(80, r*0.9,w*-0.9, r*1.0,w*-1.0, r*1.03,w*-0.94, r*0.96,w*-0.72, r*0.94,w*0.7, r*1.03,w*0.94, r*1.0,w*1.02, r*0.93,w*0.92, r*0.88,w*0.68, r*0.88,w*-0.8, r*0.9,w*-0.9)
+  let hub = lathe(48, 0m,w*0.1, r*0.36,w*0.1, r*0.36,w*0.42, r*0.31,w*0.5, r*0.16,w*0.52, r*0.15,w*0.66, r*0.12,w*0.7, 0m,w*0.7)
+  let spoke = prism(r*0.15, r*0.03, r*-0.13,r*0.2,0m, r*0.13,r*0.2,0m, r*0.09,r*0.6,r*0.5, r*0.14,r*0.93,0m, r*-0.14,r*0.93,0m, r*-0.09,r*0.6,r*0.5) |> rotate_x(90deg) |> rotate_x(-6deg) |> move(y: w*0.4)
+  let ring = for i in 0..nuts: cylinder(r*0.045, w*0.14, 6) |> move(r*0.24, w*0.46, 0m) |> rotate_y(i*360deg/nuts) |> name("nut")
+  out(alloy(barrel + hub + (for i in 0..spokes: spoke |> rotate_y(i*360deg/spokes))) + (ring |> paint("#7c8086", 0.3, 1)))
+}
+
+# complete wheel: tyre, rim and nuts
+fn wheel(r = 32cm, wide = 21cm, rim_r = 21cm, spokes = 5) = tyre(r, wide, rim_r) + rim(rim_r, wide*0.92, spokes)
+
+# plain caster-style wheel for carts, solid tyre on a disc
+fn cart_wheel(r = 10cm, wide = 3.5cm) = out(rubber(lathe(48, r*0.78,wide*-0.42, r*0.96,wide*-0.5, r,wide*-0.36, r,wide*0.36, r*0.96,wide*0.5, r*0.78,wide*0.42, r*0.78,wide*-0.42)) + alloy(lathe(48, r*0.12,wide*-0.55, r*0.28,wide*-0.55, r*0.32,wide*-0.2, r*0.8,wide*-0.2, r*0.8,wide*0.2, r*0.32,wide*0.2, r*0.28,wide*0.55, r*0.12,wide*0.55, r*0.12,wide*-0.55)))

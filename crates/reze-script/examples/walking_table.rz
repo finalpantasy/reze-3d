@@ -1,0 +1,14 @@
+# A four-legged walker: legs drawn with tube(), a leg chain for each, walk and trot clips.
+let body = box(36cm, 14cm, 60cm) |> bevel(3cm, 4) |> move(0m, 46cm, 0m)
+let head = box(20cm, 16cm, 18cm) |> bevel(3cm, 4) |> move(0m, 56cm, 34cm)
+let eye = sphere(2cm, 16) |> move(5cm, 58cm, 43cm) |> mirror("x")
+fn limb(z) = tube(4cm, 4.2cm, 14cm,43cm,z, 14cm,24cm,z + 7cm, 14cm,4cm,z, 14cm,4cm,z + 12cm) + (sphere(4cm, 20) |> move(14cm, 43cm, z))
+show (body + head |> paint("#3f6f8a", 0.45, 0.3)) + (limb(20cm) + limb(-22cm) |> mirror("x") |> paint("#2b2d30", 0.5, 0.6)) + (eye |> paint("#f2e9c8", 0.3))
+skeleton walker {
+  chain spine 2 = [0cm, 46cm, -26cm] [0cm, 46cm, 26cm]
+  bone head on spine = [0cm, 50cm, 26cm] [0cm, 57cm, 40cm]
+  both leg fore on spine = [14cm,43cm,20cm] [14cm,24cm,27cm] [14cm,4cm,20cm] [14cm,3cm,25cm] [14cm,3cm,29cm]
+  both leg hind on spine = [14cm,43cm,-22cm] [14cm,24cm,-15cm] [14cm,4cm,-22cm] [14cm,3cm,-17cm] [14cm,3cm,-13cm]
+}
+clip walk 1.2s = walk() + look(head, left: 15deg)
+clip trot 0.7s = trot()

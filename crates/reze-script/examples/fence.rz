@@ -1,0 +1,9 @@
+# Picket fence section with pointed boards and two rails. building garden
+let n = 12
+let gap = 15cm
+let w = n * gap
+let picket = prism(2cm, 3mm, -4.5cm,0m,0m, 4.5cm,0m,0m, 4.5cm,90cm,0m, 0m,98cm,5mm, -4.5cm,90cm,0m)
+let pickets = for i in 0..n: picket |> move((i - (n - 1)/2) * gap, 4cm, 3cm)
+let rails = (box(w, 7cm, 4cm) |> move(0m, 28cm, 0m)) + (box(w, 7cm, 4cm) |> move(0m, 74cm, 0m))
+let posts = box(9cm, 1.1m, 9cm) |> move(w/2 + 4cm, 55cm, 0m) |> mirror("x")
+show (pickets + rails + posts) |> texture("wood", 60cm, "#e6e0d2", "#cfc6b2")

@@ -1,0 +1,10 @@
+# Expected: 3 parts; Ø28 x 4 mm flange, Ø16 x 24 mm sleeve, Ø8 bore through y=0..28 with both mouths beveled.
+# Separate coaxial collar is Ø22 x 4 mm at y=33..37, with a 5 mm axial gap and its own clean Ø8 bore.
+# Stop pin is Ø1.5, centered y=18/z=0, spanning x=3..8; partial off-axis blockage y=17.25..18.75, centerline stays clear.
+let blank = cylinder(14mm, 4mm, 64) + (cylinder(8mm, 24mm, 48) |> move(0mm, 4mm, 0mm))
+let bore = cylinder(4mm, 30mm, 48) |> move(0mm, -1mm, 0mm)
+let bushing = (blank - bore) |> bevel(1mm, 2)
+part bushing = bushing
+let collar = (cylinder(11mm, 4mm, 48) - (cylinder(4mm, 6mm, 32) |> move(0mm, -1mm, 0mm))) |> move(0mm, 33mm, 0mm)
+part collar = collar
+part stop = cylinder(0.75mm, 5mm, 16) |> rotate_z(-90deg) |> move(3mm, 18mm, 0mm)

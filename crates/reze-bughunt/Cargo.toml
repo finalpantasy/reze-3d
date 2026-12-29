@@ -1,0 +1,18 @@
+[package]
+name = "reze-bughunt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Random-script fault finder. Not part of the product.
+[dependencies]
+glam.workspace = true
+reze-script.workspace = true
+reze-scene.workspace = true
+reze-protocol.workspace = true
+reze-export.workspace = true
+reze-geom.workspace = true
+reze-ops.workspace = true
+reze-types.workspace = true
+serde_json.workspace = true

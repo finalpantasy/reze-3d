@@ -1,0 +1,179 @@
+# 青波通話 / AP-7  •  stainless public telephone pedestal
+# Dimensions in mm, street +Z. Service side -Z. --set draft=1 for contact proof.
+# Two-piece rain cowl over folded cheeks and maintenance slot. The sidefolds
+# end at the writing shelf. Foot plate anchors, armored drop and ferrules.
+# A curved handset beside an inclined electronic and coin control panel.
+let draft = 0
+detail 0.65mm
+fn blank(w,h,d,r) = prism(d,0mm,0mm-w/2,0mm-h/2,r,w/2,0mm-h/2,r,w/2,h/2,r,0mm-w/2,h/2,r)
+fn trim(w,h,d,r,e) = blank(w,h,d,r) |> bevel(e,1)
+fn dark(a) = if draft>0 then a |> paint("#29292b",0.53) else a |> texture("powder_coat",74mm,"#1b1b1a","#333133") |> res(256)
+fn chrome(a) = if draft>0 then a |> paint("#c2c1bd",0.305,0.9) else a |> texture("brushed_steel",125mm,"#d5d2c9","#afaba3") |> res(256)
+fn zinc(a) = if draft>0 then a |> paint("#8b887d",0.5,0.73) else a |> texture("brushed_steel",300mm,"#b0a99b","#8f8a7e") |> res(512)
+fn soot(a) = if draft>0 then a |> paint("#454245",0.47,0.66) else a |> texture("powder_coat",210mm,"#423e3d","#514e49") |> coat(0.46*ramp("up",315mm,110mm),dirt(0.55)) |> coat(noise(13mm,0.36)*ramp("up",145mm,87mm),rust(0.65)) |> res(1024)
+fn satin(a) = if draft>0 then a |> paint("#acaaa4",0.37,0.74) else a |> texture("brushed_steel",295mm,"#c1bdb4","#948f8b") |> res(512)
+fn sheet(a) = if draft>0 then satin(a) else satin(a) |> coat(0.17*noise(113mm,0.64,soft: 0.87),dirt(0.24)) |> coat(0.51*ramp("up",735mm,635mm)*noise(53mm,0.56)*near("edges",54mm),dirt(0.43)) |> res(2048)
+fn stone(a) = if draft>0 then a |> paint("#b8afa3",0.81) else a |> texture("concrete",500mm,"#bbb2a2","#a29a8b") |> coat(0.72*ramp("up",38mm,0mm),dirt(0.63)) |> coat(noise(3.7mm,0.16,soft: 0.24),paint("#77685a",0.76),depth: 0m-0.82mm) |> res(1024)
+fn shellpaint(a) = if draft>0 then a |> paint("#585456",0.52,0.5) else a |> texture("cast_iron",120mm,"#615858","#4d4646") |> coat(0.46+0.53*facing("down",90deg),texture("powder_coat",177mm,"#4c4747","#655e57")) |> coat(0.59*noise(153mm,0.84,soft: 0.94),paint("#534f50",0.649,0.21)) |> coat(0.57*noise(174mm,0.29,soft: 0.46)*noise(5mm,0.41,soft: 0.52)*(0.31+0.67*near("edges",68mm))*facing("up",86deg),paint("#b5a087",0.55,0.48),depth: 0m-0.29mm) |> coat(0.66*noise(4.7mm,0.32)*noise(58mm,0.4)*near("edges",46mm)*facing("up",86deg),rust(0.63)) |> res(2048)
+fn screw(r) = chrome(lathe(12,0mm,0mm,r,0mm,r,r*0.18,r*0.88,r*0.36,r*0.55,r*0.52,r*0.16,r*0.54,r*0.16,r*0.22,0mm,r*0.22))
+fn fixing(r) = lathe(6,0mm,0mm,r*0.89,0mm,r,r*0.12,r,r*0.78,r*0.83,r*0.88,0mm,r*0.88)
+fn anchor(a) = zinc(lathe(20,0mm,0mm,21mm,0mm,21mm,2.9mm,19.6mm,4.2mm,0mm,4.2mm)+(fixing(15mm) |> rotate_y(a) |> move(0mm,4.2mm,0mm))+lathe(16,0mm,17.4mm,8.7mm,17.4mm,8.7mm,23mm,7.7mm,24mm,0mm,24mm))
+# Precast base, shoe and four M18 bolts. Conduit doubles back under the apron.
+part Stone at (0mm,0mm,0mm) = stone(prism(78mm,6.3mm,-264mm,-193mm,23mm,264mm,-193mm,23mm,264mm,193mm,23mm,-264mm,193mm,23mm) |> rotate_x(90deg) |> move(0mm,39mm,0mm))
+part Shoe at (0mm,78mm,0mm) = zinc(trim(448mm,294mm,10mm,14mm,1.05mm) |> rotate_x(90deg) |> move(0mm,83mm,0mm))
+part Anchors at (0mm,88mm,0mm) = for i in 0..2: anchor(13deg+i*32deg) |> move(184mm,88mm,108mm-i*216mm) |> mirror("x")
+part Column at (0mm,88mm,0mm) = soot(trim(254mm,155mm,533mm,10mm,1.55mm) |> rotate_x(90deg) |> move(0mm,354.5mm,0mm))
+part Shoulder at (0mm,621mm,0mm) = zinc(trim(384mm,290mm,10mm,17mm,1.2mm) |> rotate_x(90deg) |> move(0mm,626mm,5mm))
+part ShoulderBolts at (0mm,621mm,0mm) = for i in 0..2: zinc(fixing(11mm) |> rotate_x(180deg) |> move(167mm,621mm,112mm-i*187mm) |> mirror("x"))
+part Feed at (0mm,88mm,-109mm) = chrome(cylinder(13mm,533mm,32) |> move(0mm,88mm,-109mm))
+fn ferrule() = lathe(32,13mm,0mm,21mm,0mm,21mm,3mm,17mm,5mm,16mm,24mm,14mm,26mm,13mm,26mm,13mm,0mm)
+part Entry at (0mm,88mm,-109mm) = zinc((ferrule() |> move(0mm,88mm,-109mm))+(ferrule() |> rotate_x(180deg) |> move(0mm,621mm,-109mm)))
+fn clipbody() = lathe(32,13mm,0mm,15mm,0mm,16.35mm,0.6mm,17mm,1.6mm,17mm,3.6mm,15.9mm,4.5mm,15.9mm,9.5mm,17mm,10.4mm,17mm,12.4mm,16.35mm,13.4mm,15mm,14mm,13mm,14mm,13mm,0mm)
+part Clips at (0mm,238mm,-109mm) = chrome(for i in 0..2: clipbody() |> move(0mm,238mm+i*314mm,-109mm))
+part Cleats at (0mm,238mm,-77.5mm) = zinc(for i in 0..2: trim(62mm,19mm,14.5mm,7mm,0.87mm) |> move(0mm,245mm+i*314mm,-84.75mm))
+part CleatStuds at (0mm,238mm,-92mm) = for i in 0..2: screw(5.45mm) |> rotate_x(-90deg) |> move(22mm,245mm+i*314mm,-92mm) |> mirror("x")
+fn sleeve() = lathe(32,15.9mm,0mm,16.5mm,0mm,16.9mm,0.7mm,16.9mm,4.3mm,16.5mm,5mm,15.9mm,5mm,15.9mm,0mm)
+part Bands at (0mm,242.5mm,-109mm) = dark(for i in 0..2: sleeve() |> move(0mm,242.5mm+i*314mm,-109mm))
+
+# Folded casing, 35mm deep returns and a recessed service door.
+fn fold(h,e) = prism(h,e,-296mm,155mm,7mm,-296mm,-187mm,46mm,296mm,-187mm,46mm,296mm,155mm,7mm,261mm,155mm,6mm,261mm,-154mm,13mm,-261mm,-154mm,13mm,-261mm,155mm,6mm) |> rotate_x(90deg)
+let recess = blank(272mm,333mm,12mm,6mm) |> move(0mm,1282mm,-185mm)
+part Cheeks at (0mm,631mm,0mm) = sheet((fold(910mm,1.6mm) |> move(0mm,1086mm,0mm)) - recess)
+# Fold the shelf over a recessed base. A doubled return stiffens the leading edge.
+fn shelf(h,d,r,e) = prism(h,e,-260mm,-154mm,16mm,260mm,-154mm,16mm,260mm,d,r,-260mm,d,r) |> rotate_x(90deg)
+part Apron at (0mm,631mm,0mm) = satin(shelf(49mm,156mm,14mm,3.2mm) |> move(0mm,655.5mm,0mm))
+part Pan at (0mm,680mm,0mm) = satin((shelf(27mm,228mm,19mm,2.75mm) |> move(0mm,693.5mm,0mm)) - (trim(527mm,3.8mm,38mm,1.08mm,0.49mm) |> move(0mm,686.1mm,244mm)))
+part Tray at (0mm,707mm,0mm) = chrome(trim(516mm,375mm,2.6mm,17mm,0.69mm) |> rotate_x(90deg) |> move(0mm,708.3mm,37.5mm))
+part HatchSeal at (0mm,1282mm,-179mm) = dark(blank(271mm,332mm,2mm,6mm) |> move(0mm,1282mm,-180mm))
+part Hatch at (0mm,1282mm,-181mm) = satin(trim(269.8mm,330.8mm,5.4mm,5.3mm,0.52mm) |> move(0mm,1282mm,-183.7mm))
+part HatchLock at (0mm,1153mm,-186.4mm) = chrome(lathe(24,0mm,0mm,18mm,0mm,18mm,2mm,14mm,4mm,12mm,4mm,12mm,8mm,10mm,9mm,0mm,9mm) |> rotate_x(-90deg) |> move(0mm,1153mm,-186.4mm))
+part HatchKey at (0mm,1153mm,-195.4mm) = dark(trim(3.5mm,13mm,0.6mm,1mm,0.18mm) |> move(0mm,1153mm,-195.7mm))
+part RearStuds at (0mm,690mm,-187mm) = for i in 0..3: screw(9.6mm) |> rotate_x(-90deg) |> move(218mm,700mm+i*401mm,-187mm) |> mirror("x")
+part FasciaStuds at (0mm,690mm,155mm) = for i in 0..3: screw(6mm) |> rotate_x(90deg) |> move(278.5mm,694mm+i*402mm,155mm) |> mirror("x")
+part Weatherstrip at (0mm,1541mm,0mm) = dark(fold(4mm,0mm) |> move(0mm,1543mm,0mm))
+
+# The access leaf carries a stamped number and two tamper-resistant screws.
+fn nameplate(a) = if draft>0 then dark(a) else a |> texture("powder_coat",109mm,"#30302c","#3f403e") |> text("青波通信　公衆電話",7.2mm,"#fff2cf","back",0mm,9.1mm) |> res(512)
+part ServicePlate at (0mm,1392mm,-186.4mm) = nameplate(trim(128mm,39mm,1.8mm,3.2mm,0.46mm) |> move(0mm,1392mm,-187.3mm))
+part Designation at (0mm,1385mm,-188.2mm) = chrome(text3d("AP-7  0428",11.6mm,0.64mm) |> rotate_y(180deg) |> move(0mm,1385mm,-188.52mm))
+part ServiceScrews at (0mm,1392mm,-188.2mm) = screw(3.65mm) |> rotate_x(-90deg) |> move(56mm,1392mm,-188.2mm) |> mirror("x")
+# Full-width transverse lamp housing at the mouth of the shelter.
+# Two warm-white wide cones clear the lens, down toward the keypad and the card reader.
+part LampBox at (0mm,1521mm,106mm) = dark(trim(522mm,22mm,76mm,5.5mm,1.2mm) |> move(0mm,1521mm,106mm))
+part LampEdge at (0mm,1521mm,144mm) = satin(trim(485mm,20mm,4mm,4.2mm,0.76mm) |> move(0mm,1521mm,146mm))
+part LampScrews at (0mm,1521mm,148mm) = screw(3.3mm) |> rotate_x(90deg) |> move(228mm,1521mm,148mm) |> mirror("x")
+part Diffuser at (0mm,1510mm,115mm) = trim(282mm,47mm,8.5mm,6mm,2.6mm) |> rotate_x(90deg) |> move(0mm,1505.75mm,115mm) |> neon("#ffefcb",1.86)
+part Stops at (0mm,1510mm,115mm) = chrome(trim(13mm,51mm,12mm,4.2mm,1.6mm) |> rotate_x(90deg) |> move(147.5mm,1504mm,115mm) |> mirror("x"))
+show for i in 0..2: spot_light("#fff2d0",338,114deg,from: [-83mm+i*166mm,1487mm,136mm],to: [-64mm+i*128mm,1105mm,83mm],range: 1.4m)
+# A half dome opened on the street. The eave rises forward along a smooth S.
+# Rounded square plan blends to a round crown. Inner and outer skins share the same warp.
+fn sqr(a,b) = hypot(a,b)/max(0.001mm,sqrt(sqrt(sqrt(hypot(pow(a,8),pow(b,8))))))
+warp soften(h) = [x*(1+0.954*(sqr(x,z)-1)*(1-y*y/(h*h))),y,z*(1+0.954*(sqr(x,z)-1)*(1-y*y/(h*h)))]
+warp rain(h) = [x,y,155mm+z*(1.16+0.46*y*y/(h*h))+148mm*(1-cos(180deg*y/h))]
+let dome = lathe(116,
+  297.99mm,1.15mm,297.907mm,14mm,297.62mm,28mm,297.136mm,42mm,
+  296.45mm,56mm,295.564mm,70mm,294.46mm,84mm,293.122mm,98mm,
+  291.54mm,112mm,289.719mm,126mm,287.6mm,140mm,285.138mm,154mm,
+  282.3mm,168mm,279.059mm,182mm,275.35mm,196mm,271.103mm,210mm,
+  266.3mm,224mm,260.928mm,238mm,254.9mm,252mm,248.169mm,266mm,
+  240.6mm,280mm,232.094mm,294mm,222.5mm,308mm,211.481mm,322.25mm,
+  199.5mm,336mm,186.978mm,348.563mm,173.7mm,360mm,159.547mm,370.063mm,
+  144.65mm,379mm,129.141mm,386.969mm,112.9mm,394mm,95.897mm,400.244mm,
+  78mm,405.5mm,58.812mm,409.619mm,39.1mm,412.6mm,19.563mm,414.394mm,
+  0mm,415mm,0mm,410.1mm,19.22mm,409.504mm,38.427mm,407.714mm,
+  57.77mm,404.67mm,76.613mm,400.531mm,94.12mm,395.28mm,110.77mm,389.016mm,
+  126.703mm,381.936mm,141.889mm,373.911mm,156.41mm,364.911mm,170.18mm,354.827mm,
+  183.015mm,343.388mm,195.077mm,330.82mm,206.565mm,317.089mm,217.124mm,302.953mm,
+  226.486mm,289.183mm,234.787mm,275.412mm,242.173mm,261.641mm,248.741mm,247.871mm,
+  254.624mm,234.1mm,259.866mm,220.33mm,264.553mm,206.559mm,268.697mm,192.788mm,
+  272.317mm,179.018mm,275.479mm,165.247mm,278.249mm,151.477mm,280.651mm,137.706mm,
+  282.719mm,123.935mm,284.496mm,110.165mm,286.04mm,96.394mm,287.346mm,82.624mm,
+  288.423mm,68.853mm,289.287mm,55.082mm,289.957mm,41.312mm,290.429mm,27.541mm,
+  290.709mm,13.771mm,290.78mm,1.15mm,291.88mm,0mm,296.9mm,0mm,297.99mm,1.15mm,angle: 180deg)
+let formed = dome |> soften(415mm) |> edges(border(facing("+z",1deg) and in_box(-350mm,-1mm,-0.05mm,350mm,460mm,0.05mm))) |> bevel_edges(0.51mm,2) |> rain(415mm) |> move(0mm,1545mm,0mm)
+part Cowl at (0mm,1545mm,155mm) = shellpaint(formed)
+# Seat each captive head in a pad trimmed against the formed hood.
+let boss = lathe(20,0mm,0mm,10.6mm,0mm,10.6mm,4.35mm,9.7mm,5mm,0mm,5mm)
+let pad = (boss |> rotate_z(-90deg) |> move(295mm,1564mm,75mm) |> mirror("x")) - formed
+part CowlFlanges at (298mm,1564mm,75mm) = zinc(pad)
+part CowlScrews at (300mm,1564mm,75mm) = screw(7.55mm) |> rotate_z(-90deg) |> move(300mm,1564mm,75mm) |> mirror("x")
+
+# Data and voice terminal AP-7. The normal to the dashboard is 20 degrees above horizontal.
+fn bell(a) = if draft>0 then a |> paint("#79ba39",0.33) else a |> enamel_paint("#78ba37",0.341) |> coat(0.28*noise(1.2mm,0.49,soft: 0.48)*noise(8mm,0.61),paint("#719f31",0.389),depth: 0m-0.079mm) |> coat(near("edges",4mm)*noise(2.7mm,0.29)*ramp("up",992mm,922mm),dirt(0.57)) |> res(1024)
+fn green(a) = if draft>0 then a |> paint("#25562b",0.23) else a |> paint("#255629",0.312) |> grain("paint",23mm) |> coat(0.27*noise(1.5mm,0.49)*noise(6.1mm,0.51),paint("#335d33",0.32),depth: 0m-0.037mm) |> res(512)
+fn leg(a) = a |> move(0mm,133mm,0mm) |> rotate_x(-20deg) |> move(18mm,1082mm,109mm)
+fn glassblack(a) = if draft>0 then a |> paint("#171714",0.253) else a |> lacquer("#171716",0.224) |> grain("paint",40mm) |> res(256)
+fn graf(a) = if draft>0 then a |> paint("#3b3a3b",0.452) else a |> paint("#302e2d",0.629) |> grain("powder_coat",79mm) |> decal("prints/dashboard.png",236mm,"front") |> res(1024)
+fn lcd(a) = if draft>0 then a |> paint("#e19d4e",0.259) else a |> paint("#d39535",0.62) |> grain("paint",42mm) |> decal("prints/lcd.png",106mm,"front") |> res(512)
+fn digits(a) = if draft>0 then glassblack(a) else a |> paint("#201f1e",0.365) |> grain("paint",50mm) |> decal("prints/dial.png",76mm,"front") |> res(1024)
+fn paper(a) = if draft>0 then a |> paint("#e8e2d4",0.51) else a |> paint("#ede9dc",0.648) |> grain("paint",46mm) |> decal("prints/notice.png",213mm,"front") |> res(1024)
+fn refund(a) = if draft>0 then dark(a) else a |> paint("#202020",0.36) |> text("返却口",9.6mm,"#f5eeda","front",0mm,0mm) |> res(256)
+fn icon(a,side) = if draft>0 then a |> paint("#26643a",0.41) else a |> enamel_paint("#215c36",0.414) |> decal("prints/call.png",142mm,side) |> res(512)
+# A print goes on after the plate is turned and in its place.
+fn callsign(turn,x,side) = icon(trim(142mm,146mm,2mm,13mm,0.5mm) |> rotate_y(turn) |> move(x,1375mm,0mm),side)
+part SideSigns at (296mm,1375mm,0mm) = callsign(90deg,297mm,"right") + callsign(-90deg,-297mm,"left")
+part Notice at (0mm,1432mm,-154mm) = paper(trim(213mm,101mm,2.4mm,4mm,0.68mm)) |> move(0mm,1432mm,-152.8mm)
+part NoticeTacks at (0mm,1432mm,-151.6mm) = for i in 0..2: screw(3.2mm) |> rotate_x(90deg) |> move(98.5mm,1390mm+i*84mm,-151.6mm) |> mirror("x")
+
+# Recessed coin safe with a real return throat, lower scoop and key barrel.
+part Carrier at (18mm,1130mm,-154mm) = dark(trim(220mm,383mm,24mm,12mm,3mm) |> move(18mm,1130mm,-142mm))
+let casting = prism(258mm,11mm,-130mm,921mm,14mm,109mm,921mm,15mm,109mm,1082mm,24mm,109mm-257mm*sin(20deg)/cos(20deg),1339mm,17mm,-130mm,1339mm,14mm) |> rotate_y(-90deg) |> move(18mm,0mm,0mm)
+let vault = blank(206mm,134mm,32mm,7mm) |> move(36mm,1002mm,99mm)
+let change = blank(46mm,65mm,36mm,4mm) |> move(91mm,995mm,99mm)
+part Case at (18mm,1130mm,-130mm) = bell(casting - vault)
+part VaultStop at (36mm,1002mm,83mm) = dark(blank(205.5mm,133.5mm,2mm,6.9mm) |> move(36mm,1002mm,84mm))
+part Safe at (36mm,1002mm,85mm) = bell((blank(203.64mm,131.64mm,24mm,5.98mm) |> move(36mm,1002mm,97mm)) - change |> bevel(0.49mm,1))
+part RefundFlap at (91mm,995mm,85mm) = dark(trim(43.8mm,61mm,2mm,3.7mm,0.44mm) |> move(91mm,995mm,86mm))
+part RefundSill at (91mm,962.5mm,97mm) = chrome(trim(38mm,1.7mm,19mm,0.6mm,0.21mm) |> move(91mm,963.35mm,97mm))
+part RefundLabel at (91mm,1027.5mm,107.3mm) = refund(trim(38mm,15mm,1.25mm,1mm,0.22mm) |> move(91mm,1020mm,107.3mm))
+part LockSeat at (7mm,1002mm,109mm) = dark(cylinder(13mm,0.91mm,24) |> rotate_x(90deg) |> move(7mm,1002mm,109mm))
+part Lock at (7mm,1002mm,109.91mm) = chrome((lathe(28,0mm,0mm,11.6mm,0mm,11.6mm,1.4mm,10.7mm,2.5mm,8.6mm,2.5mm,8.6mm,1.5mm,7.9mm,1.5mm,7.9mm,3.47mm,0mm,3.47mm) |> rotate_x(90deg)) - (blank(2.9mm,11.8mm,6mm,0.6mm) |> move(0mm,0mm,2mm))) |> move(7mm,1002mm,109.91mm)
+# Screen, coin slot and phone cards, laid out in the local dashboard frame.
+part Board at (18mm,1207mm,63mm) = leg(graf(trim(236mm,246mm,4mm,8.6mm,0.72mm) |> move(0mm,0mm,2mm)))
+part Bezel at (-25mm,1277mm,40mm) = leg(glassblack(trim(115mm,48mm,2.6mm,3mm,0.82mm) |> move(-43mm,76mm,5.3mm)))
+part LCD at (-25mm,1277mm,40mm) = leg(lcd(trim(106mm,39mm,1.31mm,1.7mm,0.39mm)) |> move(-43mm,76mm,7.255mm))
+part CoinSeat at (70mm,1287mm,37mm) = leg(dark(cylinder(19.5mm,1mm,32) |> rotate_x(90deg) |> move(52mm,89mm,4mm)))
+let bezel = lathe(36,0mm,0mm,17.5mm,0mm,17.5mm,3.4mm,17.1mm,4.37mm,16.3mm,5mm,0mm,5mm) |> rotate_x(90deg)
+part CoinSlot at (70mm,1287mm,37mm) = leg(chrome((bezel - blank(3.9mm,29mm,12mm,1.2mm)) |> bevel(0.36mm,1) |> move(52mm,89mm,5mm)))
+part Nav at (0mm,1232mm,59mm) = leg(chrome((trim(12.6mm,9.6mm,5mm,3.3mm,0.72mm) |> move(-47mm,34mm,6.5mm))+(prism(5mm,0.53mm,-7mm,-4.6mm,1.9mm,7mm,-4.6mm,1.9mm,0mm,6.1mm,2.2mm) |> move(-15mm,34mm,6.5mm))))
+part CardThroat at (-25mm,1138mm,94mm) = leg(dark(trim(85mm,61mm,2mm,4mm,0.53mm) |> move(-43mm,-76mm,5mm)))
+let mouth = blank(79mm,55mm,9.4mm,3.6mm) - (blank(68mm,6.9mm,12mm,1.4mm) |> move(0mm,-1.5mm,0mm))
+# Taper each pressed guide into the slot. Local X becomes the depth axis.
+let lipA = prism(70mm,0.34mm,0mm,0mm,0.49mm,3.15mm,0.37mm,0.79mm,4.1mm,2.2mm,0.81mm,3.55mm,3.86mm,0.67mm,0mm,6.75mm,0.68mm) |> rotate_y(-90deg)
+let lipB = prism(70mm,0.49mm,0mm,0mm,0.5mm,5.45mm,2.58mm,0.83mm,5.89mm,4.49mm,0.71mm,5.01mm,5.56mm,0.71mm,0mm,6.12mm,0.56mm) |> rotate_y(-90deg)
+part Reader at (-25mm,1138mm,94mm) = leg(chrome((mouth |> bevel(0.86mm,2) |> move(-43mm,-76mm,10.7mm))+(lipA |> move(-43mm,-73mm,15.4mm))+(lipB |> move(-43mm,-88.1mm,15.4mm))))
+fn dial(a) = for i in 0..12: a |> move(43mm+(i%3)*27.5mm,39mm-(i-i%3)*10mm,4mm)
+let rim = lathe(32,0mm,0mm,11.93mm,0mm,11.93mm,1.7mm,11.16mm,2.66mm,10.22mm,2.66mm,10.22mm,1.36mm,0mm,1.36mm) |> rotate_x(90deg)
+let press = lathe(32,0mm,1.36mm,9.96mm,1.36mm,9.96mm,4.1mm,9.47mm,5.16mm,8.64mm,5.7mm,0mm,5.7mm) |> rotate_x(90deg)
+part KeyRims at (88mm,1198mm,68mm) = leg(chrome(dial(rim)))
+part Keycaps at (88mm,1198mm,68mm) = leg(digits(dial(press)))
+part BoardTacks at (18mm,1207mm,63mm) = leg(for i in 0..2: screw(2.8mm) |> rotate_x(90deg) |> move(109mm,114mm-i*228mm,4mm) |> mirror("x"))
+
+# Acetal receiver. A single waisted shell, flattened against the acoustic seat.
+let hand = skin(0mm,6mm,
+  oval(26mm,23mm,2.7),
+  oval(44mm,45mm,2.7) |> move(0mm,4mm,5mm),
+  oval(55mm,69mm,2.65) |> move(0mm,12mm,22mm),
+  oval(54mm,64mm,2.65) |> move(0mm,11mm,37mm),
+  oval(43mm,40mm,2.85) |> move(0mm,4mm,60mm),
+  oval(39mm,35mm,2.9) |> move(0mm,7mm,108mm),
+  oval(42mm,38mm,2.7) |> move(0mm,16mm,147mm),
+  oval(57mm,66mm,2.55) |> move(0mm,43mm,170mm),
+  oval(62mm,74mm,2.6) |> move(0mm,51mm,189mm),
+  oval(56mm,66mm,2.6) |> move(0mm,51mm,205mm),
+  oval(35mm,40mm,2.5) |> move(0mm,51mm,214mm)) |> rotate_x(-90deg) |> move(-154mm,1082mm,155mm)
+part Receiver at (-154mm,1271mm,78mm) = green((hand - (box(110mm,113mm,70mm) |> move(-154mm,1271mm,43mm))) |> decimate(0.43))
+part Cradle at (-111mm,1271mm,-3mm) = dark(trim(80mm,54mm,88mm,16mm,3.1mm) |> move(-151mm,1271mm,24mm))
+part Ear at (-154mm,1271mm,78mm) = green(lathe(32,0mm,0mm,22.5mm,0mm,25mm,1.5mm,25mm,4.6mm,23mm,5mm,23mm,6.5mm,24.6mm,6.7mm,24.6mm,8.8mm,23mm,10mm,0mm,10mm) |> rotate_x(90deg) |> move(-154mm,1271mm,68mm))
+part Fork at (-154mm,1258mm,68mm) = green(trim(5mm,29mm,44mm,1.6mm,0.76mm) |> move(35.4mm,1260mm,90mm) |> mirror("x") |> move(-154mm,0mm,0mm))
+# Roll-locked conduit around the hanging cord. Ridges and roots share one profile.
+fn relief() = lathe(18,0mm,0mm,10.5mm,0mm,10.5mm,3mm,8.7mm,5mm,8.7mm,7mm,7.4mm,7.65mm,7.4mm,8.8mm,8.6mm,9mm,8mm,12mm,7mm,12.6mm,7mm,13.9mm,7.8mm,14.2mm,6.6mm,19mm,5.6mm,20mm,0mm,20mm) |> rotate_x(180deg)
+part Leads at (-154mm,1082mm,155mm) = dark((relief() |> move(-154mm,1082mm,155mm)) + (relief() |> move(-94mm,921mm,84mm)))
+let arc = 94.2477796mm
+let drop = 254mm
+let full = drop + arc + 93mm
+fn yaw(q) = 180deg*min(1,max(0,(q-drop)/arc))
+warp looped(k) = [-124mm-(30mm-x)*cos(yaw(y))-15mm*(1-cos(360deg*y/k)),808mm+max(0mm,drop-y)+max(0mm,y-drop-arc)-(30mm-x)*sin(yaw(y)),84mm-z+35.5mm*(1+cos(180deg*y/k))+26mm*(1-cos(360deg*y/k))]
+let stride = full/132
+let ribs = for i in 0..132: [4.05mm,i*stride,4.72mm,(i+0.19)*stride,4.68mm,(i+0.78)*stride]
+part Cable at (-154mm,1062mm,155mm) = chrome(lathe(10,0mm,0mm,ribs,4.05mm,full,0mm,full) |> looped(full))

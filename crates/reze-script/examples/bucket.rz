@@ -1,0 +1,9 @@
+# Open metal pail with a rim and a wire handle. container bucket
+let h = 30cm
+let steel = "#aab0b6"
+let shell = lathe(48, 0m,0m, 11cm,0m, 15cm,h, 14.5cm,h, 10.6cm,8mm, 0m,8mm)
+let rim = torus(14.9cm, 6mm, 48, 10) |> move(0m, h, 0m)
+let lugs = cylinder(1.2cm, 1.6cm, 16) |> rotate_z(-90deg) |> move(14cm, h - 3cm, 0m) |> mirror("x")
+let handle = tube(3.5mm, 8.5cm, -15.6cm,h - 3cm,0m, -15.6cm,h + 14cm,0m, 15.6cm,h + 14cm,0m, 15.6cm,h - 3cm,0m)
+let grip = tube(1.2cm, 2cm, -5cm,h + 14cm,0m, 5cm,h + 14cm,0m)
+show ((shell + rim + lugs) |> paint(steel, 0.35, 1)) + (handle |> paint("#6d7278", 0.3, 1)) + (grip |> paint("#8a5f35", 0.7))

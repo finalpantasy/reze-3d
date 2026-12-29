@@ -1,0 +1,10 @@
+[package]
+name = "reze-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true

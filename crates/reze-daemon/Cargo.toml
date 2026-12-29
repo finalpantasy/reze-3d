@@ -1,0 +1,43 @@
+[package]
+name = "reze-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "reze"
+path = "src/main.rs"
+
+[features]
+wal-windows-ntfs-process-kill = ["reze-scene/wal-windows-ntfs-process-kill"]
+wal-test-barrier = ["reze-scene/wal-test-barrier"]
+
+[dependencies]
+reze-files.workspace = true
+reze-io.workspace = true
+reze-creature.workspace = true
+reze-types.workspace = true
+rayon.workspace = true
+glam.workspace = true
+reze-ops.workspace = true
+reze-protocol.workspace = true
+reze-scene.workspace = true
+reze-geom.workspace = true
+reze-export.workspace = true
+reze-script.workspace = true
+reze-atlas.workspace = true
+reze-lsp.workspace = true
+reze-pbr-synth.workspace = true
+reze-tex.workspace = true
+sha2.workspace = true
+reze-text.workspace = true
+reze-render.workspace = true
+png.workspace = true
+reze-check.workspace = true
+reze-eyes.workspace = true
+reze-view.workspace = true
+reze-film.workspace = true
+reze-ship.workspace = true
+reze-mcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true

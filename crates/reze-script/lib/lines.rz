@@ -1,0 +1,46 @@
+# Hoses and wires between two points. Points from on(..) also tell which way to leave the surface.
+
+fn metal(m) = m |> paint("#b9bdc2", 0.3, 1)
+
+# hose end: a hex collar and a sleeve, standing on the surface
+fn fitting(r = 1cm) = metal((cylinder(r*1.75, r*1.2, 6) |> bevel(r*0.1, 2)) + lathe(24, 0m,r*1.1, r*1.35,r*1.1, r*1.35,r*3.2, r*1.2,r*3.4, 0m,r*3.4))
+
+# hose from one surface point to another; it leaves both straight, with a fitting on each end
+fn hose(from, to, r = 1cm, reach = 10cm) = {
+  let a = from + facing(from)*reach
+  let b = to + facing(to)*reach
+  (tube(r, reach*0.6, from, a, b, to) |> paint("#1c1c1e", 0.75)) + (fitting(r) |> aim(from, a)) + (fitting(r) |> aim(to, b))
+}
+
+# wire that sags between two points, with a round eye on each end
+fn wire(from, to, sag = 10cm, r = 3mm) = (strand(r, from, to, sag) |> paint("#26272a", 0.6)) + metal((sphere(r*2.4, 16) |> move(from)) + (sphere(r*2.4, 16) |> move(to)))
+
+# weld bead laid in the corner between two plates, from one point to the other; add it to the plates before you paint them
+fn weld_bead(from, to, r = 5mm, color = "#4a4c4e") = {
+  let n = max(3, min(120, round(length(to - from) / (r*0.6))))
+  let end = min(0.5, r*1.3/length(to - from))
+  (for i in 0..n: sphere(r, 8) |> scale(0.94 + 0.09*rand(i*3.7 + 1), 1.3, 0.66 + 0.07*rand(i*5.3 + 2)) |> aim(from + (to - from)*(end + (1 - 2*end)*i/(n - 1)), to + (to - from))) |> paint(color, 0.5, 0.3)
+}
+
+# weld bead round a pipe or post that stands on a plate; radius of the pipe
+fn weld_ring(radius, r = 5mm, color = "#4a4c4e") = {
+  # One continuous bead with a slightly uneven crown and no buried sphere walls.
+  let w = min(r, radius*0.95)
+  let n = max(24, min(160, 4*round(2.5*sqrt(radius/w))))
+  torus(radius, w, n, 8) |> scale(1, 0.8*r/w, 1) |> lump(w*0.03, max(w*4, radius*0.4)) |> max_edge(max(r*2, radius*0.3)) |> paint(color, 0.5, 0.3)
+}
+
+# hydraulic hose between two plain points; out_from and out_to point away from what each end is screwed into
+fn hydraulic(from, out_from, to, out_to, r = 8mm, reach = 10cm) = {
+  let a = from + out_from*(reach/length(out_from))
+  let b = to + out_to*(reach/length(out_to))
+  (tube(r, reach*0.6, from, a, b, to) |> paint("#1c1c1e", 0.75)) + (fitting(r) |> aim(from, a)) + (fitting(r) |> aim(to, b))
+}
+
+# laid rope of three strands wound round a post, turns lying on each other, both ends bound; the lowest turn starts at y 0
+fn rope_round(post, r = 1cm, turns = 3, color = "#b09a6c") = {
+  let end = lathe(20, 0m,0m, r*1.04,0m, r*1.12,r*0.2, r*1.12,r*1.6, r*1.04,r*1.8, 0m,r*1.8)
+  let a = end |> rotate_x(-90deg) |> move(post + r, r, r*0.4)
+  let b = end |> rotate_x(90deg) |> move(post + r, 0m, 0m - r*0.4) |> rotate_y(turns*360deg) |> move(0m, r + r*2.02*turns, 0m)
+  (coil(post + r, r, r*2.02*turns, turns, 8, 3) |> move(0m, r, 0m) |> paint(color, 0.95)) + ((a + b) |> paint("#4a3a28", 0.9))
+}

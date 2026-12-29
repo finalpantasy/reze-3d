@@ -1,0 +1,18 @@
+[package]
+name = "reze-kernel-cdylib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Hot-reloadable C-ABI geometry kernel cdylib for REZE"
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = []
+stale-abi-version = []
+stale-abi-size = []
+stale-abi-magic = []
+
+[dependencies]
+reze-kernel-abi.workspace = true

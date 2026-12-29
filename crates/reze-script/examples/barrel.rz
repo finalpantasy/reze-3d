@@ -1,0 +1,9 @@
+# Oak barrel with bulging staves and three pairs of iron hoops. container keg
+let h = 90cm
+let end_r = 27cm
+let mid_r = 33cm
+let staves = lathe(40, 0m,3cm, end_r - 3cm,3cm, end_r - 3cm,0m, end_r,0m, 31cm,20cm, mid_r,45cm, 31cm,70cm, end_r,h, end_r - 3cm,h, end_r - 3cm,h - 3cm, 0m,h - 3cm)
+fn hoop(r, y) = lathe(40, r - 5mm,y, r + 8mm,y, r + 8mm,y + 4cm, r - 5mm,y + 4cm, r - 5mm,y)
+let hoops = hoop(27.3cm, 3cm) + hoop(31cm, 20cm) + hoop(31cm, 66cm) + hoop(27.3cm, 83cm)
+let bung = cylinder(2.5cm, 2cm, 20) |> rotate_z(-90deg) |> move(mid_r - 8mm, 45cm, 0m)
+show (staves |> texture("planks", 45cm, "#8a5a30", "#603c1e")) + ((hoops + bung) |> paint("#3b3d40", 0.45, 1))

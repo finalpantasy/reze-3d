@@ -1,0 +1,92 @@
+<div class="reze-inspector">
+  <header class="app-chrome">
+    <div class="brand-lockup">
+      <span class="brand-mark" aria-hidden="true">R</span>
+      <span class="brand-name">Reze</span>
+      <span class="brand-divider" aria-hidden="true"></span>
+      <span class="brand-section">Inspection</span>
+    </div>
+    <div class="offline-state"><span class="state-indicator" aria-hidden="true"></span>Offline report</div>
+  </header>
+
+  <main class="dashboard" id="main-content">
+    <div class="page-heading">
+      <div class="heading-copy">
+        <h1>Inspection report</h1>
+      </div>
+      <div class="file-card">
+        <span class="file-label">Current file</span>
+        <div id="file" class="file-name" role="status" aria-live="polite" aria-atomic="true">No report loaded</div>
+      </div>
+    </div>
+
+    <section class="report-overview" aria-label="Report summary and coverage">
+      <div id="summary" class="summary-surface" role="region" aria-label="Report summary"></div>
+      <div id="coverage" class="coverage-surface" role="region" aria-label="Coverage and allowances"></div>
+    </section>
+
+    <section class="review-grid" aria-label="Finding review">
+      <section class="findings-panel" aria-labelledby="findings-heading">
+        <div class="findings-heading">
+          <div class="findings-title-group">
+            <h2 id="findings-heading">Findings</h2>
+            <p class="keyboard-hint">Press <kbd>/</kbd> to search <span aria-hidden="true">·</span> <kbd>J</kbd>/<kbd>K</kbd> to move</p>
+          </div>
+          <div class="findings-actions">
+            <p id="count" class="finding-count" role="status" aria-live="polite" aria-atomic="true">0 findings</p>
+            <button id="reset" class="button button-subtle" type="button">Reset filters</button>
+          </div>
+        </div>
+
+        <div class="filter-grid">
+          <label class="search-control" for="search">
+            <span class="control-label">Search findings</span>
+            <span class="search-input-wrap">
+              <input id="search" type="search" autocomplete="off" placeholder="Search text, IDs, or evidence" aria-describedby="search-help">
+              <kbd aria-hidden="true">/</kbd>
+            </span>
+          </label>
+          <label class="select-control" for="severity">
+            <span class="control-label">Severity</span>
+            <select id="severity" name="severity">
+              <option value="">All severities</option>
+              <option value="error">Errors</option>
+              <option value="warning">Warnings</option>
+            </select>
+          </label>
+          <label class="select-control" for="kind">
+            <span class="control-label">Kind</span>
+            <select id="kind" name="kind">
+              <option value="">All kinds</option>
+            </select>
+          </label>
+        </div>
+        <p id="search-help" class="visually-hidden">Press slash to focus search. Use J and K to move between findings.</p>
+
+        <div class="finding-navigation" role="group" aria-label="Move through findings">
+          <button id="prev" class="button button-navigation" type="button" aria-keyshortcuts="K" aria-label="Previous finding, K">
+            <span aria-hidden="true">←</span> Previous <kbd aria-hidden="true">K</kbd>
+          </button>
+          <button id="next" class="button button-navigation" type="button" aria-keyshortcuts="J" aria-label="Next finding, J">
+            Next <kbd aria-hidden="true">J</kbd> <span aria-hidden="true">→</span>
+          </button>
+        </div>
+
+        <div id="list" class="finding-list" aria-describedby="count"></div>
+      </section>
+
+      <section class="detail-panel" aria-labelledby="detail-heading">
+        <div class="detail-heading">
+          <div>
+            <h2 id="detail-heading">Finding detail</h2>
+          </div>
+          <button id="copy" class="button button-copy" type="button" aria-label="Copy selected finding details">
+            Copy
+          </button>
+        </div>
+        <div id="detail" class="detail-surface" role="region" aria-labelledby="detail-heading" tabindex="0"></div>
+        <p id="feedback" class="feedback" role="status" aria-live="polite" aria-atomic="true"></p>
+      </section>
+    </section>
+  </main>
+</div>

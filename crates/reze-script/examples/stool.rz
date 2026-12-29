@@ -1,0 +1,7 @@
+# Bar stool: round padded seat, three splayed tube legs and a foot ring. furniture seat bar
+let h = 75cm
+let steel = "#9aa0a6"
+let seat = lathe(48, 0m,h - 5cm, 17cm,h - 5cm, 18cm,h - 3cm, 17cm,h, 12cm,h + 1cm, 0m,h + 1cm) |> paint("#8c2f2a", 0.6)
+let legs = for i in 0..3: tube(1.4cm, 3cm, 11cm,h - 5cm,0m, 21cm,0m,0m) |> rotate_y(i*120deg)
+let ring = torus(16.6cm, 9mm, 48, 10) |> move(0m, 25cm, 0m)
+show seat + ((legs + ring) |> paint(steel, 0.35, 1))

@@ -1,0 +1,81 @@
+# Digging arm: boom, stick and bucket moved by three rams; the bucket ram works through a rocker and a link.
+# Drawn half reached. Forward is +z.
+fn yellow(m) = m |> lacquer("#d98a12", 0.3)
+fn dark(m) = m |> paint("#33363a", 0.5, 0.5)
+fn steel(m) = m |> paint("#9aa0a5", 0.35, 0.9)
+fn chrome(m) = m |> paint("#eef0f2", 0.08, 1)
+fn across(r, w, y, z) = cylinder(r, w, 40) |> move(0m, 0m - w/2, 0m) |> rotate_z(-90deg) |> move(0m, y, z)
+# side outlines are drawn with x = -z
+fn side(m) = m |> rotate_y(90deg)
+fn eye(r, w, y, z) = across(r, w, y, z)
+
+# joint points (height, forward)
+let by = 1.1m   let bz = 0.3m      # boom foot
+let ty = 2.6m   let tz = 3.1m      # boom tip = stick hinge
+let sy = 0.9m   let sz = 3.9m      # stick tip = bucket hinge
+let ry = 1.27m  let rz = 3.75m     # rocker hinge on the stick
+let py = 1.36m  let pz = 4.13m     # rocker, link and bucket ram meet here
+let ky = 1.0m   let kz = 4.24m     # link hinge on the bucket
+
+# ---- base and turntable ----
+show dark((box(2.2m, 24cm, 2.2m) |> bevel(4cm, 3) |> move(0m, 12cm, 0m)) + (cylinder(60cm, 20cm, 64) |> move(0m, 20cm, 0m)))
+part house at (0m, 40cm, 0m) on body spin y = steel(cylinder(64cm, 8cm, 64) |> move(0m, 40.1cm, 0m))
+  + yellow(box(1.5m, 30cm, 1.5m) |> bevel(5cm, 3) |> move(0m, 62cm, -10cm))
+  + dark(box(1.4m, 70cm, 55cm) |> bevel(9cm, 4) |> move(0m, 1.08m, -55cm))
+  + (yellow(side(prism(6cm, 8mm, -5cm,70cm,2cm, -42cm,1.24m,10cm, -18cm,1.24m,10cm, 30cm,70cm,2cm))) |> move(21cm, 0m, 0m) |> mirror("x"))
+  + (yellow(side(prism(4cm, 8mm, -46cm,70cm,2cm, -72cm,70cm,6cm, -72cm,84cm,6cm, -46cm,90cm,2cm))) |> move(26.5cm, 0m, 0m) |> mirror("x"))
+  + steel(across(5cm, 50cm, by, bz) + across(3.2cm, 62cm, 78cm, 64cm))
+
+# ---- boom ----
+part boom at (0m, by, bz) on house hinge x -35deg..30deg within 11cm =
+  yellow(side(prism(24cm, 2cm, -20cm,1.04m,8cm, -38cm,1.0m,8cm, -1.5m,2.06m,30cm, -3.0m,2.3m,8cm, -2.96m,2.44m,3cm, -1.4m,2.66m,30cm, -18cm,1.2m,8cm)))
+  + (yellow(side(prism(4cm, 8mm, -2.7m,2.36m,4cm, -3.16m,2.48m,8cm, -3.2m,2.68m,8cm, -3.0m,2.72m,8cm, -2.5m,2.48m,4cm))) |> move(14cm, 0m, 0m) |> mirror("x"))
+  + (yellow(side(prism(3cm, 8mm, -1.5m,2.5m,3cm, -1.75m,2.45m,3cm, -1.69m,2.9m,7cm, -1.55m,2.9m,7cm))) |> move(6.5cm, 0m, 0m) |> mirror("x"))
+  + steel(across(4.5cm, 34cm, ty, tz) + across(3.2cm, 18cm, 2.8m, 1.62m) + across(3.6cm, 60cm, 1.95m, 1.3m))
+  + dark(eye(8cm, 30cm, 1.95m, 1.3m))
+
+# ---- stick ----
+part stick at (0m, ty, tz) on boom hinge x -50deg..45deg within 10cm =
+  yellow(side(prism(18cm, 15mm, -3.82m,0.86m,5cm, -3.98m,0.84m,5cm, -3.99m,0.97m,5cm, -3.42m,2.62m,12cm, -2.99m,3.2m,6cm, -2.87m,3.1m,6cm, -2.98m,2.56m,10cm, -3.72m,1.1m,10cm)))
+  + steel(across(3.2cm, 26cm, 3.08m, 2.95m) + across(3.6cm, 34cm, sy, sz) + across(2.8cm, 32cm, ry, rz) + across(3.2cm, 32cm, 2.38m, 3.62m))
+  + (yellow(side(prism(3cm, 8mm, -3.36m,2.56m,3cm, -3.46m,2.2m,3cm, -3.68m,2.32m,6cm, -3.66m,2.45m,6cm))) |> move(7.5cm, 0m, 0m) |> mirror("x"))
+
+# ---- bucket, rocker and link ----
+let shell = side(prism(70cm, 1cm, -3.78m,0.95m,2cm, -4.3m,1.06m,3cm, -4.56m,0.6m,20cm, -4.38m,-0.06m,24cm, -3.7m,-0.1m,1cm, -3.7m,-0.06m,1cm, -3.84m,0.4m,20cm))
+let hollow = side(prism(64cm, 0m, -3.5m,0.82m,1cm, -4.38m,0.82m,2cm, -4.5m,0.59m,17cm, -4.34m,-0.02m,21cm, -3.5m,-0.055m,1cm))
+let teeth = for i in 0..5: box(6cm, 3cm, 16cm) |> bevel(8mm, 1) |> move(i*15.5cm - 31cm, -8cm, 3.67m)
+part bucket at (0m, sy, sz) on stick hinge x -70deg..80deg within 9cm = dark(shell - hollow - (box(24cm, 60cm, 60cm) |> move(0m, 1.12m, 4.0m))) + steel(teeth)
+  + dark((side(prism(4cm, 6mm, -3.82m,0.7m,3cm, -4.3m,0.7m,3cm, -4.32m,1.05m,6cm, -4.16m,1.05m,6cm, -3.96m,0.98m,6cm, -3.82m,0.96m,6cm))) |> move(15cm, 0m, 0m) |> mirror("x"))
+  + steel(across(2.8cm, 36cm, ky, kz))
+part rocker at (0m, ry, rz) on stick hinge x within 6cm = steel(side(prism(3cm, 5mm, 0m-rz+5cm,ry-3cm,3cm, 0m-rz-2cm,ry-5cm,3cm, 0m-pz-5cm,py-3cm,3cm, 0m-pz-3cm,py+5cm,3cm, 0m-rz+3cm,ry+5cm,3cm))) |> move(13cm, 0m, 0m) |> mirror("x")
+part link at (0m, ky, kz) on bucket hinge x within 6cm = steel(tube(2.6cm, 4cm, 8.5cm, ky, kz, 8.5cm, py, pz) |> mirror("x")) + dark(across(2.4cm, 32cm, py, pz))
+pin rocker link at (0m, py, pz) within 6cm
+
+# ---- rams: tube and rod only turn on their pins, `ram` keeps them in line ----
+# r: tube radius, body: tube length, reach: rod length, drawn between two pins
+fn tube_of(r, body, y1, z1, y2, z2) = dark(across(r*1.25, r*1.9, y1, z1))
+  + yellow(lathe(40, 0m,r*1.1, r,r*1.1, r,body, r*0.56,body, r*0.56,body - 4cm, r*0.82,body - 4cm, r*0.82,r*1.6, 0m,r*1.6) |> along(0m, y1, z1, 0m, y2, z2))
+fn rod_of(r, reach, y1, z1, y2, z2) = dark(across(r*1.1, r*1.7, y2, z2))
+  + chrome((cylinder(r*0.54, reach, 32) + (cylinder(r*0.8, 5cm, 32) |> move(0m, reach - 5cm, 0m))) |> along(0m, y2, z2, 0m, y1, z1))
+
+part boom_tube at (22cm, 78cm, 64cm) on house hinge x = tube_of(6cm, 1.12m, 78cm, 64cm, 1.95m, 1.3m) |> move(22cm, 0m, 0m) |> mirror("x")
+part boom_rod at (22cm, 1.95m, 1.3m) on boom hinge x = rod_of(6cm, 1.08m, 78cm, 64cm, 1.95m, 1.3m) |> move(22cm, 0m, 0m) |> mirror("x")
+ram boom_tube boom_rod 1.16m..1.9m within 9cm
+
+part stick_tube at (0m, 2.8m, 1.62m) on boom hinge x = tube_of(5.5cm, 1.0m, 2.8m, 1.62m, 3.08m, 2.95m)
+part stick_rod at (0m, 3.08m, 2.95m) on stick hinge x = rod_of(5.5cm, 95cm, 2.8m, 1.62m, 3.08m, 2.95m)
+ram stick_tube stick_rod 1.05m..1.75m within 9cm
+
+part bucket_tube at (0m, 2.38m, 3.62m) on stick hinge x = tube_of(4.5cm, 80cm, 2.38m, 3.62m, py, pz)
+part bucket_rod at (0m, py, pz) on rocker hinge x = rod_of(4.5cm, 78cm, 2.38m, 3.62m, py, pz)
+ram bucket_tube bucket_rod 85cm..1.45m within 8cm
+touch link bucket_rod near (0m, py, pz) within 6cm
+
+clip dig(6s) loop {
+  boom    0s: 0deg, 1.5s: 12deg smooth, 3.5s: -8deg smooth, 6s: 0deg smooth
+  stick   0s: 0deg, 1.5s: -20deg smooth, 3.5s: 25deg smooth, 6s: 0deg smooth
+  bucket  0s: 0deg, 1.5s: -25deg smooth, 3.5s: 45deg smooth, 6s: 0deg smooth
+}
+clip swing(4s) loop {
+  house   0s: 0deg, 2s: 70deg smooth, 4s: 0deg smooth
+}

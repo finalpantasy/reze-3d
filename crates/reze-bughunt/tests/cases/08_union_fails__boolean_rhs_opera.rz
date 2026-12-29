@@ -1,0 +1,3 @@
+# union fails: boolean rhs operand is not a closed #-manifold (edge count=#)
+show box(1m, 1m, 1m)
+part p1 at (1m, 0m, 0m) = ((sphere(0.245072m, 48) |> rotate_z(6deg) |> move(0.024509m, 0.378152m, 0.555373m) |> glow("#ffcc00", 2)) - (cone(0.367697m, 0.144165m, 0.418255m, 5) |> texture("checker", 0.414686m, "#806040") |> rotate_x(240deg) |> move(-0.350281m, 0.10809m, 0.648421m))) - (torus(0.647233m, 0.273145m, 6, 16) |> lump(0.010406m, 0.550526m) |> move(0.202226m, 0.416549m, 0.332386m))

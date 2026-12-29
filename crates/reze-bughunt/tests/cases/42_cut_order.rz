@@ -1,0 +1,243 @@
+# Twin-engine narrow body, invented. Nose +z, left +x, meters.
+fn white(m) = m |> lacquer("#eceeec", 0.22)
+fn teal(m) = m |> lacquer("#0d5560", 0.2)
+fn amber(m) = m |> lacquer("#e8932a", 0.22)
+fn grey(m) = m |> lacquer("#b4bbc0", 0.28)
+fn wingc(m) = m |> lacquer("#c3c8cc", 0.3)
+fn alu(m) = m |> paint("#d4d7da", 0.16, 1)
+fn steel(m) = m |> paint("#b9bdc2", 0.3, 1)
+fn dark(m) = m |> paint("#23272a", 0.6)
+fn bay(m) = m |> paint("#8c958c", 0.6)
+fn rubber(m) = m |> paint("#17181a", 0.85)
+fn blk(m) = m |> lacquer("#0b1016", 0.06)
+fn titan(m) = m |> paint("#6d665f", 0.35, 1)
+fn right(m) = m |> scale(-1,1,1)
+
+# ---------------- fuselage: spun profile, then bent ----------------
+let R = 1.975m
+fn nose(u) = sqrt(1 - u*u*sqrt(u))
+fn tail(v) = v*v*sqrt(v)
+fn fr(z, e) = if z > 18.79m then 0m else (if z > 11.3m then R*nose((z - 11.3m)/7.5m) - e else (if z < -5m then R - (R - 24cm)*tail((-5m - z)/13.8m) - e else R - e))
+warp body() = { let a = (z - 11.3m)/7.5m let u = (a + sqrt(a*a))/2 let b = (0m - 5m - z)/13.8m let v = (b + sqrt(b*b))/2
+  [x, y + 3.8m - u*u*u*0.55m + v*v*sqrt(v)*1.5m, z] }
+# leans the rings back around z = -10.6, so the paint line follows the fin; keeps the skin where it was
+warp lean() = { let w = (z + 10.6m)/5.5m let q = 1 - w*w let p = (q + sqrt(q*q))/2 let n = z - y*p*p*0.6
+  let a = (0m - 5m - z)/13.8m let b = (a + sqrt(a*a))/2 let c = (0m - 5m - n)/13.8m let d = (c + sqrt(c*c))/2
+  let k = (1.975m - b*b*sqrt(b)*1.735m) let m = (1.975m - d*d*sqrt(d)*1.735m)
+  [x*m/k, y*m/k, n] }
+fn stand(m) = m |> rotate_x(90deg) |> lean() |> body()
+# the pieces share end rings, so shading runs on across each joint
+fn fus(e, n) = lathe(n, 0m,18.8m - e, fr(18.77m,e),18.77m - e, fr(18.7m,e),18.7m - e, fr(18.58m,e),18.58m - e, fr(18.4m,e),18.4m - e, fr(18.15m,e),18.15m, fr(17.8m,e),17.8m, fr(17.45m,e),17.45m, fr(17.1m,e),17.1m, fr(16.7m,e),16.7m, fr(16.3m,e),16.3m, fr(15.9m,e),15.9m, fr(15.5m,e),15.5m, fr(15.4m,e),15.4m, fr(15.3m,e),15.3m, fr(14.8m,e),14.8m, fr(14.3m,e),14.3m, fr(13.8m,e),13.8m, fr(13.2m,e),13.2m, fr(12.6m,e),12.6m, fr(11.9m,e),11.9m, fr(11.3m,e),11.3m, fr(-5m,e),-5m, fr(-6.2m,e),-6.2m, fr(-7.6m,e),-7.6m, fr(-9m,e),-9m, fr(-10.3m,e),-10.3m, fr(-10.6m,e),-10.6m, fr(-11m,e),-11m, fr(-11.3m,e),-11.3m, fr(-12.4m,e),-12.4m, fr(-13.7m,e),-13.7m, fr(-15m,e),-15m, fr(-16.3m,e),-16.3m, fr(-17.6m,e),-17.6m, 24cm - e,-18.8m, 0m,-18.8m) |> stand()
+fn fusnose(e, n) = lathe(n, 0m,18.8m - e, fr(18.77m,e),18.77m - e, fr(18.7m,e),18.7m - e, fr(18.58m,e),18.58m - e, fr(18.4m,e),18.4m - e, fr(18.15m,e),18.15m, fr(17.8m,e),17.8m, fr(17.45m,e),17.45m, fr(17.1m,e),17.1m, fr(16.7m,e),16.7m, fr(16.3m,e),16.3m, fr(15.9m,e),15.9m, fr(15.5m,e),15.5m, fr(15.4m,e),15.4m, 0m,15.4m) |> stand()
+fn fusmid(e, n) = lathe(n, 0m,15.4m, fr(15.4m,e),15.4m, fr(15.3m,e),15.3m, fr(14.8m,e),14.8m, fr(14.3m,e),14.3m, fr(13.8m,e),13.8m, fr(13.2m,e),13.2m, fr(12.6m,e),12.6m, fr(11.9m,e),11.9m, fr(11.3m,e),11.3m, fr(-5m,e),-5m, fr(-6.2m,e),-6.2m, fr(-7.6m,e),-7.6m, fr(-9m,e),-9m, fr(-10.3m,e),-10.3m, fr(-10.6m,e),-10.6m, 0m,-10.6m) |> stand()
+fn fusband(e, n) = lathe(n, 0m,-10.6m, fr(-10.6m,e),-10.6m, fr(-11m,e),-11m, 0m,-11m) |> stand()
+fn fustail(e, n) = lathe(n, 0m,-11m, fr(-11m,e),-11m, fr(-11.3m,e),-11.3m, fr(-12.4m,e),-12.4m, fr(-13.7m,e),-13.7m, fr(-15m,e),-15m, fr(-16.3m,e),-16.3m, fr(-17.6m,e),-17.6m, 24cm - e,-18.8m, 0m,-18.8m) |> stand()
+
+# does nothing to the shape; makes Reze work the smooth shading out again after cuts
+warp reshade() = [x, y, z]
+
+# ---------------- airfoils in unit chord, x = chord 0..1 m ----------------
+fn hf(u, T) = 5*T*(0.2969*sqrt(u) - 0.126*u - 0.3516*u*u + 0.2843*u*u*u - 0.1016*u*u*u*u)*1m
+fn cm(u, m) = 4*m*u*(1 - u)*1m
+fn up(u, T, m) = cm(u,m) + hf(u,T)
+fn lo(u, T, m) = cm(u,m) - hf(u,T)
+fn foil(d, T, m) = prism(d, 0m, 1m,up(1,T,m),0m, 0.9m,up(0.9,T,m),0m, 0.8m,up(0.8,T,m),0m, 0.7m,up(0.7,T,m),0m, 0.6m,up(0.6,T,m),0m, 0.5m,up(0.5,T,m),0m, 0.4m,up(0.4,T,m),0m, 0.3m,up(0.3,T,m),0m, 0.2m,up(0.2,T,m),0m, 0.13m,up(0.13,T,m),0m, 0.08m,up(0.08,T,m),0m, 0.045m,up(0.045,T,m),0m, 0.02m,up(0.02,T,m),0m, 0.006m,up(0.006,T,m),0m, 0m,0m,0m,
+  0.006m,lo(0.006,T,m),0m, 0.02m,lo(0.02,T,m),0m, 0.045m,lo(0.045,T,m),0m, 0.08m,lo(0.08,T,m),0m, 0.13m,lo(0.13,T,m),0m, 0.2m,lo(0.2,T,m),0m, 0.3m,lo(0.3,T,m),0m, 0.4m,lo(0.4,T,m),0m, 0.5m,lo(0.5,T,m),0m, 0.6m,lo(0.6,T,m),0m, 0.7m,lo(0.7,T,m),0m, 0.8m,lo(0.8,T,m),0m, 0.9m,lo(0.9,T,m),0m, 1m,lo(1,T,m),0m)
+fn ax(h, r, a) = h*1m - r*cos(a)
+fn ay(h, m, r, a) = cm(h,m) + r*sin(a)
+# moving surface: round nose about the hinge point, then the back of the airfoil
+fn flapo(d, h, T, m) = { let r = hf(h,T)
+  let b = (1 - h)/4
+  prism(d, 0m, 1m,up(1,T,m),0m, (1 - b)*1m,up(1 - b,T,m),0m, (1 - 2*b)*1m,up(1 - 2*b,T,m),0m, (1 - 3*b)*1m,up(1 - 3*b,T,m),0m,
+   ax(h,r,90deg),ay(h,m,r,90deg),0m, ax(h,r,65deg),ay(h,m,r,65deg),0m, ax(h,r,40deg),ay(h,m,r,40deg),0m, ax(h,r,14deg),ay(h,m,r,14deg),0m, ax(h,r,-14deg),ay(h,m,r,-14deg),0m, ax(h,r,-40deg),ay(h,m,r,-40deg),0m, ax(h,r,-65deg),ay(h,m,r,-65deg),0m, ax(h,r,-90deg),ay(h,m,r,-90deg),0m,
+   (1 - 3*b)*1m,lo(1 - 3*b,T,m),0m, (1 - 2*b)*1m,lo(1 - 2*b,T,m),0m, (1 - b)*1m,lo(1 - b,T,m),0m, 1m,lo(1,T,m),0m) }
+# room for it in the fixed surface, g wider
+fn notch(d, h, T, m, g) = { let r = hf(h,T) + g
+  prism(d, 0m, h*1m,30cm,0m, ax(h,r,90deg),ay(h,m,r,90deg),0m, ax(h,r,65deg),ay(h,m,r,65deg),0m, ax(h,r,40deg),ay(h,m,r,40deg),0m, ax(h,r,14deg),ay(h,m,r,14deg),0m, ax(h,r,-14deg),ay(h,m,r,-14deg),0m, ax(h,r,-40deg),ay(h,m,r,-40deg),0m, ax(h,r,-65deg),ay(h,m,r,-65deg),0m, ax(h,r,-90deg),ay(h,m,r,-90deg),0m, h*1m,-30cm,0m, 1.3m,-30cm,0m, 1.3m,30cm,0m) }
+# span along z becomes span along x: chord c0 - k*s, sweep, rise per meter, root point
+warp plan(c0, k, sw, rise, y0, z0) = { let c = (c0 - z*k)/1m
+  [z, y*c + z*rise + y0, z0 - z*sw - x*c] }
+
+# ---------------- wing ----------------
+fn wingw(m) = m |> plan(5.2m, 0.1706, 0.5095, 0.08749, 2.30m, 5.767m)
+fn hx(s) = s
+fn hy(s) = 2.30m + s*0.08749 + (5.2m - s*0.1706)*0.01154
+fn hz(s) = 5.767m - s*0.5095 - (5.2m - s*0.1706)*0.74
+let WT = 0.13
+let WM = 0.015
+let H = 0.74
+# zone square to the hinge line, from span s1 to s2, e shorter at each end
+fn wzone(s1, s2, e) = box((s2 - s1)*1.0745*1m - e*2, 1.6m, 5m) |> rotate_z(4.57deg) |> rotate_y(20.97deg) |> move((s1 + s2)/2*1m, hy((s1 + s2)/2*1m), hz((s1 + s2)/2*1m))
+let wfull = foil(14.4m, WT, WM) |> move(0m,0m,8.2m) |> wingw()
+let wnotch = notch(18m, H, WT, WM, 3mm) |> move(0m,0m,9m) |> wingw()
+let wflap = flapo(18m, H, WT, WM) |> move(0m,0m,9m) |> wingw()
+# the tip curls up on an arc
+warp curl() = { let w = z let a = w/1.75m*1rad let c = (2.573m - w*0.1706 - w*w*0.3/1m)/1m
+  [15.4m + 1.75m*sin(a) - y*c*sin(a), 2.30m + 15.4m*0.08749 + 1.75m*sin(a)*0.08749 + 1.75m*(1 - cos(a)) + y*c*cos(a), 5.767m - 15.4m*0.5095 - w*0.5095 - w*w*0.2/1m - x*c] }
+fn foilh(d, T, m) = hull(d, 0m, 1m,up(1,T,m),0m, 0.9m,up(0.9,T,m),0m, 0.8m,up(0.8,T,m),0m, 0.7m,up(0.7,T,m),0m, 0.6m,up(0.6,T,m),0m, 0.5m,up(0.5,T,m),0m, 0.4m,up(0.4,T,m),0m, 0.3m,up(0.3,T,m),0m, 0.2m,up(0.2,T,m),0m, 0.13m,up(0.13,T,m),0m, 0.08m,up(0.08,T,m),0m, 0.045m,up(0.045,T,m),0m, 0.02m,up(0.02,T,m),0m, 0.006m,up(0.006,T,m),0m, 0m,0m,0m,
+  0.006m,lo(0.006,T,m),0m, 0.02m,lo(0.02,T,m),0m, 0.045m,lo(0.045,T,m),0m, 0.08m,lo(0.08,T,m),0m, 0.13m,lo(0.13,T,m),0m, 0.2m,lo(0.2,T,m),0m, 0.3m,lo(0.3,T,m),0m, 0.4m,lo(0.4,T,m),0m, 0.5m,lo(0.5,T,m),0m, 0.6m,lo(0.6,T,m),0m, 0.7m,lo(0.7,T,m),0m, 0.8m,lo(0.8,T,m),0m, 0.9m,lo(0.9,T,m),0m, 1m,lo(1,T,m),0m)
+let tipu = foilh(0.72m, WT, WM) |> move(0m,0m,0.36m) |> scale(1,1,2.8) |> curl()
+
+# thin line on a wing: a sliver of the same airfoil, 1.5 mm proud. top: k 1, underside: k -1
+fn sfc(u, T, m, k) = cm(u,m) + k*hf(u,T)
+fn strip(u1, u2, s1, s2, T, m, k) = prism((s2 - s1)*1m, 0m, u1*1m,sfc(u1,T,m,k) - k*3mm,0m, u2*1m,sfc(u2,T,m,k) - k*3mm,0m, u2*1m,sfc(u2,T,m,k) + k*0.4mm,0m, u1*1m,sfc(u1,T,m,k) + k*0.4mm,0m) |> move(0m,0m,(s1 + s2)/2*1m)
+fn seam(m) = m |> paint("#70777c", 0.5)
+fn chordline(s, k) = (strip(0.02,0.07,s,s + 0.014,WT,WM,k) + strip(0.07,0.15,s,s + 0.014,WT,WM,k))
+let wlines = seam((strip(0.15,0.1535,2.7,15.1,WT,WM,1) + strip(0.15,0.1535,2.7,15.1,WT,WM,-1) + strip(0.60,0.6035,3.4,11.2,WT,WM,1)
+  + (for i in 0..5: chordline(5.1 + i*2.5, 1) + chordline(5.1 + i*2.5, -1)) + (for i in 0..6: strip(0.6035,0.70,3.4 + i*1.56,3.414 + i*1.56,WT,WM,1))) |> wingw())
+
+# ---------------- gear places ----------------
+let GX = 3.6m
+let GY = 2.60m
+let GZ = 1.45m
+let NY = 2.70m
+let NZ = 13.7m
+let GL = GY - 56cm
+let NL = NY - 36cm
+# bays, cut out of everything that is in the way
+let mainbay = (box(1.42m, 1.62m, 1.24m) |> move(1.59m, 1.81m, GZ)) + (box(1.28m, 0.96m, 1.24m) |> move(1.52m, 2.57m, GZ))
+# leg slot: leaves 4 cm of the wing's top skin
+let slot = box(1.78m, 1.6m, 0.52m) |> move(3.005m, 2.35m, GZ) |> common(wfull |> move(0m,-4cm,0m))
+let mbays = (mainbay + slot) |> mirror("x")
+let nosebay = box(0.80m, 2m, 3.1m) |> move(0m, 2.12m, 15.02m)
+
+# ---------------- belly fairing ----------------
+warp swell() = { let q = (z - 0.8m)/6.6m let f = 1 - q*q*q*q [x*f, 2.9m + (y - 2.9m)*f, z] }
+fn fair(e) = hull(0.72m, 0m, -2.25m + e,1.65m + e,0.85m, 2.25m - e,1.65m + e,0.85m, 2.25m - e,3m,0.5m, 1.86m - e,3.75m,0.2m, -1.86m + e,3.75m,0.2m, -2.25m + e,3m,0.5m) |> scale(1,1,15) |> move(0m,0m,0.8m) |> swell()
+
+# ---------------- windows, doors, grooves ----------------
+fn cy(z) = 3.8m - (if z > 11.3m then nz(z)*0.55m else 0m) + (if z < -5m then tail((-5m - z)/13.8m)*1.5m else 0m)
+fn nz(z) = { let u = (z - 11.3m)/7.5m  u*u*u }
+fn skinx(z, y) = sqrt((fr(z,0m)*fr(z,0m) - (y - cy(z))*(y - cy(z)))/(1m*1m))*1m
+# rounded rectangle facing x, 3 points a corner (prism's own corners cost 600 triangles a window)
+fn plate(w, h, r, d) = prism(d, 0m, 0m - (w/2 - r) + r*cos(187.5deg),0m - (h/2 - r) + r*sin(187.5deg),0m, 0m - (w/2 - r) + r*cos(225deg),0m - (h/2 - r) + r*sin(225deg),0m, 0m - (w/2 - r) + r*cos(262.5deg),0m - (h/2 - r) + r*sin(262.5deg),0m, (w/2 - r) + r*cos(277.5deg),0m - (h/2 - r) + r*sin(277.5deg),0m, (w/2 - r) + r*cos(315deg),0m - (h/2 - r) + r*sin(315deg),0m, (w/2 - r) + r*cos(352.5deg),0m - (h/2 - r) + r*sin(352.5deg),0m, (w/2 - r) + r*cos(7.5deg),(h/2 - r) + r*sin(7.5deg),0m, (w/2 - r) + r*cos(45deg),(h/2 - r) + r*sin(45deg),0m, (w/2 - r) + r*cos(82.5deg),(h/2 - r) + r*sin(82.5deg),0m, 0m - (w/2 - r) + r*cos(97.5deg),(h/2 - r) + r*sin(97.5deg),0m, 0m - (w/2 - r) + r*cos(135deg),(h/2 - r) + r*sin(135deg),0m, 0m - (w/2 - r) + r*cos(172.5deg),(h/2 - r) + r*sin(172.5deg),0m) |> rotate_y(90deg)
+fn plate8(w, h, r, d) = prism(d, 0m, 0m - (w/2 - r) + r*cos(202.5deg),0m - (h/2 - r) + r*sin(202.5deg),0m, 0m - (w/2 - r) + r*cos(247.5deg),0m - (h/2 - r) + r*sin(247.5deg),0m, (w/2 - r) + r*cos(292.5deg),0m - (h/2 - r) + r*sin(292.5deg),0m, (w/2 - r) + r*cos(337.5deg),0m - (h/2 - r) + r*sin(337.5deg),0m, (w/2 - r) + r*cos(22.5deg),(h/2 - r) + r*sin(22.5deg),0m, (w/2 - r) + r*cos(67.5deg),(h/2 - r) + r*sin(67.5deg),0m, 0m - (w/2 - r) + r*cos(112.5deg),(h/2 - r) + r*sin(112.5deg),0m, 0m - (w/2 - r) + r*cos(157.5deg),(h/2 - r) + r*sin(157.5deg),0m) |> rotate_y(90deg)
+let WY = 4.15m
+fn wz(i) = 12.75m - i*65cm
+let winholes = for i in 0..32: plate8(23cm,33cm,9cm,16cm) |> move(skinx(wz(i),WY),WY,wz(i))
+let panes = blk(for i in 0..32: box(2cm,34cm,24cm) |> rotate_z(9deg) |> move(skinx(wz(i),WY) - 4.2cm,WY,wz(i)))
+fn ring(w, h, r) = plate8(w,h,r,1.2m) - plate8(w - 14mm,h - 14mm,r - 7mm,1.4m)
+let inner = fus(9mm, 60)
+let doorhole = plate(84cm,1.86m,16cm,1m) |> move(1.6m,4.24m,14.25m)
+let doorlines = (ring(84cm,1.86m,16cm) |> move(-1.7m,4.24m,14.25m)) + ((ring(76cm,1.80m,16cm) |> move(1.7m,4.28m,-9.0m)) |> mirror("x")) + ((ring(56cm,1m,12cm) |> move(1.7m,4.2m,1.31m)) |> mirror("x")) + (ring(1.8m,1.2m,14cm) |> move(-1.7m,2.95m,9.5m))
+# flight deck glass: outlines seen from a point inside the nose
+fn quad(d, x1, y1, x2, y2, x3, y3, x4, y4) = prism(d, 0m, x1 + (x4 - x1)*0.14 + (x2 - x1)*0,y1 + (y4 - y1)*0.14 + (y2 - y1)*0,0m, x1 + (x4 - x1)*0.045 + (x2 - x1)*0.045,y1 + (y4 - y1)*0.045 + (y2 - y1)*0.045,0m, x1 + (x4 - x1)*0 + (x2 - x1)*0.14,y1 + (y4 - y1)*0 + (y2 - y1)*0.14,0m, x2 + (x1 - x2)*0.14 + (x3 - x2)*0,y2 + (y1 - y2)*0.14 + (y3 - y2)*0,0m, x2 + (x1 - x2)*0.045 + (x3 - x2)*0.045,y2 + (y1 - y2)*0.045 + (y3 - y2)*0.045,0m, x2 + (x1 - x2)*0 + (x3 - x2)*0.14,y2 + (y1 - y2)*0 + (y3 - y2)*0.14,0m, x3 + (x2 - x3)*0.14 + (x4 - x3)*0,y3 + (y2 - y3)*0.14 + (y4 - y3)*0,0m, x3 + (x2 - x3)*0.045 + (x4 - x3)*0.045,y3 + (y2 - y3)*0.045 + (y4 - y3)*0.045,0m, x3 + (x2 - x3)*0 + (x4 - x3)*0.14,y3 + (y2 - y3)*0 + (y4 - y3)*0.14,0m, x4 + (x3 - x4)*0.14 + (x1 - x4)*0,y4 + (y3 - y4)*0.14 + (y1 - y4)*0,0m, x4 + (x3 - x4)*0.045 + (x1 - x4)*0.045,y4 + (y3 - y4)*0.045 + (y1 - y4)*0.045,0m, x4 + (x3 - x4)*0 + (x1 - x4)*0.14,y4 + (y3 - y4)*0 + (y1 - y4)*0.14,0m)
+fn lookout(a, m, r) = m |> move(0m,0m,r + 0.75m) |> rotate_y(a) |> move(0m,0m,15.5m)
+# front pane drawn straight ahead, side panes turned; the cutters must not meet each other
+fn deck(e) = (quad(2.4m, 5cm - e, 4.38m - e, 95cm + e, 4.33m - e, 66cm + e, 4.86m + e, 5cm - e, 4.89m + e) |> move(0m,0m,17.8m))
+  + lookout(43deg, quad(1.5m, -38cm - e, 4.32m - e, 37cm + e, 4.33m - e, 33cm + e, 4.80m + e, -33cm - e, 4.85m + e), 1.52m)
+  + lookout(70.5deg, quad(1.5m, -33cm - e, 4.34m - e, 38cm + e, 4.42m - e, 14cm + e, 4.76m + e, -31cm - e, 4.79m + e), 1.12m)
+let deckglass = blk(fus(9mm, 60) |> common(deck(9mm) |> mirror("x")))
+
+# ---------------- fuselage part ----------------
+let skin = fus(0mm, 60)
+let shell5 = skin - fus(5cm, 60)
+# two pieces, joined at a frame: door lines and flight deck cuts leave hairline open seams, so each has to come last
+let fmain = fusmid(0mm, 60) - nosebay - mbays - doorlines - doorhole - (winholes |> mirror("x"))
+let fnose = fusnose(0mm, 60) - nosebay - (deck(5.3mm) |> mirror("x"))
+let fband = fusband(0mm, 60)
+let ftail = fustail(0mm, 60)
+fn blade(h, c) = prism(3cm, 1cm, 0m,-6cm,0m, c,-6cm,0m, c*1.25,h,2cm, c*0.75,h,2cm) |> rotate_y(90deg)
+let bits = white((blade(28cm,30cm) |> move(0m,5.77m,8m)) + (blade(24cm,26cm) |> move(0m,5.77m,-1m)) + (blade(22cm,26cm) |> rotate_z(180deg) |> move(0m,1.83m,9m)))
+  + (lathe(20, 0m,-3cm, 8cm,-3cm, 7cm,4cm, 4cm,8cm, 0m,9cm) |> glow("#ff2a12", 0.8) |> move(0m,5.775m,3.2m))
+  + (lathe(20, 0m,-3cm, 8cm,-3cm, 7cm,4cm, 4cm,8cm, 0m,9cm) |> rotate_x(180deg) |> glow("#ff2a12", 0.8) |> move(0m,1.65m,4.0m))
+  + (steel(cone(14mm,5mm,22cm,10) |> rotate_x(80deg) |> move(1.55m,3.05m,16.2m)) + steel(box(16cm,1.2cm,5cm) |> move(1.49m,3.05m,16.22m)) |> mirror("x"))
+  + dark(cylinder(17cm,6cm,28) |> rotate_x(-90deg) |> move(0m,5.3m,-18.76m))
+part fuselage = white((fmain + fnose) |> reshade()) + amber(fband) + teal(ftail) + grey((fair(0mm) - mbays) |> reshade()) + (panes |> mirror("x")) + deckglass + bits
+part door_front at (1.62m, 4.24m, 14.66m) on fuselage = white((shell5 |> common(plate(82.6cm,1.846m,15.4cm,1m) |> move(1.6m,4.24m,14.25m))) - (plate(23cm,33cm,9cm,16cm) |> move(skinx(14.25m,4.5m),4.5m,14.25m)))
+  + blk(box(2cm,36cm,24cm) |> rotate_z(22deg) |> move(skinx(14.25m,4.5m) - 5cm,4.5m,14.25m))
+  + steel((plate(26cm,7cm,3cm,3cm) |> move(skinx(14.25m,4.05m) - 1cm,4.05m,14.25m)) + (box(70cm,20cm,20cm) |> move(1.451m,4.1m,14.25m)))
+
+# ---------------- wings ----------------
+let wfix = wfull - (wnotch |> common(wzone(2.95, 11.7, 0mm) + wzone(12.1, 15.1, 0mm))) - mainbay - slot
+# flap track covers, split under the hinge so the back half swings with the flap
+fn canoe(s) = sphere(1m, 12) |> scale(0.1,0.17,1.05) |> rotate_x(-3deg) |> move(s, hy(s) - 0.15m, hz(s) - 0.12m)
+fn front(s) = canoe(s) - (box(2m,3m,3m) |> move(0m,0m,-1.5m) |> rotate_x(-22deg) |> rotate_y(20.97deg) |> move(s,hy(s),hz(s) + 3cm)) - wnotch
+fn back(s) = canoe(s) |> common(box(2m,3m,3m) |> move(0m,0m,-1.53m) |> rotate_x(21deg) |> rotate_y(20.97deg) |> move(s,hy(s),hz(s)))
+fn lampred(m) = m |> glow("#ff2010", 0.9)
+fn lampgreen(m) = m |> glow("#10ff50", 0.9)
+let tiplamp = sphere(5cm, 8) |> scale(0.6,0.7,1.6) |> move(16.05m, 3.87m, -2.75m)
+let wingl = wingc(wfix + front(4.2m) + front(7.7m) + front(10.4m)) + teal(tipu) + wlines
+part wing_l on fuselage = wingl + lampred(tiplamp)
+part wing_r on fuselage = right(wingl) + lampgreen(right(tiplamp))
+# pins on the hinge line, 1 mm short of the end walls
+fn pins(s1, s2) = steel(cylinder(2.5cm, (s2 - s1)*1.0745*1m - 2mm, 14) |> move(0m,0m - (s2 - s1)*1.0745/2*1m + 1mm,0m) |> rotate_z(-90deg) |> rotate_z(4.57deg) |> rotate_y(20.97deg) |> move((s1 + s2)/2*1m, hy((s1 + s2)/2*1m), hz((s1 + s2)/2*1m)))
+let flapl = wingc((wflap |> common(wzone(2.95, 11.7, 12mm))) + back(4.2m) + back(7.7m) + back(10.4m)) + pins(2.95, 11.7)
+let ail = wingc(wflap |> common(wzone(12.1, 15.1, 12mm))) + pins(12.1, 15.1)
+part flap_l at (7.325m, hy(7.325m), hz(7.325m)) on wing_l = flapl
+part flap_r at (-7.325m, hy(7.325m), hz(7.325m)) on wing_r = right(flapl)
+part aileron_l at (13.6m, hy(13.6m), hz(13.6m)) on wing_l = ail
+part aileron_r at (-13.6m, hy(13.6m), hz(13.6m)) on wing_r = right(ail)
+
+# ---------------- tail ----------------
+fn stabw(m) = m |> plan(4.0m, 0.416, 0.625, 0.10, 4.75m, -13.2m)
+fn sz(s) = -13.2m - s*0.625 - (4.0m - s*0.416)*0.70
+fn szone(s1, s2, e) = box((s2 - s1)*1.06*1m - e*2, 1.6m, 5m) |> rotate_z(5.71deg) |> rotate_y(18.46deg) |> move((s1 + s2)/2*1m, 4.75m + (s1 + s2)/2*0.1m, sz((s1 + s2)/2*1m))
+let stab = wingc((foil(5.85m,0.10,0) |> move(0m,0m,3.325m) |> stabw()) - (notch(7m,0.70,0.10,0,4mm) |> move(0m,0m,3.5m) |> stabw() |> common(szone(1.45,5.9,0mm))))
+let elev = wingc(flapo(7m,0.70,0.10,0) |> move(0m,0m,3.5m) |> stabw() |> common(szone(1.45,5.9,12mm)))
+  + steel(cylinder(2cm, 4.45*1.06*1m - 2mm, 14) |> move(0m,0m - 4.45*0.53*1m + 1mm,0m) |> rotate_z(-90deg) |> rotate_z(5.71deg) |> rotate_y(18.46deg) |> move(3.675m, 5.1175m, sz(3.675m)))
+part stab_l on fuselage = stab
+part stab_r on fuselage = right(stab)
+part elevator_l at (3.675m, 5.1175m, sz(3.675m)) on stab_l = elev
+part elevator_r at (-3.675m, 5.1175m, sz(3.675m)) on stab_r = right(elev)
+fn finw(m) = m |> plan(5.9m, 0.5909, 0.78, 0, 0m, -10.9m)
+fn upright(m) = m |> rotate_z(90deg) |> move(0m,5.2m,0m)
+fn fz(s) = -10.9m - s*0.78 - (5.9m - s*0.5909)*0.70
+# bottom level, top square to the hinge
+fn rzone(e) = (box(8m,2m,6m) |> move(4.55m + e,0m,-15m)) |> common(box(8m,2m,8m) |> move(-4.012m,0m,0m) |> rotate_y(20.12deg) |> move(6.15m,0m,fz(6.15m)))
+let fin = (foil(6.6m,0.10,0) |> move(0m,0m,3.3m) |> finw()) - (notch(7m,0.70,0.10,0,4mm) |> move(0m,0m,3.5m) |> finw() |> common(rzone(0mm)))
+let rud = flapo(7m,0.70,0.10,0) |> move(0m,0m,3.5m) |> finw() |> common(rzone(45mm))
+fn finband(k) = strip(0.20,0.24,0.62,6.6,0.10,0,k) + strip(0.24,0.28,0.62,6.6,0.10,0,k)
+# fillet in front of the fin
+let dorsal = foil(1.15m,0.09,0) |> move(0m,0m,0.925m) |> plan(3.94m, 2.0, 2.0, 0, 0m, -9.05m)
+part tail_fin on fuselage = teal(upright(fin) + upright(dorsal)) + amber(upright((finband(1) + finband(-1)) |> finw()))
+part rudder at (0m, 8.7m, fz(3.5m)) on tail_fin = teal(upright(rud)) + steel(cylinder(3cm, 5.93m, 14) |> move(0m,0.01m,0m) |> rotate_x(-20.12deg) |> move(0m,5.7515m,fz(0.55m)))
+
+# ---------------- engines, axis toward +z, 0 at the fan ----------------
+let EX = 5.75m
+let EY = 1.79m
+let EZ = 5.75m
+let cowl = lathe(44, 1.19m,0.86m, 1.222m,0.7m, 1.246m,0.4m, 1.255m,0m, 1.25m,-0.5m, 1.215m,-1.2m, 1.13m,-2m, 1.01m,-2.7m, 0.93m,-3.05m, 0.915m,-3.05m, 0.96m,-2.6m, 1.01m,-1.6m, 1.04m,-0.6m, 1.04m,0.1m, 1.01m,0.5m, 0.975m,0.86m, 1.19m,0.86m)
+let lip = lathe(44, 1.186m,0.861m, 1.168m,0.97m, 1.135m,1.07m, 1.09m,1.14m, 1.055m,1.155m, 1.02m,1.14m, 0.975m,0.98m, 0.973m,0.861m, 1.186m,0.861m)
+let core = lathe(28, 0m,-0.161m, 0.36m,-0.161m, 0.5m,-0.4m, 0.62m,-0.8m, 0.68m,-1.4m, 0.67m,-2.2m, 0.60m,-3.0m, 0.50m,-3.6m, 0.48m,-3.6m, 0.5m,-3.2m, 0m,-3.2m)
+let plug = lathe(32, 0m,-3.19m, 0.33m,-3.19m, 0.32m,-3.5m, 0.22m,-3.95m, 0.1m,-4.3m, 0m,-4.36m)
+let vanes = for i in 0..22: box(1.6cm,0.60m,26cm) |> rotate_y(8deg) |> move(0m,0.76m,-0.75m) |> rotate_z(i*16.3636deg)
+let pylon = prism(0.40m, 0.12m, -5.35m,2.9m,0m, -4.6m,3.10m,0.5m, -2.7m,3.13m,0.6m, -1.2m,2.95m,0m, -0.7m,2.80m,0m, -1.6m,2.45m,0.4m, -3.2m,2.30m,0.3m, -5.35m,2.6m,0m) |> rotate_y(90deg) |> move(EX,0m,0m)
+let engine = ((alu(lip) + white(cowl) + titan(core + plug)) |> rotate_x(90deg) |> move(EX,EY,EZ)) + (dark(vanes) |> move(EX,EY,EZ)) + wingc(pylon)
+part engine_l at (EX,EY,EZ) on wing_l = engine
+part engine_r at (-EX,EY,EZ) on wing_r = right(engine)
+# blade: chord along z, span outward along y, more twist toward the tip
+warp fanw() = { let a = 24deg + z/0.684m*40deg let c = 1 + z/1m*0.7 [x*cos(a) + y*c*sin(a), 0.338m + z, y*c*cos(a) - x*sin(a)] }
+let fblade = hull(0.2275m, 0m, 0m,-10cm,0m, 7mm,-4cm,0m, 7mm,4cm,0m, 0m,10cm,0m, -4mm,4cm,0m, -4mm,-4cm,0m) |> move(0m,0m,0.11375m) |> scale(1,1,3) |> fanw()
+let spin = blk(lathe(40, 0m,-0.16m, 0.35m,-0.16m, 0.355m,0.06m, 0.31m,0.2m, 0.22m,0.38m, 0.1m,0.55m, 0.04m,0.6m, 0m,0.61m)) |> rotate_x(90deg)
+let swirl = white(tube(0.79cm, 9mm, 0.050m,0.000m,0.592m, 0.071m,0.038m,0.567m, 0.061m,0.091m,0.536m, 0.015m,0.139m,0.493m, -0.064m,0.158m,0.451m, -0.153m,0.128m,0.408m, -0.225m,0.048m,0.360m, -0.250m,-0.072m,0.300m, -0.208m,-0.202m,0.240m, -0.098m,-0.305m,0.180m))
+let fan = titan(for i in 0..20: fblade |> rotate_z(i*18deg)) + spin + swirl
+part fan_l at (EX,EY,EZ) on wing_l = fan |> move(EX,EY,EZ)
+part fan_r at (-EX,EY,EZ) on wing_r = fan |> move(-EX,EY,EZ)
+
+# ---------------- landing gear, drawn down ----------------
+fn tire(r, w) = rubber(lathe(28, r*0.56,-w*0.36, r*0.72,-w*0.5, r*0.88,-w*0.47, r*0.97,-w*0.36, r,-w*0.16, r,w*0.16, r*0.97,w*0.36, r*0.88,w*0.47, r*0.72,w*0.5, r*0.56,w*0.36, r*0.56,-w*0.36))
+fn hub(r, w) = alu(lathe(20, 0m,-w*0.42, r*0.17,-w*0.42, r*0.2,-w*0.1, r*0.44,-w*0.14, r*0.56,-w*0.41, r*0.6,-w*0.40, r*0.6,w*0.40, r*0.56,w*0.41, r*0.44,w*0.14, r*0.2,w*0.1, r*0.17,w*0.42, 0m,w*0.42))
+fn wheel(r, w) = (tire(r,w) + hub(r,w)) |> rotate_z(-90deg)
+fn link(l) = prism(4cm, 0m, -3cm,1cm,0m, -1cm,-2cm,0m, 1cm,-2cm,0m, 3cm,1cm,0m, 2cm,l,0m, -2cm,l,0m)
+# main leg about its pivot at 0,0,0
+let mleg = steel(cylinder(8.5cm,1.25m,20) |> move(0m,-1.22m,0m)) + steel(cylinder(10cm,10cm,20) |> move(0m,-1.24m,0m)) + alu(cylinder(6.5cm,1m,16) |> move(0m,0m - GL,0m)) + steel(cylinder(5cm,72cm,12) |> move(0m,-36cm,0m) |> rotate_z(-90deg) |> move(0m,0m - GL,0m)) + steel(cylinder(9cm,20cm,16) |> move(0m,-10cm,0m) |> rotate_z(-90deg) |> move(0m,0m - GL,0m))
+  + steel(cylinder(5cm,51.8cm,14) |> move(0m,-25.9cm,0m) |> rotate_x(90deg)) + steel((link(42cm) |> rotate_y(90deg) |> rotate_x(33deg) |> move(0m,-1.93m,-8cm)) + (link(42cm) |> rotate_y(90deg) |> rotate_x(147deg) |> move(0m,-1.22m,-10cm)))
+  + steel(tube(3.2cm, 6cm, 0m,-0.95m,6cm, 0m,-0.10m,20cm)) + dark(tube(0.79cm, 5cm, 10cm,-0.2m,4cm, 11.5cm,-1.0m,5cm, 11cm,-1.5m,8cm, 6cm,-1.95m,8cm))
+  + ((wheel(56cm,36cm) |> move(21cm,0m - GL,0m)) |> mirror("x"))
+let legdoor = wingc((wfull - (wfull |> move(0m,3.5cm,0m))) |> common(box(1.45m,1.2m,0.49m) |> move(3.045m,2.45m,GZ)))
+let mainl = (mleg |> move(GX,GY,GZ)) + (legdoor |> move(-GX,-GY,-GZ) |> rotate_z(90deg) |> move(GX,GY,GZ)) + steel(box(12cm,8cm,16cm) |> move(GX + 12cm,GY - 60cm,GZ))
+part gear_main_l at (GX,GY,GZ) on wing_l = mainl
+part gear_main_r at (-GX,GY,GZ) on wing_r = right(mainl)
+part gear_nose at (0m,NY,NZ) on fuselage = (steel(cylinder(8cm,1.3m,18) |> move(0m,-1.26m,0m)) + steel(cylinder(10cm,9cm,18) |> move(0m,-1.28m,0m)) + alu(cylinder(5cm,1.2m,14) |> move(0m,0m - NL,0m)) + steel(cylinder(3.5cm,48cm,10) |> move(0m,-24cm,0m) |> rotate_z(-90deg) |> move(0m,0m - NL,0m)) + steel(cylinder(4cm,79.8cm,12) |> move(0m,-39.9cm,0m) |> rotate_z(-90deg))
+  + steel((link(46cm) |> rotate_y(90deg) |> rotate_x(35deg) |> move(0m,-2.08m,-6cm)) + (link(46cm) |> rotate_y(90deg) |> rotate_x(145deg) |> move(0m,-1.3m,-8cm)))
+  + steel(tube(2.6cm, 5cm, 0m,-1.0m,5cm, 0m,-0.05m,26cm)) + (steel(cylinder(8cm,7cm,16) |> rotate_x(90deg)) + (cylinder(7cm,1cm,16) |> rotate_x(90deg) |> glow("#fff2d8", 0.9) |> move(0m,0m,6.5cm)) |> move(0m,-1.0m,9cm))
+  + ((wheel(36cm,20cm) |> move(16cm,0m - NL,0m)) |> mirror("x"))) |> move(0m,NY,NZ)
+
+# ---------------- gear doors: cut from the skin, then swung open ----------------
+let ndoor = white(shell5 |>  common(box(0.775m,2m,3.075m) |> move(0m,1.9m,15.02m)))
+part gear_door_1 at (0.39m,1.97m,15.02m) on fuselage = (ndoor |> move(-0.39m,-1.97m,-15.02m) |> rotate_x(4.836deg) |> rotate_z(90deg) |> rotate_x(-4.836deg) |> move(0.39m,1.97m,15.02m))
+let mdoor = grey((fair(0mm) - fair(4.5cm)) |> common(box(1.39m,1.5m,1.215m) |> move(1.59m,1.65m,GZ)) |> reshade())
+let mopen = mdoor |> move(-0.89m,-1.645m,-GZ) |> rotate_z(-90deg) |> move(0.89m,1.645m,GZ)
+part gear_door_2 at (0.89m,1.645m,GZ) on fuselage = mopen
+part gear_door_3 at (-0.89m,1.645m,GZ) on fuselage = right(mopen)

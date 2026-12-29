@@ -1,0 +1,23 @@
+use "parts" as hw
+
+# expect all: bottom 0
+# expect lid: gap tray 0 +-2mm
+
+let wide = 46cm
+let deep = 22cm
+let high = 18cm
+
+fn steel(s) = s |> paint("#b3261e", 0.38) |> weathered(0.12)
+
+# a folded steel box with the inside cut out
+let shell = box(wide, high, deep) |> bevel(6mm, 3) |> move(y: high/2)
+let space = box(wide - 6mm, high, deep - 6mm) |> move(y: high/2 + 3mm)
+part tray = (shell - space) |> steel
+
+# the lid turns about its back edge
+part lid at (0m, high, -deep/2) on tray hinge x -105deg..0deg =
+  (box(wide + 4mm, 3cm, deep + 4mm) |> bevel(8mm, 3) |> move(y: high + 1.5cm) |> steel)
+  + (hw_grab_rail(20cm, 5cm, 14mm, color: "#2b2e31", detail: 0.6)
+     |> rotate_x(-90deg) |> move(y: high + 3cm))
+
+clip open(2s) { lid 0s: 0deg, 2s: -100deg smooth }

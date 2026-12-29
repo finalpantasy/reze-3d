@@ -1,0 +1,35 @@
+# Bench guide. Y is up. The foot rests on Y=0 and the sleeve ends at Y=42 mm.
+# Rebuild with cut_top=39mm for a blind bore, or stop_x=40mm to slide the stop.
+use "parts"
+let cut_top = 43mm
+let stop_x = 38mm
+let stripe = "#ed9c37"
+let pitch = 102mm
+
+# Rounded 140 x 66 foot with two clearance holes and a narrow front marking.
+let blank = prism(10mm, 1mm, -70mm,-33mm,9mm, 70mm,-33mm,9mm, 70mm,33mm,9mm, -70mm,33mm,9mm)
+let bed = blank |> rotate_x(-90deg) |> move(y: 5mm)
+let bore = cylinder(9mm, cut_top + 1mm, 48) |> move(y: -1mm)
+let drill = cylinder(4.6mm, 12mm, 48) |> move(y: -1mm)
+let drilled = bed - bore - (drill |> move(x: 0mm - pitch/2)) - (drill |> move(x: pitch/2))
+let mark = box(62mm, 3mm, 0.3mm) |> move(0mm, 5mm, 33.15mm) |> paint(stripe, 0.46)
+fn enamel(s) = s |> paint("#205062", 0.37, 0.18)
+part foot = enamel(drilled) + mark
+
+# The guide is bored after shaping. Its outer shoulders stay fixed when depth changes.
+let boss = cylinder(25mm, 8mm, 72) |> bevel(1mm, 3) |> move(y: 10mm)
+part shoulder = enamel(boss - bore)
+let stock = lathe(72, 0mm,18mm, 18mm,18mm, 18.5mm,18.5mm, 18.5mm,21.5mm, 18mm,22mm, 15mm,22mm, 15mm,36mm, 14mm,36mm, 14mm,38mm, 15mm,38mm, 15mm,41mm, 14mm,42mm, 0mm,42mm)
+part sleeve = (stock - bore) |> paint("#c8964e", 0.33, 0.88)
+
+# Two equal fastener stacks and a single sliding stop on the near edge.
+let ring = washer(8mm) |> move(y: 10mm)
+let stud = bolt(8mm, 10mm) |> move(y: 11.44mm)
+part left_ring = ring |> move(x: 0mm - pitch/2)
+part left_bolt = stud |> move(x: 0mm - pitch/2)
+part right_ring = ring |> move(x: pitch/2)
+part right_bolt = stud |> move(x: pitch/2)
+part stop_pad = cylinder(7mm, 3mm, 48) |> move(stop_x, 10mm, 21mm) |> paint("#243039", 0.48)
+# Recompute the normals on the stop alone to keep its six sides flat.
+warp facets() = [x, y, z]
+part stop = cylinder(5mm, 7mm, 6) |> facets() |> move(stop_x, 13mm, 21mm) |> paint("#c64b2b", 0.4)

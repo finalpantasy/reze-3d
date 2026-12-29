@@ -1,0 +1,72 @@
+# A fence with a gate, lamps and a ladder against a wall. Parts are placed by contact.
+use "parts"
+let bay = 2m
+let high = 1.25m
+let gate_w = 1.1m
+let swing = 35deg
+
+fn timber(m) = m |> texture("wood", 60cm, "#8a6b48", "#6e5236")
+fn upright(m) = m |> rotate_z(90deg) |> timber |> rotate_z(-90deg)
+
+let ground = box(9m, 20cm, 7m) |> texture("concrete", 1.5m, "#8d8b84", "#7b7972")
+let house = box(5m, 3m, 30cm) |> texture("brick", 1m, "#9a5a42", "#c0b6a4")
+let wall = house |> align(ground, "center_x back", inset: 40cm) |> rest_on(ground)
+show ground + wall
+
+# one bay: rails and pickets, standing on its own lowest point
+fn bay_of(w) = {
+  let n = round(w/14cm)
+  let pickets = for i in 0..n: prism(2.2cm, 3mm, -4.5cm,6cm,5mm, 4.5cm,6cm,5mm, 4.5cm,high - 6cm,5mm, 0m,high,8mm, -4.5cm,high - 6cm,5mm) |> move(x: (i + 0.5)*w/n - w/2)
+  # turned while it gets its grain, so the grain runs up the picket
+  let board = pickets |> upright
+  let rail = box(w, 9cm, 4cm) |> bevel(4mm, 2) |> timber
+  board + (rail |> align(board, "center_x bottom", inset: 16cm) |> slide("front", to: board)) + (rail |> align(board, "center_x top", inset: 20cm) |> slide("front", to: board)) }
+
+# a post with a cap
+let post = {
+  let shaft = box(12cm, high + 12cm, 12cm) |> bevel(6mm, 2) |> upright
+  stack(shaft, cone(10cm, 1.5cm, 6cm, 4) |> rotate_y(45deg) |> paint("#3a3d40", 0.5, 0.6)) }
+
+# posts along the front edge, each on the ground
+let line_z = max_z(ground) - 60cm
+fn post_at(x, i) = post |> move([x, 0m, line_z]) |> rest_on(ground) |> name("post", i)
+let g = gate_w/2 + width(post)/2
+let posts = post_at(0m - g - bay - width(post), 0) + post_at(0m - g, 1) + post_at(g, 2) + post_at(g + bay + width(post), 3)
+show posts
+
+# a bay fills the room between two posts
+fn between(a, b) = {
+  let w = min_x(b) - max_x(a)
+  bay_of(w) |> move(mid(center(a), center(b))) |> rest_on(ground, gap: 5cm) }
+show between(pick(posts, "post_0"), pick(posts, "post_1")) + between(pick(posts, "post_2"), pick(posts, "post_3"))
+
+# gate: closed first, then swung about the hinge pins
+let hinge_post = pick(posts, "post_1")
+let latch_post = pick(posts, "post_2")
+let play = 1.5cm
+# the cap sticks out, so ask where the front of the post itself is
+let face = z(on(hinge_post, "back"))
+let closed = bay_of(min_x(latch_post) - max_x(hinge_post) - 2*play) |> move(mid(center(hinge_post), center(latch_post))) |> rest_on(ground, gap: 5cm)
+let leaf = closed |> move(z: face - max_z(closed))
+let handle1 = place(handle(), on: leaf, at: spot(leaf, 0.95, 0.55, 1), facing: "front")
+let gap_x = max_x(hinge_post) + play/2
+fn at_gap(h, share) = h |> move([gap_x, y(spot(leaf, 0, share, 0)), max_z(ground)]) |> slide("back", to: hinge_post)
+let straps = for i in 0..2: hinge(12cm, 9cm, open: swing) |> at_gap(0.2 + i*0.55)
+show straps
+let pin = [gap_x, min_y(leaf), face + depth(at_gap(hinge(12cm, 9cm), 0.2))/2]
+part gate at pin on body = (leaf + handle1) |> move(pin*-1) |> rotate_y(0deg - swing) |> move(pin)
+
+# lamps: two on the wall, one on each gate post
+let lamps = for i in 0..2: place(wall_lamp(), on: wall, at: spot(wall, 0.2 + i*0.6, 0.72, 1), facing: "front") |> name("lamp", i)
+show lamps
+fn gate_lamp(p) = place(round_lamp(9cm), on: p, at: spot(p, 0.5, 0.78, 1), facing: "front") |> name("gate_lamp")
+show gate_lamp(hinge_post) + gate_lamp(latch_post)
+
+# window, and the ladder leaning on the wall
+let panes = place(window(1.1m, 1.2m), on: wall, at: spot(wall, 0.5, 0.55, 1), facing: "front")
+show panes
+let rungs = ladder(3.1m) |> rotate_x(-15deg) |> align(wall, "left", inset: 30cm) |> rest_on(ground) |> slide("back", to: wall)
+show rungs |> name("ladder")
+
+show sun("#fff1dc", 3, from: [3m, 6m, 5m], to: [0m, 0m, 0m])
+show camera(from: [4m, 2.6m, 8.5m], to: [0m, 1m, 0m], angle: 38deg, name: "front")

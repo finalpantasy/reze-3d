@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'">
+<title>Redline / Model comparison</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#193850;background:#eef2f4;font:15px Arial,sans-serif}
+header,footer,nav,main,.pair,aside button,figcaption{display:flex;align-items:center;gap:12px}
+header{background:#142f46;color:white;padding:20px 3%;font-size:17px;overflow-wrap:anywhere}
+header b{color:#ff946b;letter-spacing:3px;padding-right:16px}header small{margin-left:auto;color:#dae8ef}
+main{align-items:start;max-width:1600px;margin:auto;padding:20px 3%;gap:20px}
+aside,section{background:white;border:1px solid #d8e2e8;border-radius:10px}
+section{flex:1;min-width:0;overflow:hidden}aside{width:315px;max-height:85vh;overflow:auto;position:sticky;top:12px}
+nav,footer,article{padding:13px 20px}nav{gap:6px}nav button:last-child{margin-left:auto}
+button,input{font:inherit;padding:9px 13px;border-radius:6px;border:1px solid #ccd9e1;background:white;color:inherit}
+button,[data-id]{cursor:pointer}button:hover{background:#ecf6f8}button[aria-pressed=true]{background:#17394f;color:white}
+aside button{width:100%;text-align:left;border:0;border-radius:0;border-top:1px solid #e3eaf0;overflow-wrap:anywhere}
+aside button b{font:14px monospace;color:#51748b}aside small{display:block;margin-top:4px;color:#527387}
+aside .active{background:#fff2e9;box-shadow:inset 4px 0 #dc582e}
+input{width:100%;position:sticky;top:0;border:7px solid white;background:#eef3f6}
+#views{display:flex;background:radial-gradient(#dce4e8 1px,transparent 1px) 0 0/19px 19px,#f8fafb}
+svg{display:block;width:100%;min-width:0}#before,.split #marks,#paper,[hidden]{display:none}
+.split #before{display:block;border-right:1px solid #c3d2db}
+.surface:hover,.surface.active{stroke:#087e91;stroke-width:4;fill:#10b4be21}
+.focus .surface:not(.active){fill:#f7f9fbd9}.focus #marks{display:none}
+footer,figcaption{color:#456479;font-size:13px}footer{border-bottom:1px solid #e3eaf0}
+article{line-height:1.5}h2{margin:0;font-size:18px;overflow-wrap:anywhere}strong{color:#aa3a16}
+figure{margin:10px 0 0;flex:1;min-width:0;text-align:center;background:#f6f8fa;border-radius:6px;padding:8px}
+figure svg{height:100px}
+@media(min-width:1000px){article{display:grid;grid-template-columns: minmax(0,1fr) minmax(0,1.1fr);column-gap:14px;align-items:start}article h2{grid-column:1}article strong{grid-column:1}.pair{grid-column:2;grid-row:1/5}article>svg,article p{grid-column:1;margin:0}article details{grid-column:1/-1}}figcaption{justify-content:center}figure:first-child figcaption:before{content:"Before"}figure:last-child figcaption:before{content:"After"}
+i{width:14px;height:14px;border:1px solid #789;border-radius:50%}pre{overflow:auto;max-height:360px}summary{cursor:pointer}
+@media(max-width:850px){main{flex-direction:column}section,aside{width:100%}aside{max-height:340px}nav,header{flex-wrap:wrap}}
+@page{size:A4 landscape;margin:10mm}
+@media print{header,main{display:none}body{background:white}#paper{display:block}#paper svg{height:185mm}}
+</style>

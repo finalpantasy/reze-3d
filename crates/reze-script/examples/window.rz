@@ -1,0 +1,10 @@
+# Window with a frame, cross bars, glass and a stone sill. building
+let w = 1.2m
+let h = 1.3m
+let f = 7cm
+let frame = box(w, h, 10cm) - box(w - 2*f, h - 2*f, 30cm)
+let bars = box(3cm, h - f, 4cm) + box(w - f, 3cm, 4cm)
+let pane = box(w - f, h - f, 6mm)
+let sill = box(w + 16cm, 5cm, 20cm) |> move(0m, 0m - h/2 - 2cm, 4cm) |> bevel(8mm)
+let all = ((frame + bars) |> paint("#f1efe8", 0.5)) + (pane |> glass("#a8d4e6", 0.3)) + (sill |> texture("stone", 60cm, "#9b978e", "#6f6b64"))
+show all |> move(0m, h/2 + 4.5cm, 0m)

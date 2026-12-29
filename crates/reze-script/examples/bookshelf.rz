@@ -1,0 +1,17 @@
+# Bookshelf with shelves and rows of colored books. furniture shelf storage
+let w = 90cm
+let h = 1.8m
+let d = 30cm
+let board = 2.5cm
+let shelves = 5
+let step = (h - board) / (shelves - 1)
+let sides = box(board, h, d) |> move(w/2 - board/2, h/2, 0m) |> mirror("x")
+let planks = for i in 0..shelves: box(w - 2*board + 4mm, board - 2mm, d - 4mm) |> move(0m, board/2 + i*step, 0m)
+let backing = box(w - 2*board, h, 6mm) |> move(0m, h/2, 0m - d/2 + 5mm)
+fn book(i, row) = {
+  let bh = 22cm + rand(i + 31*row) * 12cm
+  let c = if (i + row) % 3 == 0 then "#8c2f2a" else if (i + row) % 3 == 1 then "#2f5d8c" else "#4d7a46"
+  box(4cm, bh, 21cm) |> move(0m - 34cm + i*4.4cm, board - 2mm + row*step + bh/2, 1cm) |> paint(c, 0.8)
+}
+let books = for row in 0..4: for i in 0..11 + row: book(i, row)
+show ((sides + planks + backing) |> texture("wood", 60cm, "#b98a55", "#8a5f35")) + books

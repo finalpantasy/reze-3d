@@ -1,0 +1,12 @@
+# Two seat sofa with soft cushions and short feet. furniture couch seat
+let w = 1.7m
+let d = 85cm
+let arm = 18cm
+let cloth = "#4a6072"
+let seat_w = (w - 2*arm) / 2
+let base = box(w - 2*arm, 24cm, d) |> move(0m, 22cm, 0m) |> bevel(2cm)
+let arms = box(arm, 52cm, d) |> move(w/2 - arm/2, 36cm, 0m) |> bevel(6cm, 4) |> mirror("x")
+let back = box(w - 2*arm, 55cm, 18cm) |> move(0m, 56cm, 0m - d/2 + 9cm) |> bevel(5cm, 4)
+let cushion = box(seat_w - 5mm, 14cm, d - 20cm) |> move(seat_w/2, 41cm, 9cm) |> bevel(5cm, 4) |> mirror("x")
+let feet = cylinder(3cm, 10cm, 16) |> move(w/2 - 8cm, 0m, d/2 - 8cm) |> mirror("x") |> mirror("z")
+show ((base + arms + back + cushion) |> texture("woven_fabric", 25cm, cloth)) + (feet |> paint("#2b2118", 0.5))

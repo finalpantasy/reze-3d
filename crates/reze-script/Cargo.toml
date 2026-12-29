@@ -1,0 +1,28 @@
+[package]
+name = "reze-script"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-expr.workspace = true
+reze-files.workspace = true
+reze-tex.workspace = true
+reze-text.workspace = true
+reze-creature.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+reze-io.workspace = true
+reze-geom.workspace = true
+reze-types.workspace = true
+reze-sim.workspace = true
+reze-arch.workspace = true
+reze-svg.workspace = true
+reze-thread.workspace = true
+reze-scene.workspace = true
+glam.workspace = true
+
+[dev-dependencies]
+reze-ops.workspace = true
+reze-types.workspace = true
+reze-protocol.workspace = true

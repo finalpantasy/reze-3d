@@ -1,0 +1,10 @@
+# Classical stone column with flutes, a base and a square capital. building pillar
+let h = 3m
+let r = 22cm
+let shaft = lathe(64, 0m,25cm, r,25cm, r*1.02,1m, r*0.86,h - 25cm, 0m,h - 25cm)
+let flutes = for i in 0..16: cylinder(3.2cm, 2.4m, 16) |> move(r + 1.2cm, 30cm, 0m) |> rotate_y(i*22.5deg)
+let base = lathe(64, 0m,10cm, 30cm,10cm, 31cm,14cm, 28cm,18cm, 25cm,20cm, 24cm,26cm, 0m,26cm)
+let plinth = box(68cm, 10cm, 68cm) |> move(0m, 5cm, 0m) |> bevel(1cm)
+let echinus = lathe(64, 0m,h - 26cm, r*0.88,h - 26cm, 29cm,h - 10cm, 0m,h - 10cm)
+let abacus = box(64cm, 10cm, 64cm) |> move(0m, h - 5cm, 0m) |> bevel(1cm)
+show ((shaft - flutes) + base + plinth + echinus + abacus) |> texture("plaster", 1m, "#d8d2c4", "#c4bcac")

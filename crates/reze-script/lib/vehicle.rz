@@ -1,0 +1,229 @@
+# Truck, train, boat and car parts. Wheels turn about x, are centered on the origin and show their outer face to +x.
+# Things bolted to a beam or panel have their back on z = 0 and look to +z.
+use "stock"
+use "fasteners"
+use "wheels"
+
+#: tyre body and tread from its three sizes; blocks round the rim, rows across, deep is the tread depth
+fn tread_tyre(d, wide, rim_d, blocks, rows, deep, detail) = {
+  let r = d/2
+  let a = rim_d/2
+  let s = r - a
+  let w = wide/2
+  let b = r - deep
+  let tw = w*0.84
+  let k = sides(max(48, blocks), detail)
+  let ring = lathe(k, a - 2mm,w*-0.56, a + s*0.02,w*-0.76, a + s*0.1,w*-0.8, a + s*0.14,w*-0.86, a + s*0.3,w*-0.96, a + s*0.48,w*-1.0, a + s*0.7,w*-0.97, a + s*0.86,w*-0.92, b - deep*0.5,w*-0.86, b,w*-0.76, b + deep*0.12,0m,
+    b,w*0.76, b - deep*0.5,w*0.86, a + s*0.86,w*0.92, a + s*0.7,w*0.97, a + s*0.48,w*1.0, a + s*0.3,w*0.96, a + s*0.14,w*0.86, a + s*0.1,w*0.8, a + s*0.02,w*0.76, a - 2mm,w*0.56,
+    a + s*0.3,w*0.7, a + s*0.8,w*0.72, a + s*0.8,w*-0.72, a + s*0.3,w*-0.7, a - 2mm,w*-0.56)
+  let pitch = tw*2/rows
+  let turn = 360deg/blocks
+  let long = 6.2831853*r/blocks
+  let block = box(deep*1.7, pitch*0.84, long*0.8) |> soft(deep*0.12, detail - 0.5) |> move(x: r - deep*0.86)
+  let edge = box(deep*2.2, pitch*0.95, long*0.72) |> soft(deep*0.12, detail - 0.5) |> rotate_z(-14deg) |> move(r - deep*1.5, tw - pitch*0.38, 0m)
+  let inner = if detail < 0.6 then (for j in 1..rows - 1: lathe(k, b - 1mm,pitch*-0.42, r,pitch*-0.42, r,pitch*0.42, b - 1mm,pitch*0.42, b - 1mm,pitch*-0.42) |> move(y: (j + 0.5)*pitch - tw)) else (for j in 1..rows - 1: (for i in 0..blocks: block |> move(y: (j + 0.5)*pitch - tw) |> rotate_y((i + 0.5*(j%2))*turn)))
+  let shoulder = for i in 0..blocks: (edge |> rotate_y(i*turn)) + (edge |> rotate_z(180deg) |> rotate_y((i + 0.5)*turn))
+  axis_x(rubbery(ring + inner + shoulder))
+}
+
+# truck tyre 295/80R22.5 with block tread, 1044 x 298 mm; 385/65R22.5 is (1072mm, 389mm)
+fn truck_tyre(d = 1044mm, wide = 298mm, rim_d = 571.5mm, blocks = 60, detail = 1) = tread_tyre(d, wide, rim_d, blocks, 5, 18mm, detail)
+
+# car tyre 205/55R16 with road tread, 632 x 205 mm
+fn car_tyre(d = 632mm, wide = 205mm, rim_d = 406.4mm, blocks = 66, detail = 1) = tread_tyre(d, wide, rim_d, blocks, 6, 8mm, detail)
+
+#: rim ring for a tyre: flanges, bead seats and drop centre
+fn rim_ring(d, wide, detail) = {
+  let r = d/2
+  let w = wide/2
+  let t = d*0.012
+  lathe(sides(56, detail), r + 12.7mm,w*-1 - t, r + 14mm,w*-1 - t*0.5, r + 12.7mm,w*-1, r,w*-0.96, r - 2mm,w*-0.62, r*0.93,w*-0.4, r*0.93,w*0.3, r - 2mm,w*0.6, r,w*0.96, r + 12.7mm,w, r + 14mm,w + t*0.5, r + 12.7mm,w + t, r - t,w*0.99, r - t - 3mm,w*0.6, r*0.93 - t,w*0.32, r*0.93 - t,w*-0.42, r - t - 3mm,w*-0.64, r - t,w*-0.99, r + 12.7mm,w*-1 - t)
+}
+
+# steel truck wheel 22.5 x 9.00: 10 studs on 335 mm, 281 mm bore, hand holes; bulge + for a front wheel, - for the outer rear
+fn disc_wheel(d = 571.5mm, wide = 228.6mm, studs = 10, circle = 335mm, bore = 281mm, holes = 10, bulge = 6cm, hub = 1, color = "#d5d8da", detail = 1) = {
+  let u = d/571.5mm
+  let t = u*11mm
+  let k = sides(56, detail)
+  let a = bore/2
+  let c = circle/2 + u*28mm
+  # the disc has one thickness all over: hub face at y = f, a cone to the weld at y = g, and a lip along the rim that points on the same way
+  let h = t/2
+  let e = d/2*0.93 - d*0.006 + 3mm - h
+  let f = bulge
+  let g = bulge*0.15
+  let way = atan2(g - f + h, e - c)
+  let out = if f < g then 90deg else -90deg
+  let lip = if f < g then g + u*2.5cm else g - u*2.5cm
+  let m1 = way/2
+  let m2 = (way + out)/2
+  let q = h/cos((out - way)/2)
+  let dish = lathe(k, a,f - t, c + h*sin(m1)/cos(m1),f - t, e + q*sin(m2),g - q*cos(m2), e + h*sin(out),lip, e - h*sin(out),lip, e - q*sin(m2),g + q*cos(m2), c - h*sin(m1)/cos(m1),f, a,f, a,f - t)
+  # hand holes go clean through the cone however deep it is
+  let at = c + (e - c)*0.48
+  let deep = u*9cm + abs(g - f)
+  let hole = cylinder(u*24mm, deep, sides(18, detail)) |> scale(1, 1, 1.25) |> move(at, f - h + (at - c)*sin(way)/cos(way) - deep/2, 0m)
+  let plate = if holes > 0 then dish - (for i in 0..holes: hole |> rotate_y((i + 0.5)*360deg/holes)) else dish
+  let nut1 = zinc((lathe(sides(18, detail), 0m,0m - 0.5mm, u*23mm,-0.5mm, u*23mm,u*4mm, u*17mm,u*7mm, 0m,u*7mm) + (hex_bar(u*21.4mm, u*24mm, detail) |> move(y: u*5mm))) + (cylinder(u*11mm, u*40mm, sides(12, detail)) |> move(y: u*2mm))) |> name("nut")
+  let cap = cast_grey(lathe(sides(36, detail), 0m,f - u*9cm, a - 1.5mm,f - u*9cm, a - 1.5mm,f + u*6mm, a*0.86,f + u*12mm, a*0.8,f + u*62mm, a*0.7,f + u*72mm, 0m,f + u*72mm)) + (for i in 0..8: hex_bolt(u*10mm, 5mm, detail) |> move(a*0.6, f + u*72mm, 0m) |> rotate_y(i*45deg)) + cast_grey(disc_ring(a*0.8, a + u*6mm, u*12mm, sides(36, detail)) |> move(y: f - t - u*12.4mm))
+  axis_x(coat(rim_ring(d, wide, detail) + plate, color) + (for i in 0..studs: nut1 |> move(circle/2, f, 0m) |> rotate_y(i*360deg/studs)) + (if hub == 1 then cap else nothing()))
+}
+
+# complete car wheel: 205/55R16 tyre on a spoked alloy rim
+fn car_wheel(d = 632mm, wide = 205mm, rim_d = 406.4mm, spokes = 5, blocks = 66, detail = 1) = car_tyre(d, wide, rim_d, blocks, detail) + rim(rim_d/2, wide*0.8, spokes)
+
+# railway wheel: 920 mm tread, 135 mm wide, 28 mm flange on the -x side (UIC 510-2); spokes: 0 is a plain web
+fn rail_wheel(d = 920mm, spokes = 0, color = "#3a3d41", detail = 1) = {
+  let r = d/2
+  let k = sides(72, detail)
+  let tread = zinc(lathe(k, r - 3cm,-67.5mm, r + 14mm,-67.5mm, r + 25mm,-61mm, r + 28mm,-51mm, r + 24mm,-42mm, r + 10mm,-35mm, r + 2mm,-26mm, r,0m, r - 3mm,60mm, r - 9mm,67.5mm, r - 3cm,67.5mm, r - 3cm,-67.5mm))
+  let rim1 = coat(lathe(k, r - 7.5cm,-4.8cm, r - 6.8cm,-6.6cm, r - 2.8cm,-6.6cm, r - 2.8cm,6.6cm, r - 6.8cm,6.6cm, r - 7.5cm,4.8cm, r - 7.5cm,-4.8cm), color)
+  let hub = coat(lathe(sides(36, detail), 0m,-9cm, 11.5cm,-9cm, 12.5cm,-8cm, 13.5cm,-3cm, 13.5cm,4cm, 12.5cm,8cm, 11.5cm,9cm, 0m,9cm), color) + zinc(cylinder(8.5cm, 19cm, sides(28, detail)) |> move(y: -9.5cm))
+  let web = lathe(k, 13cm,-2.2cm, r*0.55,-2.6cm, r - 7.6cm,-1cm, r - 7cm,-1.6cm, r - 7cm,2.4cm, r - 7.6cm,1.6cm, r*0.55,-0.2cm, 13cm,1.4cm, 13cm,-2.2cm)
+  let arm = lathe(sides(14, detail), 0m,12.6cm, 3.9cm,12.6cm, 3.1cm,17cm, 2.3cm,r - 11cm, 3.6cm,r - 7cm, 0m,r - 7cm) |> scale(1, 1, 0.62) |> rotate_z(-90deg) |> rotate_x(90deg)
+  axis_x(tread + rim1 + hub + (if spokes == 0 then coat(web, color) else coat(for i in 0..spokes: arm |> rotate_y(i*360deg/spokes), color)))
+}
+
+# railway side buffer: 620 mm long, 450 mm head, 105 mm stroke (UIC 526-1); the plunger slides along z by push
+fn side_buffer(push = 0mm, long = 62cm, head = 45cm, only = "all", color = "#2b2e32", detail = 1) = {
+  let r = head/2
+  let k = sides(48, detail)
+  let base = coat((box(34cm, 34cm, 2.4cm) |> soft(6mm, detail) |> move(z: 1.2cm)) + (lathe(k, 0m,2cm, 13.4cm,2cm, 11.4cm,4.5cm, 10.6cm,9cm, 10.4cm,36cm, 11.4cm,36.4cm, 11.4cm,39cm, 8.4cm,39cm, 8.4cm,2.8cm, 0m,2.8cm) |> axis_z()), color)
+  let bolts = for i in 0..4: hex_bolt(24mm, 2cm, detail) |> axis_z() |> move((i%2 - 0.5)*27cm, (floor(i/2) - 0.5)*27cm, 2.4cm)
+  let plunger = zinc(lathe(k, 0m,14cm, 8.2cm,14cm, 8.2cm,long - 8cm, 9.5cm,long - 5.6cm, r*0.94,long - 3.6cm, r,long - 2.8cm, r*0.98,long - 1.9cm, r*0.6,long - 0.5cm, 0m,long)) |> axis_z()
+  halves(base + bolts |> name("buffer_fixed"), plunger |> move(z: 0m - push) |> name("buffer_moving"), only)
+}
+
+# railway drawhook with screw coupling hanging from it; hook 1 m or so above the rail, beam face at z = 0
+fn screw_coupling(color = "#34373b", detail = 1) = {
+  let k = sides(20, detail)
+  let plate = (box(26cm, 30cm, 2.2cm) |> soft(5mm, detail) |> move(z: 1.1cm)) + (box(10cm, 13cm, 5cm) |> soft(8mm, detail) |> move(z: 3.6cm))
+  let hook = prism(5cm, 4mm, 2cm,-3.6cm,0m, 21cm,-4.4cm,3cm, 32cm,-1.5cm,5cm, 33.5cm,8cm,3cm, 28cm,10.5cm,1.4cm, 27cm,4.2cm,1.6cm, 21cm,2.6cm,2cm, 17cm,5.4cm,2cm, 2cm,4.6cm,0m) |> rotate_y(-90deg)
+  let pin = zinc(cylinder(2.2cm, 17cm, k) |> move(y: -8.5cm) |> axis_x() |> move(0m, 0m, 11cm))
+  let bar = 1.6cm
+  let link = for i in 0..2: tube(bar, 2.6cm, (2*i - 1)*6.6cm,0m,11cm, (2*i - 1)*6.6cm,-21cm,12.5cm, (2*i - 1)*4.8cm,-24cm,12.8cm)
+  let yoke = (box(11.6cm, 5cm, 5cm) |> soft(8mm, detail))
+  let screw = zinc(cylinder(2.1cm, 27cm, k)) + (for i in 0..11: zinc(lathe(k, 0m,-0.9cm, 2cm,-0.9cm, 2.5cm,0m, 2cm,0.9cm, 0m,0.9cm)) |> move(y: 3cm + i*2.1cm))
+  let shackle = tube(1.7cm, 4cm, -6.6cm,-48.5cm,14.6cm, -6.2cm,-67cm,15.6cm, 6.2cm,-67cm,15.6cm, 6.6cm,-48.5cm,14.6cm)
+  let tommy = zinc(tube(1.1cm, 2cm, 0m,-36cm,13.6cm, 11cm,-36cm,13.6cm, 14cm,-39cm,13.6cm)) + coat(sphere(3cm, k) |> move(14.6cm, -40cm, 13.6cm), color)
+  coat(plate + hook + link + (yoke |> move(0m, -24cm, 13cm)) + (yoke |> move(0m, -48.5cm, 14.6cm)) + shackle, color) + pin + (screw |> move(0m, -50cm, 13.8cm)) + tommy + (for i in 0..4: hex_bolt(20mm, 1.6cm, detail) |> axis_z() |> move((i%2 - 0.5)*19cm, (floor(i/2) - 0.5)*23cm, 2.2cm))
+} |> mount("back")
+
+# round head lamp, 7 inch as standard: bowl, reflector, bulb with shield, ribbed glass and chrome ring; back on z = 0
+fn head_lamp(d = 178mm, light = "#fff3d8", lit = 1, color = "#25282b", detail = 1) = {
+  let r = d/2
+  let k = sides(48, detail)
+  let bowl = coat(lathe(k, 0m,0m, r*0.42,0m, r*0.6,r*0.12, r*0.92,r*0.55, r*1.0,r*0.8, r*1.0,r*0.98, r*0.95,r*0.98, r*0.95,r*0.8, r*0.88,r*0.6, r*0.56,r*0.19, 0m,r*0.1), color)
+  let mirror1 = chromed(lathe(k, 0m,r*0.16, r*0.3,r*0.22, r*0.58,r*0.38, r*0.8,r*0.6, r*0.955,r*0.87, r*0.955,r*0.9, r*0.93,r*0.9, r*0.78,r*0.65, r*0.56,r*0.43, r*0.28,r*0.27, 0m,r*0.22))
+  let globe = lathe(sides(16, detail), 0m,r*0.2, r*0.07,r*0.2, r*0.075,r*0.5, r*0.05,r*0.57, 0m,r*0.59)
+  let bulb1 = (if lit == 1 then globe |> glow(light, 2.2) else globe |> glass("#ffffff", 0.3, 0.05)) + chromed(lathe(sides(16, detail), 0m,r*0.56, r*0.085,r*0.54, r*0.095,r*0.64, 0m,r*0.68))
+  let lens = lathe(k, 0m,r*1.12, r*0.4,r*1.095, r*0.75,r*1.03, r*0.945,r*0.94, r*0.945,r*0.9, r*0.75,r*0.99, r*0.4,r*1.055, 0m,r*1.08) |> glass("#f2f7fa", 0.16, 0.04)
+  let ribs = (for i in 0..9: prism(r*0.035, 0m, 0m,r*-0.5,0m, r*0.03,r*-0.5,0m, r*0.03,r*0.5,0m, 0m,r*0.5,0m) |> rotate_y(-90deg) |> move(r*(i - 4)*0.16, 0m, r*0.985 - r*0.03 + r*0.02*(4 - abs(i - 4)))) |> glass("#ffffff", 0.35, 0.08)
+  let ring = chromed(lathe(k, r*0.92,r*0.93, r*0.99,r*0.88, r*1.06,r*0.9, r*1.08,r*0.96, r*1.03,r*1.02, r*0.94,r*1.01, r*0.92,r*0.93))
+  (bowl + mirror1 + bulb1 + lens + ring |> axis_z()) + (zinc(rivet(6mm, detail)) |> move(0m, r*1.05, r*0.95))
+} |> mount("back")
+
+# lamp housing let into the front (+z) of a curved body: black rim, bright tub `deep` behind the skin, clear cover flush with it; `edge` and `lens` are outlines in front of the body, lens 5 mm or more inside edge
+fn lamp_pod(body, edge, lens, deep = 9cm, rim = "#17191b", inside = "#e4e8ea") =
+  (opening(panel(body, edge, 0.5mm, 8mm), lens, 0.5mm, 5cm) |> paint(rim, 0.4))
+  + (opening(panel(body, edge, 0.5mm, deep - 9mm), lens, 0.5mm, deep - 12mm) |> move(z: -9mm) |> paint(inside, 0.16, 1))
+  + (panel(body, lens, 0.5mm, 3mm) |> glass("#f2f7f8", 0.12, 0.03))
+
+# point `behind` the front of a body at x, y: puts bowls and bulbs at the right depth without turning them
+fn front_at(body, x, y, behind = 0m) = [x, y, z(on(body, "back", from: [x, y, max_z(body) + 1m])) - behind]
+
+# small oblong side marker or clearance lamp, 100 x 45 mm; "#ff9a1f" amber, "#d3201c" red, "#f3f3ee" white
+fn marker_lamp(wide = 10cm, high = 45mm, color = "#ff9a1f", lit = 0.6, detail = 1) = {
+  let base = blued(prism(9mm, 0m, wide/-2,high/-2,high*0.3, wide/2,high/-2,high*0.3, wide/2,high/2,high*0.3, wide/-2,high/2,high*0.3) |> move(z: 4.5mm))
+  let lens = box(wide*0.82, high*0.72, 2cm) |> bevel(4mm, 2) |> move(z: 14mm) |> glass(color, 0.75, 0.12)
+  let bulb1 = box(wide*0.34, high*0.2, 5mm) |> move(z: 11mm) |> glow(color, 0.4 + lit)
+  base + lens + bulb1 + (for i in 0..2: rivet(5mm, detail) |> axis_z() |> move((i - 0.5)*wide*0.9, 0m, 9mm))
+} |> mount("back")
+
+# rear lamp cluster with stop, turn and reverse lenses in a black housing, 350 x 130 mm
+fn tail_cluster(wide = 35cm, high = 13cm, detail = 1) = {
+  let box1 = blued(box(wide, high, 5cm) |> soft(6mm, detail) |> move(z: 2.5cm))
+  let w = (wide - 2.4cm)/4
+  let pane = box(w - 3mm, high - 2.4cm, 1.8cm) |> bevel(4mm, 2)
+  let shine = cylinder(w*0.27, 4mm, sides(20, detail)) |> axis_z()
+  box1 + (for i in 0..2: pane |> move((i - 1.5)*w, 0m, 5.2cm) |> glass("#c41a17", 0.8, 0.1)) + (pane |> move(0.5*w, 0m, 5.2cm) |> glass("#f08a14", 0.8, 0.1)) + (pane |> move(1.5*w, 0m, 5.2cm) |> glass("#f4f4f0", 0.6, 0.1))
+   + (for i in 0..4: shine |> move((i - 1.5)*w, 0m, 5cm) |> glow(if i < 2 then "#ff2a22" else if i == 2 then "#ff9a1f" else "#fff6e4", 0.8)) + (for i in 0..2: socket_screw(5mm, 5mm, detail) |> axis_z() |> move((2*i - 1)*(wide/2 - 7mm), high*0.42, 4.95cm))
+} |> mount("back")
+
+#: soft cushion block
+
+fn pad(w, h, d, e, n) = box(w, h, d) |> bevel(e, n)
+
+# truck driver's seat on a bellows base; stands on y = 0, faces +z; cushion 50 cm wide, 46 cm up; belt: 1 adds the buckle
+fn cab_seat(wide = 50cm, up = 46cm, lean = 10deg, belt = 1, cloth = "#4b5057", trim = "#23262a", detail = 1) = {
+  let w = wide
+  let n = if detail < 0.6 then 2 else 4
+  let fabric = (pad(w*0.6, 12cm, 48cm, 3cm, n) |> move(0m, up - 6cm, 2cm)) + (pad(w*0.6, 58cm, 10cm, 3cm, n) |> move(0m, 31cm, 0m) |> rotate_x(0deg - lean) |> move(0m, up - 1cm, -20cm))
+  let sidesx = for i in 0..2: (pad(w*0.24, 15cm, 49cm, 4cm, n) |> rotate_z((2*i - 1)*8deg) |> move((2*i - 1)*w*0.38, up - 5.6cm, 2cm)) + (pad(w*0.24, 56cm, 13cm, 4cm, n) |> rotate_y((1 - 2*i)*10deg) |> move((2*i - 1)*w*0.37, 30cm, 1.6cm) |> rotate_x(0deg - lean) |> move(0m, up - 1cm, -20cm))
+  let rest = pad(28cm, 19cm, 9cm, 3.4cm, n) |> move(0m, 73cm, 1cm) |> rotate_x(0deg - lean) |> move(0m, up - 1cm, -20cm)
+  let posts = zinc(for i in 0..2: cylinder(6mm, 14cm, 12) |> move((2*i - 1)*6cm, 55cm, 0m) |> rotate_x(0deg - lean) |> move(0m, up - 1cm, -20cm))
+  let low = up - 13cm
+  let bellows = for i in 0..4: pad(w*0.72 - (i%2)*2cm, low/4 + 6mm, 38cm - (i%2)*2cm, 8mm, 1) |> move(0m, 2.4cm + (low - 3cm)*(i + 0.5)/4, 0m)
+  let base = blued((box(w*0.8, 2.6cm, 44cm) |> soft(4mm, detail) |> move(y: 1.3cm)) + (box(w*0.86, 2.6cm, 46cm) |> soft(4mm, detail) |> move(y: up - 12.4cm))) + (for i in 0..4: hex_bolt(10mm, 1cm, detail) |> move((i%2 - 0.5)*w*0.74, 2.6cm, (floor(i/2) - 0.5)*41cm))
+  let arm = pad(5cm, 5cm, 34cm, 2cm, n) |> move(w*0.56, up + 19cm, -2cm)
+  let hinge1 = blued(cylinder(2.4cm, 6cm, sides(18, detail)) |> axis_x() |> move(w*0.44, up + 19cm, -17.5cm))
+  let clasp = blued(box(2.4cm, 14cm, 1.4cm) |> soft(3mm, detail) |> rotate_z(12deg) |> move(w*-0.49, up - 1cm, -14cm)) + (box(2.6cm, 2cm, 1.6cm) |> soft(3mm, detail) |> rotate_z(12deg) |> move(w*-0.505, up + 5.4cm, -14cm) |> paint("#b8231d", 0.5))
+  (fabric + rest |> paint(cloth, 0.92)) + (sidesx + arm |> paint(trim, 0.7)) + posts + rubbery(bellows) + base + hinge1 + (if belt == 1 then clasp else nothing())
+}
+
+# fixed rung ladder for a tank, wagon or hull; back on z = 0, rungs 300 mm apart and 200 mm off the wall (EN ISO 14122-4)
+fn rung_ladder(high = 2.4m, wide = 45cm, stand = 20cm, rung = 25mm, color = "#c9a227", detail = 1) = {
+  let n = max(2, floor((high - 10cm)/30cm) + 1)
+  let start = (high - (n - 1)*30cm)/2
+  let m = max(2, floor(high/2m) + 2)
+  let rails = coat(for i in 0..2: box(12mm, high, 5cm) |> soft(2mm, detail) |> move((i - 0.5)*(wide + 12mm), high/2, stand), color)
+  let rungs = zinc(for i in 0..n: cylinder(rung/2, wide + 3cm, sides(16, detail)) |> axis_x() |> move(wide/-2 - 1.5cm, start + i*30cm, stand))
+  let arm = coat((box(1cm, 5cm, stand) |> move(z: stand/2)) + (box(6cm, 9cm, 8mm) |> soft(2mm, detail) |> move(2cm, 0m, 4mm)), color) + (for i in 0..2: hex_bolt(12mm, 1cm, detail) |> axis_z() |> move(3cm, (i - 0.5)*5cm, 8mm))
+  rails + rungs + (for i in 0..m: (arm |> move(wide/2 + 1.65cm, 12cm + (high - 24cm)*i/(m - 1), 0m)) + (arm |> scale(-1, 1, 1) |> move(wide/-2 - 1.65cm, 12cm + (high - 24cm)*i/(m - 1), 0m)))
+} |> mount("back")
+
+# wiper with arm and rubber blade lying in the x y plane, spindle along z at the origin; turn swings it
+fn wiper_arm(long = 55cm, blade = 60cm, turn = 0deg, only = "all", detail = 1) = {
+  let post = blued(cylinder(11mm, 2.5cm, sides(18, detail)) |> move(y: -2.51cm) |> axis_z())
+  let head = blued(lathe(sides(18, detail), 0m,0m, 14mm,0m, 14mm,12mm, 10mm,17mm, 0m,18mm) |> axis_z()) + zinc(hex_bar(8mm, 5mm, detail) |> axis_z() |> move(z: 17mm))
+  let arm = blued(prism(8mm, 0m, -9mm,0m,0m, 9mm,0m,0m, 7mm,long*0.4,0m, 4mm,long*0.42,0m, 4mm,long,0m, -4mm,long,0m, -4mm,long*0.42,0m, -7mm,long*0.4,0m) |> move(z: 9mm))
+  let clip = blued(box(12mm, 4.4cm, 14mm) |> soft(2mm, detail) |> move(0m, long, 5mm))
+  let frame = blued((box(7mm, blade*0.55, 5mm) |> move(0m, long, 0.5mm)) + (for i in 0..2: box(9mm, blade*0.2, 4mm) |> soft(1mm, detail) |> move(0m, long + (2*i - 1)*blade*0.32, -2mm)))
+  let edge = rubbery(prism(blade, 0m, -4mm,-3mm,0m, -1mm,-7mm,0m, -0.6mm,-14mm,0m, 0.6mm,-14mm,0m, 1mm,-7mm,0m, 4mm,-3mm,0m) |> rotate_x(90deg) |> scale(1, 1, 1) |> move(0m, long, 0m))
+  halves(post |> name("wiper_fixed"), head + arm + clip + frame + edge |> rotate_z(turn) |> name("wiper_moving"), only)
+}
+
+# truck door mirror on a tube arm; back on z = 0 at the two feet, glass faces -z, housing out to +x
+fn arm_mirror(high = 40cm, wide = 20cm, reach = 24cm, color = "#202326", detail = 1) = {
+  let x = reach + wide/2
+  let shell = coat(box(wide, high, 9cm) |> bevel(2.6cm, if detail < 0.6 then 1 else 4) |> move(x, 0m, 8cm), color)
+  let glass2 = (box(wide - 2.4cm, high - 2.4cm, 3mm) |> bevel(1mm, 1) |> move(x, 0m, 3.3cm) |> paint("#e8ecef", 0.03, 1)) + rubbery(box(wide - 1.6cm, high - 1.6cm, 4mm) |> move(x, 0m, 3.55cm))
+  let bars = blued(for i in 0..2: tube(11mm, 5cm, 0m,(i - 0.5)*(high + 8cm),6mm, 0m,(i - 0.5)*(high + 8cm),8cm, x,(i - 0.5)*(high + 8cm),8cm, x,(i - 0.5)*high*0.8,8cm))
+  let foot = blued(prism(8mm, 1mm, -2cm,-3cm,1cm, 2cm,-3cm,1cm, 2cm,3cm,1cm, -2cm,3cm,1cm) |> move(z: 4mm)) + (for i in 0..2: hex_bolt(8mm, 6mm, detail) |> axis_z() |> move(0m, (i - 0.5)*4.2cm, 8mm))
+  shell + glass2 + bars + (for i in 0..2: foot |> move(y: (i - 0.5)*(high + 8cm)))
+} |> mount("back")
+
+# round opening port light for a hull or cabin; hinge at the left, line along y through the origin; d is the clear glass
+fn port_light(d = 25cm, open = 0deg, only = "all", detail = 1) = {
+  let r = d/2
+  let k = sides(48, detail)
+  let x = r + 4.2cm
+  let ring = brassy(lathe(k, r + 6mm,0m, r + 5.2cm,0m, r + 5.2cm,6mm, r + 4.8cm,9mm, r + 6mm,9mm, r + 6mm,0m) |> axis_z()) + (for i in 0..8: brassy(rivet(8mm, detail)) |> move(r + 4cm, 9mm, 0m) |> rotate_y(i*45deg + 22.5deg) |> axis_z())
+  let lug = brassy(for i in 0..2: (cylinder(7mm, 1.6cm, sides(16, detail)) |> move(0m, i*3.6cm - 2.6cm, 0m)) + (box(1.2cm, 1.6cm, 1cm) |> move(0m, i*3.6cm - 1.8cm, -5mm)))
+  let sash = brassy(lathe(k, r - 4mm,1cm, r + 2.4cm,1cm, r + 2.4cm,1.8cm, r + 2cm,2.4cm, r + 4mm,2.4cm, r - 4mm,2cm, r - 4mm,1cm) |> axis_z()) + (cylinder(r + 2mm, 8mm, k) |> move(y: 1.3cm) |> axis_z() |> glass("#cfe0e4", 0.2, 0.02))
+  let arm = brassy(cylinder(7mm, 1.6cm, sides(16, detail)) |> move(y: -0.8cm)) + brassy(box(2.4cm, 1.5cm, 8mm) |> move(1.2cm, 0m, 0m))
+  let dogs = brassy((box(2.6cm, 2.2cm, 7mm) |> soft(2mm, detail) |> move(r + 3cm, 0m, 2cm)) + (cylinder(5mm, 3cm, 12) |> axis_z() |> move(r + 3.4cm, 0m, 1cm)) + (cylinder(1.1cm, 1cm, 12) |> axis_z() |> move(r + 3.4cm, 0m, 2.6cm)))
+  halves((ring |> move(x, 0m, -1.6cm)) + lug |> name("port_fixed"), arm + (sash + dogs |> move(x, 0m, -1.5cm)) |> rotate_y(0deg - open) |> name("port_moving"), only)
+}
+
+warp cleat_bow(c, l) = [x, y + c*(z*z/(l*l)), z]
+# horn cleat for a mooring rope, along x, stands on y = 0
+fn mooring_cleat(long = 25cm, detail = 1) = {
+  let u = long/25cm
+  let k = sides(16, detail)
+  let half1 = long/2
+  let horns = lathe(k, 0m,0m - half1, u*5mm,u*4mm - half1, u*9mm,u*2cm - half1, u*12mm,half1*-0.4, u*14mm,0m, u*12mm,half1*0.4, u*9mm,half1 - u*2cm, u*5mm,half1 - u*4mm, 0m,half1) |> rotate_x(90deg) |> cleat_bow(u*14mm, half1) |> scale(1.12, 0.92, 1) |> rotate_y(90deg) |> move(y: u*5.4cm)
+  let legs = for i in 0..2: lathe(k, 0m,0m, u*2.4cm,0m, u*2.2cm,u*6mm, u*1.4cm,u*1.4cm, u*1.2cm,u*3cm, u*1.4cm,u*5.4cm, 0m,u*5.4cm) |> move(x: (2*i - 1)*u*3.2cm)
+  let foot = prism(u*5.4cm, 0m, u*-6.6cm,0m,0m, u*6.6cm,0m,0m, u*6.6cm,u*7mm,u*3mm, u*-6.6cm,u*7mm,u*3mm)
+  chromed(horns + legs + foot) + (for i in 0..2: socket_screw(u*8mm, u*6mm, detail) |> move((2*i - 1)*u*5.7cm, u*2mm, 0m))
+} |> mount("bottom")

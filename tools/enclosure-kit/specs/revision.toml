@@ -1,0 +1,18 @@
+body = [120,70,30]
+wall = 3
+radius = 10
+lid = 3
+lip = 2
+gap = 0.35
+seal = 0.8
+web = 1.5
+bolt = 3
+inset = 13
+side = "x"
+colors = ["20384A","D6E3DF","EF9438","183343"]
+devices = [
+ {id="run", x=-18, z=3, bore=18, depth=15, label="RUN", color="008579"},
+ {id="stop", x=18, z=3, bore=16, depth=15, label="STOP", color="DD4438"}
+]
+keep = [[0,-14,50,12,9]]
+vents = [{id="row", x=0, z=14, count=2, width=2, length=8, pitch=5}]

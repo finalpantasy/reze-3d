@@ -1,0 +1,20 @@
+[package]
+name = "reze-mocap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room BVH/glTF motion-capture loader, skeleton retargeting, foot contact detection, and 2-bone analytic IK locking"
+
+[lib]
+name = "reze_mocap"
+path = "src/lib.rs"
+
+[[bin]]
+name = "reze-mocap"
+path = "src/main.rs"
+
+[dependencies]
+reze-types.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

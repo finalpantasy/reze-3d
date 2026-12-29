@@ -1,0 +1,52 @@
+# A climber takes hold of a panel that then rises and tilts. Hands and feet stay where they grip.
+fn part01(u) = max(0, min(1, u))
+fn smooth01(u) = part01(u)*part01(u)*(3 - 2*part01(u))
+fn rise(t) = 45cm*smooth01((t - 2.4)/1.8)
+fn tilt(t) = 8deg*smooth01((t - 2.4)/0.8)*sin((t - 2.4)*110deg)
+# where a point of the panel is; its pivot is 1.2 m up
+fn px(x, y, t) = x*cos(tilt(t)) - (y - 1.2m)*sin(tilt(t))
+fn py(x, y, t) = 1.2m + rise(t) + x*sin(tilt(t)) + (y - 1.2m)*cos(tilt(t))
+
+let skin = "#c98f6b"
+let shirt = "#2f5d7c"
+let pants = "#3a3a40"
+show box(2.4m, 4cm, 1.6m) |> move(0m, -2cm, 0m) |> paint("#55595c", 0.8)
+show box(30cm, 2.4m, 4cm) |> move(0m, 1.2m, 55.5cm) |> paint("#55595c", 0.8)
+part man on body = blend(4cm, 13mm, 13mm) {
+  limb(0cm,94cm,0cm,13cm, 0cm,112cm,1cm,12.5cm, 0cm,132cm,0cm,14cm, 0cm,140cm,0cm,11cm) |> tint(shirt)
+  limb(8cm,136cm,0cm,8cm, 18cm,141cm,0cm,6.5cm) |> tint(shirt) |> mirror("x")
+  limb(0cm,140cm,0cm,6cm, 0cm,154cm,2cm,5.5cm) |> tint(skin)
+  ball(8.5cm, 11.5cm, 10cm) |> move(0cm, 165cm, 3cm) |> tint(skin)
+  limb(18cm,141cm,0cm,6cm, 30cm,115.5cm,-2cm,4.6cm, 41cm,92cm,0cm,3cm) |> tint(shirt) |> melt(2cm) |> mirror("x")
+  limb(9cm,92cm,0cm,9cm, 9.5cm,50cm,2cm,6cm, 9.5cm,32cm,-1cm,5.6cm, 9.5cm,9cm,-2cm,4cm) |> tint(pants) |> mirror("x")
+  limb(9.5cm,4.5cm,-4cm,4cm, 9.5cm,4cm,7cm,3.8cm, 9.5cm,3cm,15cm,2.8cm) |> tint("#222222") |> melt(1.5cm) |> mirror("x")
+  block(2.8cm, 19cm, 8.5cm, 1.3cm) |> rotate_z(25deg) |> move(44.8cm, 83.8cm, 0cm) |> tint(skin) |> melt(1.5cm) |> mirror("x")
+} |> paint("#ffffff", 0.75)
+
+part lift at (0m, 0m, 0m) on body slide y = box(20cm, 3m, 6cm) |> move(0m, 1.5m, 50.5cm) |> paint("#6b7077", 0.5)
+part panel at (0m, 1.2m, 40cm) on lift hinge z = (box(120cm, 171cm, 5cm) |> move(0m, 100.5cm, 45cm)) + (box(120cm, 4cm, 17cm) |> move(0m, 184cm, 36cm)) + (box(120cm, 5cm, 24cm) |> move(0m, 17.5cm, 32cm)) |> paint("#b8763c", 0.7)
+
+touch man panel
+skeleton climber on man {
+  chain spine 3 = [0cm, 94cm, 0cm] [0cm, 140cm, 0cm]
+  chain neck 1 on spine = [0cm, 140cm, 0cm] [0cm, 155cm, 2cm]
+  bone head on neck = [0cm, 155cm, 2cm] [0cm, 172cm, 3cm]
+  both chain arm 2 on spine_3 = [18cm, 141cm, 0cm] [30cm, 115.5cm, -2cm] [41cm, 92cm, 0cm]
+  both bone hand on arm = [41cm, 92cm, 0cm] [48.6cm, 75.6cm, 0cm]
+  both leg leg on root = [9cm, 90cm, 0cm] [9.5cm, 49cm, 2cm] [9.5cm, 9cm, -2cm] [9.5cm, 2cm, 7cm] [9.5cm, 2cm, 14cm]
+}
+# the palm as drawn, on the inside of the hand
+let palm_l = [43.5cm, 83.2cm, 0cm]
+let palm_r = [-43.5cm, 83.2cm, 0cm]
+clip climb 7s once = plant()
+  + pose(root, at: 1s, z: 8cm) + pose(root, at: 2.2s, z: -16cm, up: -10deg) + pose(root, at: 4.2s, z: -16cm, up: -4deg) + pose(root, at: 7s, z: -20cm, up: -12deg)
+  + pose(neck, at: 0.5s, up: 25deg) + pose(neck, at: 7s, up: 25deg)
+  + hold(arm_l, to: [px(24cm, 186cm, t), py(24cm, 186cm, t), 36cm], grip: palm_l, along: [0m, 0m, 1m], roll: 65deg + tilt(t), pole: [90cm, 100cm + rise(t), -40cm], start: 0.3s, fade: 0.8s)
+  + hold(arm_r, to: [px(-24cm, 186cm, t), py(-24cm, 186cm, t), 36cm], grip: palm_r, along: [0m, 0m, 1m], roll: tilt(t) - 65deg, pole: [-90cm, 100cm + rise(t), -40cm], start: 0.5s, fade: 0.8s)
+  + hold(leg_l, to: [px(14cm, 20cm, t), py(14cm, 20cm, t), 27cm], roll: tilt(t), arc: [0cm, 12cm, -10cm], start: 1.2s, fade: 0.5s)
+  + hold(leg_r, to: [px(-14cm, 20cm, t), py(-14cm, 20cm, t), 27cm], roll: tilt(t), arc: [0cm, 12cm, -10cm], start: 1.7s, fade: 0.5s)
+  + hold(arm_r, to: [px(-44cm, 186cm, t), py(-44cm, 186cm, t), 36cm], grip: palm_r, along: [0m, 0m, 1m], roll: tilt(t) - 65deg, pole: [-90cm, 100cm + rise(t), -40cm], arc: [0cm, 9cm, -9cm], start: 4.4s, fade: 0.5s)
+clip climb(7s) {
+  lift = rise(t)
+  panel = tilt(t)
+}

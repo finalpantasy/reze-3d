@@ -1,0 +1,22 @@
+[package]
+name = "reze-ship"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-files.workspace = true
+reze-eyes.workspace = true
+reze-types.workspace = true
+reze-ktx.workspace = true
+reze-tex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+glam.workspace = true
+rayon.workspace = true
+meshopt-pure.workspace = true
+parry3d = "0.31"
+toml = "0.9"
+
+[dev-dependencies]
+reze-organic.workspace = true

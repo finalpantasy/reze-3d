@@ -1,0 +1,2 @@
+# open surface [bevel<bevel<bevel<box]
+show box(0.03m, 0.008m, 0.04m) |> bevel(0.0008m, 4) |> bevel(0.0002m, 4) |> bevel(0.003m, 1)

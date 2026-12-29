@@ -1,0 +1,20 @@
+[package]
+name = "reze-judge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Neutral judge for race-task .glb files: numbers read from the file only"
+
+[dependencies]
+# Only the independent GLB reader of reze-qa is used; no modeling code.
+reze-qa.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+png.workspace = true
+zune-jpeg = "0.5"
+rayon.workspace = true
+toml = "0.8"
+
+[dev-dependencies]
+jpeg-encoder = "0.6"

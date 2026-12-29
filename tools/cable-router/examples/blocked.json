@@ -1,0 +1,49 @@
+[
+  {
+    "name": "blocked",
+    "color": "#ef7217",
+    "radius": 2.2,
+    "bend": 10,
+    "clearance": 1.3,
+    "start": {
+      "at": [
+        -120,
+        0,
+        0
+      ],
+      "out": [
+        1,
+        0,
+        0
+      ],
+      "lead": 10,
+      "seat": "blockedA_paint"
+    },
+    "end": {
+      "at": [
+        120,
+        0,
+        0
+      ],
+      "out": [
+        -1,
+        0,
+        0
+      ],
+      "lead": 10,
+      "seat": "blockedB_paint"
+    },
+    "limits": [
+      [
+        -148,
+        -74,
+        -6
+      ],
+      [
+        148,
+        74,
+        6
+      ]
+    ]
+  }
+]

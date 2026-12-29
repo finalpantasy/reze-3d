@@ -1,0 +1,41 @@
+# Work lamp: base, elbow and shade are hinges of their own. Every number is where the thing is drawn.
+use "parts"
+fn enamel(s) = s |> lacquer("#315e50",0.29)
+fn metal(s) = s |> texture("brushed_metal",15mm,"#a6a49a")
+fn dark(s) = s |> paint("#252c2c",0.53)
+fn brass(s) = s |> paint("#b69b64",0.32,0.66)
+let base = lathe(72,0mm,1mm,82mm,1mm,91mm,5mm,92mm,11mm,88mm,18mm,75mm,23mm,40mm,27mm,0mm,27mm)
+show enamel(base)
+show dark(lathe(72,0mm,0mm,84mm,0mm,88mm,2mm,89mm,6mm,0mm,6mm))
+show metal(lathe(48,0mm,23mm,39mm,23mm,39mm,27mm,35mm,29mm,0mm,29mm) |> move(0mm,0mm,-32mm))
+show enamel(box(43mm,39mm,32mm) |> bevel(5mm,3) |> move(0mm,42mm,-32mm))
+show dark(cylinder(9mm,4mm,24) |> move(28mm,23mm,50mm))
+show brass(cylinder(3mm,6mm,16) |> rotate_x(15deg) |> move(28mm,26mm,50mm))
+show dark(tube(2.2mm,21mm,0mm,10mm,-86mm,-8mm,8mm,-106mm,-34mm,4mm,-125mm,-59mm,4mm,-136mm,-97mm,4mm,-128mm,-111mm,4mm,-112mm,-134mm,4mm,-107mm))
+show dark(box(23mm,8mm,12mm) |> bevel(2mm,2) |> rotate_y(-20deg) |> move(-141mm,4mm,-106mm))
+show metal(box(6mm,1.5mm,2mm) |> move(-154mm,4mm,3mm) |> mirror("z") |> move(0mm,0mm,-107mm))
+
+fn pivot(y,z) = metal(cylinder(9.5mm,46mm,30) |> rotate_z(-90deg) |> move(-23mm,y,z)) + (brass(bolt(6mm,4mm) |> rotate_z(-90deg) |> move(24mm,y,z)) |> mirror("x"))
+fn rail(r, y1,z1, y2,z2) = enamel(tube(r,16mm, 15mm,y1,z1, 15mm,y2,z2)) |> mirror("x")
+fn spring(r, y1,z1, y2,z2) = metal(coil(r, 1.3mm, length([0mm,y2 - y1,z2 - z1]), 10) |> aim([21mm,y1,z1], [21mm,y2,z2])) |> mirror("x")
+let hood = lathe(64,75mm,0mm,77mm,2mm,77.4mm,4mm,76mm,6mm,72mm,9mm,66mm,19mm,55mm,37mm,42mm,55mm,27mm,68mm,20mm,73mm,20mm,88mm,17mm,91mm,0mm,91mm,0mm,85mm,15mm,85mm,16mm,69mm,24mm,64mm,38mm,52mm,51mm,34mm,62mm,17mm,69mm,6mm,73.8mm,2mm,75mm,0mm)
+let lining = lathe(64,73.5mm,2.2mm,68.5mm,6.3mm,62mm,17.5mm,51mm,34.5mm,38mm,52.4mm,24mm,64.8mm,15.5mm,69.3mm,15.5mm,67.9mm,23mm,63.7mm,37mm,51.8mm,49.8mm,34.4mm,60.9mm,17mm,67.3mm,6mm,73mm,2mm,73.5mm,2.2mm) |> paint("#f2e5c9",0.4,0.15)
+let glow_bulb = (sphere(21mm,32) |> scale(1,0.62,1) |> move(0mm,31mm,0mm) |> glow("#ffde9f",3)) + (cylinder(10mm,53mm,24) |> move(0mm,33mm,0mm) |> paint("#dbcfb4",0.45))
+let vents = dark(for i in 0..9: box(3mm,10mm,1.4mm) |> bevel(0.45mm,2) |> move(0mm,78mm,19.9mm) |> rotate_y(i*40deg))
+let back = metal(cylinder(14mm,10mm,32) |> move(0mm,83mm,0mm))
+let worklight = spot_light("#ffe2bd",100,59deg,from:[0mm,29mm,0mm],to:[0mm,-100mm,0mm])
+let shade_shape = (enamel(hood) + lining + glow_bulb + back + vents + worklight) |> rotate_x(-37deg) |> move(0mm,307mm,162mm)
+
+part lower at (0mm,53mm,-32mm) on body hinge x -35deg..35deg within 30mm = rail(5.7mm, 53mm,-32mm, 264mm,-111mm) + rail(5.1mm, 57mm,-24mm, 276mm,-91mm)
+  + pivot(53mm,-32mm) + pivot(264mm,-111mm) + pivot(276mm,-91mm) + spring(7.3mm, 74mm,-31mm, 156mm,-59mm)
+  + dark(tube(1.85mm,15mm, 0mm,60mm,-46mm, 0mm,103mm,-53mm, 0mm,234mm,-105mm, 0mm,264mm,-111mm))
+part upper at (0mm,264mm,-111mm) on lower hinge x -50deg..50deg within 40mm = rail(5.7mm, 264mm,-111mm, 365mm,99mm) + rail(4.9mm, 276mm,-91mm, 383mm,98mm)
+  + pivot(365mm,99mm) + pivot(383mm,98mm) + spring(6.5mm, 281mm,-81mm, 311mm,-20mm)
+  + dark(tube(1.85mm,15mm, 0mm,264mm,-111mm, 0mm,287mm,-103mm, 0mm,323mm,-14mm, 0mm,365mm,82mm, 0mm,374mm,99mm))
+part shade at (0mm,374mm,99mm) on upper hinge x -40deg..40deg within 30mm = shade_shape + enamel(tube(8mm,16mm,0mm,374mm,99mm,0mm,384mm,113mm))
+
+clip reach(4s) loop {
+  lower 0s: 0deg, 1.5s: 18deg smooth, 4s: 0deg smooth
+  upper 0s: 0deg, 1.5s: -30deg smooth, 2.5s: -12deg smooth, 4s: 0deg smooth
+  shade 0s: 0deg, 1s: 0deg, 2.5s: 25deg smooth, 4s: 0deg smooth
+}

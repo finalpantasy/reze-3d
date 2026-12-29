@@ -1,0 +1,16 @@
+[package]
+name = "reze-tex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-files.workspace = true
+reze-types.workspace = true
+png.workspace = true
+rayon.workspace = true
+sha2.workspace = true
+reze-text.workspace = true
+zune-jpeg = "0.5"
+jpeg-encoder = "0.6"
+serde_json.workspace = true

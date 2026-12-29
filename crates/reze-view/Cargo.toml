@@ -1,0 +1,26 @@
+[package]
+name = "reze-view"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["hdr"] }
+reze-files.workspace = true
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }
+winit = "0.30.13"
+pollster = "0.4"
+bytemuck = { version = "1.25", features = ["derive"] }
+font8x8 = "0.3.1"
+zune-jpeg = "0.5.19"
+ktx2 = "0.5.0"
+zstd = "0.13.6"
+basis-universal = "0.3.1"
+glam.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+png.workspace = true
+meshopt-pure.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_System_Threading", "Win32_Graphics_Dxgi", "Win32_Foundation"] }

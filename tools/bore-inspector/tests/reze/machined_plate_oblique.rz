@@ -1,0 +1,12 @@
+# Expected local blank: 80 x 12 x 48 mm, 2 mm edge bevel, 4 bores, plus one nearby witness block.
+# Hole centers (x,z): through Ø8 (-24,-12), through Ø6 (24,14), stepped Ø6/Ø12 (-10,0), blind Ø6 (11,-15).
+# Stepped counterbore depth is 3 mm from top; blind bore spans y=0..6 locally, depth 6 mm. +Y rotates to about (+0.15,+0.94,+0.29).
+let blank = box(80mm, 12mm, 48mm) |> bevel(2mm, 2)
+let through_a = cylinder(4mm, 14mm, 32) |> move(-24mm, -7mm, -12mm)
+let through_b = cylinder(3mm, 14mm, 32) |> move(24mm, -7mm, 14mm)
+let stepped = (cylinder(3mm, 14mm, 32) |> move(-10mm, -7mm, 0mm)) + (cylinder(6mm, 4mm, 48) |> move(-10mm, 3mm, 0mm))
+let blind = cylinder(3mm, 7mm, 32) |> move(11mm, 0mm, -15mm)
+let plate = (blank - (through_a + through_b + stepped + blind)) |> rotate_x(17deg) |> rotate_z(-9deg)
+part plate = plate
+let witness = box(8mm, 10mm, 8mm) |> bevel(1mm, 2) |> rotate_x(17deg) |> rotate_z(-9deg) |> move(49mm, 0mm, 0mm)
+part witness = witness

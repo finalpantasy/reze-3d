@@ -1,0 +1,6 @@
+# The two beveled pieces overlap from Y=14 to 16. The narrower wall
+# switches at Y=15. The two lips form a small relief, not a blockage.
+let pad = cylinder(86mm, 16mm, 96)
+let neck = cylinder(59mm, 30mm, 96) |> move(0mm, 14mm, 0mm)
+let cutter = cylinder(48mm, 50mm, 96) |> move(0mm, -3mm, 0mm)
+part joint = ((pad + neck) - cutter) |> bevel(2mm, 3)

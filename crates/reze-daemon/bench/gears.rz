@@ -1,0 +1,8 @@
+# A field of gears over a chain-link sheet. About 9.2 thousand triangles per cell before sharing.
+let side = 10
+let teeth = for i in 0..24: box(3cm,4cm,3cm) |> bevel(3mm,2) |> move(20.8cm,2cm,0m) |> rotate_y(i*15deg)
+let holes = for i in 0..6: cylinder(3cm,20cm,24) |> move(12cm,-5cm,0m) |> rotate_y(i*60deg)
+let gear = ((cylinder(20cm,4cm,96) - holes - (cylinder(4cm,20cm,32) |> move(0m,-5cm,0m))) + teeth) |> paint("#b8bcc2", 0.3, 1)
+let link = torus(12cm, 1cm, 32, 10) |> scale(1,1,0.7) |> paint("#8c9096", 0.4, 1)
+let links = (link |> move(0m,-20cm,0m)) + (link |> rotate_x(90deg) |> move(20cm,-20cm,0m))
+show for i in 0..side: for j in 0..side: (gear + links) |> move(i*42cm, 0m, j*42cm)

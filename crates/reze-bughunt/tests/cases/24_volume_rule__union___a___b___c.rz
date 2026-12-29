@@ -1,0 +1,2 @@
+# volume rule: union = a + b - common
+show (sphere(0.6m, 8) |> mirror("y") |> move(0.1m, -0.125m, -0.125m)) |> common(torus(0.75m, 0.208942m, 12, 5) |> rotate_y(45deg)) |> taper(0.188/1m)

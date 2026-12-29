@@ -1,0 +1,56 @@
+task = 9
+name = "tree"
+size = [8.00, 10.00, 8.00]
+size_tol = 0.05
+triangles = 25000
+image_sizes = [1024, 1024]
+# The stated budget cannot hold base + normal + ORM (C6), so only color images are counted.
+maps_free = true
+checks = ["C1","C2","C3","C4","C6","C7","C10"]
+parts = ["trunk","branches","leaves"]
+uncounted = ["tree_lod1","tree_lod2"]
+skinned = ["leaves"]
+
+[[clip]]
+name = "sway"
+duration = 4.0
+loop = true
+
+[[x]]
+id = "X-trunk"
+kind = "diameter_at"
+part = "trunk"
+y = 1.0
+value = 0.70
+tol = 0.05
+[[x]]
+id = "X-limbs"
+kind = "limbs"
+part = "branches"
+trunk = "trunk"
+min = 5
+[[x]]
+id = "X-leaves"
+kind = "alpha_mask"
+part = "leaves"
+[[x]]
+id = "X-branches"
+kind = "attached"
+part = "branches"
+trunk = "trunk"
+[[x]]
+id = "X-sway"
+kind = "sway"
+clip = "sway"
+part = "leaves"
+trunk = "trunk"
+[[x]]
+id = "X-lod1"
+kind = "triangles"
+parts = "tree_lod1"
+max = 8000
+[[x]]
+id = "X-lod2"
+kind = "triangles"
+parts = "tree_lod2"
+max = 2000

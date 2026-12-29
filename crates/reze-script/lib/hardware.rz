@@ -1,0 +1,77 @@
+# Bolts, hinges, handles, gears and other small metal parts.
+# `place(part, on: shape, at: ...)` puts each one with the right side on the surface.
+
+fn steel(m) = m |> paint("#b9bdc2", 0.3, 1)
+fn dark(m) = m |> paint("#4a4d52", 0.4, 1)
+fn brass(m) = m |> paint("#c9a14a", 0.28, 1)
+
+# hex bolt; the head sits on the surface and the shank goes in
+fn bolt(d = 10mm, long = 40mm) = steel((cylinder(d*0.86, d*0.65, 6) |> bevel(d*0.06, 2)) + cylinder(d*1.0, d*0.09, 24) + (cylinder(d/2, long + 0.2*d, 20) |> move(y: 0m - long))) |> name("bolt") |> mount("bottom")
+
+# round-head screw with a cross slot; sits on the surface
+fn screw(d = 5mm, long = 20mm) = steel((lathe(24, 0m,0m, d*0.95,0m, d*0.9,d*0.22, d*0.6,d*0.5, 0m,d*0.62) - (box(d*1.1, d*0.5, d*0.18) + (box(d*0.18, d*0.5, d*1.1)) |> move(y: d*0.62))) + (cylinder(d/2, long + 0.1*d, 14) |> move(y: 0m - long))) |> name("screw") |> mount("bottom")
+
+# hex nut with a threadless hole, lying flat
+fn nut(d = 10mm) = steel((cylinder(d*0.92, d*0.8, 6) |> bevel(d*0.07, 2)) - (cylinder(d/2, d*2, 24) |> move(y: 0m - d*0.5))) |> name("nut")
+
+# flat washer, 0.18 d thick; bolt() has a washer face of its own
+fn washer(d = 10mm) = steel(lathe(32, d*0.54,0m, d*1.05,0m, d*1.05,d*0.18, d*0.54,d*0.18, d*0.54,0m)) |> name("washer")
+
+# butt hinge, pin upright; both leaves lie on the surface, `open` folds the left leaf out
+fn hinge(high = 9cm, wide = 7cm, open = 0deg) = {
+  let r = high*0.055
+  let t = high*0.028
+  let leaf = prism(t, t*0.2, r*0.4,high*-0.5,2mm, wide/2,high*-0.5,high*0.06, wide/2,high*0.5,high*0.06, r*0.4,high*0.5,2mm) |> move(z: t/2)
+  let holes = for i in 0..3: cylinder(high*0.028, t*4, 16) |> rotate_x(90deg) |> move(wide*0.32, (i - 1)*high*0.34, 0m - t)
+  let heads = for i in 0..3: screw(high*0.045, t*0.4) |> rotate_x(90deg) |> move(wide*0.32, (i - 1)*high*0.34, t*0.55)
+  let side = steel(leaf - holes) + heads
+  let turned = side |> move(z: 0m - r) |> rotate_y(0deg - open) |> move(z: r)
+  let knuckles = for i in 0..5: cylinder(r, high*0.196, 24) |> move(0m, high*-0.5 + i*high*0.201, r)
+  let pin = cylinder(r*0.62, high*1.03, 20) + (sphere(r*0.8, 20)) + (sphere(r*0.8, 20) |> move(y: high*1.03)) |> move(0m, high*-0.515, r)
+  turned + (side |> rotate_z(180deg)) + steel(knuckles) + dark(pin)
+} |> mount("back")
+
+# bar pull handle, upright, on two posts
+fn handle(long = 16cm, reach = 4cm, r = 6mm) = steel(tube(r, r*2.6, 0m,long*-0.5,0m, 0m,long*-0.5,reach, 0m,long*0.5,reach, 0m,long*0.5,0m) + (for i in 0..2: lathe(28, 0m,0m, r*2,0m, r*2,r*0.5, r*1.6,r*0.9, 0m,r*0.9) |> rotate_x(90deg) |> move(y: (i - 0.5)*long))) |> mount("back")
+
+# round door knob on a rose
+fn knob(d = 5cm) = brass((lathe(40, 0m,0m, d*0.55,0m, d*0.55,d*0.08, d*0.48,d*0.14, d*0.2,d*0.16, d*0.17,d*0.3, d*0.17,d*0.55, 0m,d*0.55) + (sphere(d*0.5, 40) |> scale(1, 0.68, 1) |> move(y: d*0.82))) |> rotate_x(90deg)) |> mount("back")
+
+# door lever on a rose; the lever points to +x
+fn lever(long = 12cm) = steel((lathe(32, 0m,0m, 2.6cm,0m, 2.6cm,5mm, 2.3cm,8mm, 0m,8mm) |> rotate_x(90deg)) + tube(8mm, 18mm, 0m,0m,0m, 0m,0m,5cm, long,0m,5cm) + (sphere(8mm, 20) |> move(long, 0m, 5cm))) |> mount("back")
+
+# ball bearing lying flat: two rings, a row of balls and a cage
+fn bearing(bore = 20mm, outer = 47mm, thick = 14mm) = {
+  let a = bore/2
+  let b = outer/2
+  let m = (a + b)/2
+  let ball = (b - a)*0.27
+  let race = (b - a)*0.27
+  let h = thick/2
+  let e = (b - a)*0.05
+  let groove = torus(m, ball*1.04, 64, 20) |> move(y: h)
+  let inside = lathe(64, a,e, a + e,0m, a + race,0m, a + race,thick, a + e,thick, a,thick - e, a,e) - groove
+  let out = lathe(64, b - race,0m, b - e,0m, b,e, b,thick - e, b - e,thick, b - race,thick, b - race,0m) - groove
+  let n = floor(6.28*m/(ball*2.5))
+  steel(inside + out) + steel(for i in 0..n: sphere(ball, 20) |> move(m, h, 0m) |> rotate_y(i*360deg/n)) + brass(lathe(64, m - ball*0.3,h - ball*0.35, m + ball*0.3,h - ball*0.35, m + ball*0.3,h + ball*0.35, m - ball*0.3,h + ball*0.35, m - ball*0.3,h - ball*0.35))
+}
+
+# spur gear lying flat, with a hub, a bore and curved tooth sides
+fn gear(outer = 12cm, teeth = 24, thick = 2cm, bore = 2cm) = {
+  let r = outer/2
+  let m = outer/(teeth + 2)
+  let root = r - m*2.25
+  let half = m*0.785
+  let gap = prism(thick*2, 0m, half*0.62,root,m*0.3, half*0.98,r - m*1.0,m*2, half*1.75,r + m*0.2,0m, half*2.2,r + m,0m, half*-2.2,r + m,0m, half*-1.75,r + m*0.2,0m, half*-0.98,r - m*1.0,m*2, half*-0.62,root,m*0.3) |> rotate_x(90deg) |> move(y: thick/2)
+  let blank = lathe(teeth*4, bore/2,thick*-0.25, bore*0.95,thick*-0.25, bore*0.95,thick*0.2, root*0.86,thick*0.2, root*0.86,0m, r,0m, r,thick, root*0.86,thick, root*0.86,thick*0.8, bore*0.95,thick*0.8, bore*0.95,thick*1.25, bore/2,thick*1.25, bore/2,thick*-0.25)
+  steel(blank - (for i in 0..teeth: gap |> rotate_y(i*360deg/teeth)) - (box(bore*0.3, thick*3, bore*0.4) |> move(z: bore*0.5)))
+}
+
+# compression spring, upright, with closed ends
+fn spring(d = 4cm, high = 10cm, wire = 4mm, coils = 8) = steel((coil(d/2 - wire/2, wire/2, wire*1.05, 1, 14) |> move(y: wire/2)) + (coil(d/2 - wire/2, wire/2, high - wire*3.1, coils, 14) |> move(y: wire*1.55)) + (coil(d/2 - wire/2, wire/2, wire*1.05, 1, 14) |> move(y: high - wire*1.55)))
+
+# one chain link standing upright, `r` is the wire radius
+fn chain_link(long = 5cm, wide = 3.2cm, r = 4mm) = steel(tube(r, wide/2 - r*1.01, wide*-0.5 + r,0m,0m, wide*-0.5 + r,long/2 - r,0m, wide/2 - r,long/2 - r,0m, wide/2 - r,long*-0.5 + r,0m, wide*-0.5 + r,long*-0.5 + r,0m, wide*-0.5 + r,0m,0m))
+
+# hanging chain of linked rings; its top is at y = 0
+fn chain(links = 8, long = 5cm, wide = 3.2cm, r = 4mm) = for i in 0..links: chain_link(long, wide, r) |> rotate_y(i%2*90deg) |> move(y: 0m - long/2 - i*(long - r*4))

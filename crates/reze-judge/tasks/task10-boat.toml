@@ -1,0 +1,49 @@
+task = 10
+name = "boat"
+size = [2.20, 1.60, 6.00]
+triangles = 30000
+image_sizes = [1024, 1024, 1024, 1024]
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9"]
+parts = ["hull","deck","windscreen","wheel","throttle","seat_{1..4}","engine_hatch","rudder","propeller","cleat_{1..4}","rail","flag","rope"]
+
+[[clip]]
+name = "run"
+duration = 1.0
+loop = true
+turn = [{ node = "propeller", angle = 1080, net = true }]
+[[clip]]
+name = "steer"
+duration = 2.0
+turn = [{ node = "wheel", angle = 180 }, { node = "rudder", axis = "y", angle = 30 }]
+[[clip]]
+name = "hatch"
+duration = 2.0
+turn = [{ node = "engine_hatch", angle = 60 }]
+
+[[pivot]]
+node = "propeller"
+kind = "center"
+axes = "xy"
+
+[[pair]]
+a = "propeller"
+b = "hull"
+[[pair]]
+a = "rudder"
+b = "propeller"
+
+[[x]]
+id = "X-hull"
+kind = "thickness"
+part = "hull"
+min = 0.008
+[[x]]
+id = "X-keel"
+kind = "keel"
+part = "hull"
+except = ["rudder", "propeller"]
+[[x]]
+id = "X-symmetry"
+kind = "symmetry"
+part = "hull"
+tol_mm = 3

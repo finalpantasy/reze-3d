@@ -1,0 +1,169 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Insertion study</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#edf1f1;color:#193546;font:15px/1.45 system-ui,sans-serif}
+main{margin:auto;max-width:1170px;padding:26px}header,.line,footer,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:clamp(25px,3vw,40px);line-height:1.12;letter-spacing:-.04em;margin:6px 0 18px}
+small,.cap{font:650 11px/1.5 system-ui;letter-spacing:.13em;text-transform:uppercase;color:#56717d}
+button,select{border:1px solid #c3d1d3;border-radius:7px;background:white;padding:8px 13px;color:inherit;font:inherit;cursor:pointer}
+button:hover,select:hover{border-color:#148782}article{display:grid;grid-template-columns:minmax(0,1fr) 326px;background:white;border-radius:16px;overflow:hidden;box-shadow:0 12px 38px #1935460b}
+section{padding:20px 24px;background:#102a3b;color:#e6f0f5}section small{color:#9db7c4}
+aside{padding:26px;overflow-wrap:anywhere}canvas{width:100%;height:clamp(340px,51vh,560px);display:block}
+input{width:100%;accent-color:#43d9c4;margin:15px 0 10px;cursor:pointer}
+strong{font-size:24px;letter-spacing:-.035em;font-weight:600}b{font-weight:600}
+output,code,.num{font:14px/1.5 ui-monospace,Consolas,monospace;font-variant-numeric:tabular-nums}
+#status{font-size:28px;font-weight:680;text-transform:capitalize}#reason{margin:2px 0 15px}
+dl{margin:0}dt{font-size:12px;color:#54717d;margin-top:13px;padding-top:10px;border-top:1px solid #dfebed}
+dd{margin:4px 0 0}footer{font-size:13px;color:#57717c;margin-top:16px}
+section button{background:none;border-color:#416172;font-size:13px}section button:hover{border-color:white}
+@media(max-width:780px){article{grid-template-columns:1fr}main{padding:12px}section{padding:16px}aside{padding:18px}}
+</style>
+<main><header><div><small>Assembly review &nbsp; / &nbsp; Linear travel</small><h1 id="title"></h1></div>
+<nav><select id="route" aria-label="Approach"></select><button id="rotate">Turn section 90°</button></nav></header>
+<article><section>
+<div class="line"><small id="plane">Section A–A</small><span style="font-size:12px"><span style="color:#42dfcc">● Moving</span>　<span style="color:#a9c2cd">● Fixed</span>　<span style="color:#ff9268">● Limit</span></span></div>
+<canvas id="view" aria-label="Longitudinal cut through the moving assembly"></canvas>
+<div class="line"><output id="read"></output><nav><button id="jump">First entry</button><button id="leave">Release</button></nav></div>
+<input type="range" id="slide" min="0" max="100000" aria-label="Distance travelled">
+<div class="line"><small>Start</small><small id="corner"></small><small>Seat</small></div>
+</section><aside><small id="routeName"></small><div id="status"></div><p id="reason"></p>
+<dl><dt id="metric">First blocked interval · mm</dt><dd><strong id="first"></strong></dd>
+<dt id="exitTitle">Release · mm</dt><dd id="exit" class="num"></dd>
+<dt id="pairTitle">Moving occurrence → obstacle</dt><dd id="obstacle"></dd>
+<dt id="issueTitle">Unresolved pair gap bounds · mm</dt><dd id="issue" class="num"></dd>
+<dt>Surface witness · triangle IDs</dt><dd class="num" id="faces"></dd>
+<dt>Minimum surface gap bounds · mm</dt><dd class="num" id="bounds"></dd>
+<dt>Required clearance · mm</dt><dd id="margin"></dd>
+<dt>Gap minus required · mm</dt><dd class="num" id="delta"></dd>
+<dt>Coverage · swept triangle pairs</dt><dd id="coverage"></dd></dl></aside></article>
+<footer><span id="rank"></span><span>Only the specified translations were checked. Other paths may exist.</span></footer>
+<details><summary>World coordinates and closest pair</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere" id="extra"></pre></details></main>
+<script>
+const data=__DATA__;
+const $=id=>document.getElementById(id), set=(id,v)=>$(id).textContent=v;
+const {moving,fixed,plan,reviews:{routes,rank}}=data,canvas=$('view'),ctx=canvas.getContext('2d');
+const plus=(a,b)=>a.map((v,i)=>v+b[i]),mul=(a,k)=>a.map(v=>v*k),sub=(a,b)=>plus(a,mul(b,-1));
+const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0),norm=a=>Math.hypot(...a),unit=a=>mul(a,1/norm(a));
+const cross=([a,b,c],[x,y,z])=>[b*z-c*y,c*x-a*z,a*y-b*x];
+const fmt=n=>n.toFixed(4), interval=a=>a.map(fmt).join(' – ');
+const names=routes.length===1?['Two-stage']:['Requested','Opposite'];
+routes.forEach((r,i)=>$('route').add(new Option(names[i]+' · '+r.status,i)));
+set('title',moving.map(o=>o.name).join(' + '));document.title=$('title').textContent+' | Insertion';
+set('rank',rank.map((i,k)=>(k+1)+'  '+names[i]+' · '+routes[i].status).join('      /      '));
+let r,pair,travel,path,focus,turned=false;
+function pose(d){
+  for(let i=1;i<path.length;i++){
+    let u=sub(path[i],path[i-1]),l=norm(u);
+    if(d<=l)return plus(path[i-1],mul(u,d/l));
+    d-=l;
+  }
+  return [0,0,0];
+}
+function jump(){travel=focus;$('slide').value=100000*travel/r.length_mm;draw()}
+function update(){
+  let i=+$('route').value;r=routes[i];path=r.offsets_mm;
+  const issue=r.status==='unresolved'?r.unresolved_pair:null;
+  pair=issue?.pair||r.blocker||r.closest;
+  focus=issue?.pair.travel_mm??r.first_block_mm?.[1]??pair?.travel_mm??0;
+  set('routeName',names[i]+' approach');set('status',r.status);set('reason',r.reason);
+  set('pairTitle',issue?'Unresolved moving → fixed pair':'Moving occurrence → obstacle');
+  $('issueTitle').hidden=$('issue').hidden=!issue;
+  if(issue){
+    set('issue',[issue.lower_mm,issue.upper_mm].map(x=>x.toExponential(5)).join(' – '));
+    set('reason','Uncertain from '+issue.from_mm.toFixed(9)+' mm. '+issue.explanation);
+  }
+  $('status').style.color=({blocked:'#b54620',clear:'#00766e',unresolved:'#906000'})[r.status];
+  set('metric',r.first_block_mm?'First entry · mm':'Path length · mm');
+  set('first',r.first_block_mm?interval(r.first_block_mm):fmt(r.length_mm));
+  $('exitTitle').hidden=$('exit').hidden=r.status==='clear';
+  set('exit',r.release_mm?interval(r.release_mm):r.release_status);
+  set('obstacle',pair?pair.moving+' → '+pair.obstacle:'No verified pair');
+  set('faces',pair?pair.faces.join(' → '):'—');
+  set('bounds',data.labels[i][0]);set('delta',data.labels[i][1]);
+  set('margin',plan.clearance_mm);set('coverage',r.checked_pairs.toLocaleString()+' / '+r.total_pairs.toLocaleString());
+  set('extra',JSON.stringify(r,null,2));set('corner',path.length===3?'Turn at '+fmt(norm(sub(path[0],path[1])))+' mm':'');
+  set('jump',issue?'Inspect pair':r.first_block_mm?'First entry':'Closest pose');$('leave').hidden=!r.release_mm;jump()
+}
+function draw(){
+  const W=canvas.clientWidth,H=canvas.clientHeight,D=devicePixelRatio||1;
+  canvas.width=W*D;canvas.height=H*D;ctx.scale(D,D);
+  const offset=pose(travel),zero=[0,0,0],up=unit(mul(path.at(-2),-1));
+  let lo=[Infinity,Infinity,Infinity],hi=mul(lo,-1);
+  for(const m of moving)for(const t of m.tris)for(const p of t)for(let i=0;i<3;i++){
+    lo[i]=Math.min(lo[i],p[i]);hi[i]=Math.max(hi[i],p[i])
+  }
+  const origin=mul(plus(lo,hi),.5);
+  const limiting=m=>pair?.obstacle.startsWith(m.id+' · ');
+  // A first witness may lie right on a corner. A cut aimed at that corner
+  // can be tangent to the obstruction and hide it completely.
+  let side=path.length===3?sub(path[1],path[0]):pair?sub(pair.points_mm[0],plus(origin,pose(pair.travel_mm))):[1,0,0];
+  const obstacle=fixed.find(limiting);
+  if(obstacle && path.length===2){
+    let min=[Infinity,Infinity,Infinity],max=mul(min,-1);
+    for(const t of obstacle.tris)for(const p of t)for(let i=0;i<3;i++){
+      min[i]=Math.min(min[i],p[i]);max[i]=Math.max(max[i],p[i]);
+    }
+    const aim=sub(mul(plus(min,max),.5),origin);
+    if(norm(cross(aim,up))>1e-4)side=aim;
+  }
+  side=sub(side,mul(up,dot(up,side)));
+  if(norm(side)<1e-6)side=cross(up,Math.abs(up[2])<.9?[0,0,1]:[0,1,0]);
+  side=unit(side);if(turned)side=cross(up,side);
+  const normal=cross(up,side),proj=p=>[dot(p,side),dot(p,up)];
+  let xmin=Infinity,xmax=-Infinity,ymin=Infinity,ymax=-Infinity;
+  for(const m of [...moving,...fixed])for(const t of m.tris)for(const p of t)for(const delta of moving.includes(m)?path:[zero]){
+    const [x,y]=proj(plus(p,delta));xmin=Math.min(xmin,x);xmax=Math.max(xmax,x);ymin=Math.min(ymin,y);ymax=Math.max(ymax,y)
+  }
+  const k=Math.min((W-66)/(xmax-xmin),(H-76)/(ymax-ymin));
+  const xy=p=>[W/2+k*(dot(p,side)-(xmax+xmin)/2),H/2-k*(dot(p,up)-(ymax+ymin)/2)];
+  const line=(a,b,color,w=1)=>{ctx.beginPath();ctx.moveTo(...a);ctx.lineTo(...b);ctx.strokeStyle=color;ctx.lineWidth=w;ctx.stroke()};
+  const pitch=10**Math.floor(Math.log10(68/k));
+  for(let x=W/2%Math.max(12,pitch*k);x<W;x+=Math.max(12,pitch*k))line([x,0],[x,H],'#1a3749');
+  for(let y=H/2%Math.max(12,pitch*k);y<H;y+=Math.max(12,pitch*k))line([0,y],[W,y],'#1a3749');
+  function section(part,delta,color,alpha){
+    const fill=new Path2D(),edges=new Path2D();
+    for(const t of part.tris){
+      let pts=t.map(p=>plus(p,delta)),d=pts.map(p=>dot(sub(p,origin),normal)+1e-8),s=[];
+      for(let i=0;i<3;i++){
+        let j=(i+1)%3;
+        if((d[i]<0)!=(d[j]<0))s.push(xy(plus(pts[i],mul(sub(pts[j],pts[i]),d[i]/(d[i]-d[j])))));
+      }
+      if(s.length!==2)continue;
+      fill.moveTo(W/2,H/2);fill.lineTo(...s[0]);fill.lineTo(...s[1]);fill.closePath();
+      edges.moveTo(...s[0]);edges.lineTo(...s[1]);
+    }
+    ctx.fillStyle=color;ctx.globalAlpha=alpha*.29;ctx.fill(fill,'evenodd');
+    ctx.globalAlpha=alpha;ctx.strokeStyle=color;ctx.lineWidth=1.7;ctx.stroke(edges);ctx.globalAlpha=1;
+  }
+  for(const m of fixed)section(m,zero,limiting(m)?'#ff9268':'#abc4d0',1);
+  ctx.setLineDash([5,5]);
+  for(let i=1;i<path.length;i++)line(xy(plus(origin,path[i-1])),xy(plus(origin,path[i])),'#65d8ce');
+  for(const m of moving)section(m,zero,'#5de9d1',.45);
+  ctx.setLineDash([]);
+  for(const m of moving)section(m,offset,'#42dfcc',1);
+  ctx.font='11px system-ui';ctx.fillStyle='#9db7c4';
+  for(const [i,delta] of path.entries()){
+    const [x,y]=xy(plus(origin,delta));
+    const left=path.length===3?i===0:x>W*.65, end=left?15:W-15;
+    ctx.textAlign=left?'left':'right';
+    ctx.fillText(i===0?'START':i===path.length-1?'SEAT':'TURN',end,y-5);
+    line([end,y],[x+(left?-15:15),y],'#84a6b440');
+  }
+  ctx.textAlign='left';
+  ctx.font='12px system-ui';ctx.fillStyle='#c3d7de';line([12,H-19],[12+pitch*k,H-19],'#c3d7de',2);
+  ctx.fillText(pitch+' mm',12,H-26);
+  if(pair && Math.abs(travel-focus)<.001){
+    const [x,y]=xy(pair.points_mm[1]),right=x>=xy(plus(origin,offset))[0] && x<W-135 || x<135;
+    ctx.strokeStyle='#ffb48a';ctx.beginPath();ctx.arc(x,y,6,0,Math.PI*2);ctx.stroke();
+    const end=[Math.max(14,Math.min(W-14,x+(right?30:-30))),Math.max(22,y-35)];
+    line([x,y],end,'#ffb48a');ctx.textAlign=right?'left':'right';ctx.fillStyle='#ffbb96';
+    ctx.fillText(pair.obstacle.split(' · ').slice(1).join(' · '),...end,Math.max(50,right?W-end[0]-4:end[0]-4));
+  }
+  set('read',travel.toFixed(3)+' / '+r.length_mm.toFixed(3)+' mm');
+  set('plane',(turned?'Section B–B':'Section A–A')+'  ·  ↑ final advance');
+}
+$('route').onchange=update;$('slide').oninput=e=>{travel=r.length_mm*e.target.value/100000;draw()};
+$('jump').onclick=jump;$('rotate').onclick=()=>{turned=!turned;draw()};window.onresize=draw;update();
+$('leave').onclick=()=>{travel=r.release_mm[1];$('slide').value=100000*travel/r.length_mm;draw()};
+</script></html>

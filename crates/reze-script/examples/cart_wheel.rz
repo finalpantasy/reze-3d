@@ -1,0 +1,10 @@
+# Wooden cart wheel with spokes and an iron tire. wheel wagon
+let r = 50cm
+let spokes = 12
+let felloe = lathe(64, r - 8cm,-3cm, r - 1cm,-3cm, r - 1cm,3cm, r - 8cm,3cm, r - 8cm,-3cm)
+let iron = lathe(64, r - 1.2cm,-3.3cm, r,-3.3cm, r,3.3cm, r - 1.2cm,3.3cm, r - 1.2cm,-3.3cm)
+let spoke = tube(2cm, 3cm, 8cm,0m,0m, r - 7cm,0m,0m)
+let all_spokes = for i in 0..spokes: spoke |> rotate_y(i * 360deg / spokes)
+let hub = lathe(32, 0m,-9cm, 7cm,-9cm, 10cm,-5cm, 10cm,5cm, 7cm,9cm, 3cm,9cm, 3cm,11cm, 0m,11cm)
+let wheel = ((felloe + all_spokes + hub) |> texture("wood", 50cm, "#8a5f35", "#64421f")) + (iron |> paint("#35373a", 0.5, 1))
+show wheel |> rotate_x(90deg) |> move(0m, r, 0m)

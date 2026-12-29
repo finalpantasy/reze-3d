@@ -1,0 +1,5 @@
+# Glass bottle with a cork and a paper label. container drink
+let glass_body = lathe(48, 0m,0m, 3.6cm,0m, 4cm,5mm, 4cm,17cm, 3.4cm,20cm, 1.4cm,23cm, 1.3cm,28cm, 1.6cm,28.4cm, 1.6cm,29.4cm, 0m,29.4cm)
+let label = lathe(48, 3.98cm,6cm, 4.1cm,6cm, 4.1cm,14cm, 3.98cm,14cm, 3.98cm,6cm)
+let cork = cylinder(1.2cm, 2cm, 24) |> move(0m, 29.2cm, 0m)
+show (glass_body |> glass("#3f7f4a", 0.5)) + (label |> paint("#e9e0c8", 0.9)) + (cork |> paint("#a9794c", 0.9))

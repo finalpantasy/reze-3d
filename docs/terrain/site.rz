@@ -1,0 +1,10 @@
+# A 21 m by 18 m building site at y = 0. Use --set cells=20 for distance.
+let seed = 17
+let cells = 48
+let site = terrain(42m, 6m, 34m, seed: seed, cells: cells, pad: [21m, 0m, 18m], falloff: 4m, grass: "#97b949", soil: "#a55932")
+show site
+
+# expect body: size x 42m
+# expect body: size z 34m
+# expect body: bottom -3.68m
+# expect body: pieces 1

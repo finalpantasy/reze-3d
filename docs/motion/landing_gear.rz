@@ -1,0 +1,85 @@
+# Folding landing gear in a test frame: leg, two doors, folding brace, ram, shock strut, twin wheels.
+# Drawn with the gear down. Nose is +z, the leg folds back toward -z.
+fn steel(m) = m |> paint("#a9b0b6", 0.3, 0.9)
+fn white(m) = m |> paint("#dfe3e4", 0.35, 0.1)
+fn dark(m) = m |> paint("#2a2d31", 0.5, 0.5)
+fn chrome(m) = m |> paint("#eef0f2", 0.08, 1)
+fn yellow(m) = m |> lacquer("#d9a21b", 0.3)
+fn blue(m) = m |> lacquer("#2f5f8a", 0.3)
+fn rubber(m) = m |> paint("#1b1b1c", 0.85)
+# a round bar across, centered on x
+fn across(r, w, y, z) = cylinder(r, w, 40) |> move(0m, 0m - w/2, 0m) |> rotate_z(-90deg) |> move(0m, y, z)
+
+let hip = 25cm          # height of the leg hinge
+let axle = -1.05m
+
+# ---- frame, belly skin and bearings ----
+fn rail(y) = box(5cm, 7cm, 2.75m) |> bevel(6mm, 2) |> move(42cm, y, -47cm)
+fn post(z) = box(5cm, 90cm, 6cm) |> bevel(6mm, 2) |> move(42cm, 38cm, z)
+show blue(rail(82cm) + rail(-1cm) + post(87cm) + post(0cm) + post(-90cm) + post(-1.8m)) |> mirror("x")
+show blue(for i in 0..4: box(84cm, 6cm, 6cm) |> bevel(6mm, 2) |> move(0m, 82cm, 87cm - i*89cm))
+show white((box(1.7m, 2cm, 3.1m) - (box(80cm, 10cm, 2.16m) |> move(0m, 0m, -23cm))) |> move(0m, -7cm, -47cm))
+show dark(box(5cm, 14cm, 14cm) |> bevel(1cm, 2) |> move(38.5cm, hip, 0m)) |> mirror("x")
+# brace pin and ram pin, each on its own beam
+show steel(across(1.6cm, 84cm, 40cm, -42cm) + (across(1.6cm, 28cm, 12cm, 80cm) |> move(28cm, 0m, 0m)))
+show dark(box(5cm, 10cm, 10cm) |> bevel(1cm, 2) |> move(42cm, 40cm, -42cm)) |> mirror("x")
+show dark(box(5cm, 10cm, 10cm) |> bevel(1cm, 2) |> move(42cm, 12cm, 80cm))
+show blue(box(5cm, 6cm, 90cm) |> bevel(6mm, 2) |> move(42cm, 40cm, -45cm)) |> mirror("x")
+# door hinge rods, held by small tabs on the skin
+fn tab(z) = box(3cm, 1.2cm, 4cm) |> move(38.8cm, -7cm, z)
+show steel((cylinder(6mm, 2.1m, 16) |> rotate_x(90deg) |> move(37.5cm, -7cm, -1.74m)) + tab(25cm) + tab(-70cm) + tab(-1.65m)) |> mirror("x")
+
+# ---- doors, drawn hanging open ----
+fn door() = white(box(2cm, 36cm, 2.1m) |> bevel(3mm, 1) |> move(37.5cm, -25.5cm, -69cm))
+  + dark(for i in 0..3: box(1.4cm, 28cm, 5cm) |> move(35.9cm, -25.5cm, 15cm - i*84cm))
+part door_l at (37.5cm, -7cm, 0m) on body hinge z -90deg..0deg within 2.2cm = door()
+part door_r at (-37.5cm, -7cm, 0m) on body hinge z 0deg..90deg within 2.2cm = door() |> scale(-1, 1, 1)
+drive door_r = 0deg - door_l
+
+# ---- leg ----
+let tube = lathe(48, 3.6cm,-50cm, 5.2cm,-50cm, 5.2cm,-46cm, 4.8cm,-45cm, 4.8cm,20cm, 0m,20cm, 0m,12cm, 3.6cm,12cm, 3.6cm,-50cm)
+part leg at (0m, hip, 0m) on body hinge x 0deg..92deg within 6cm = white(tube)
+  + dark(across(4.4cm, 74cm, hip, 0m) + across(7cm, 14cm, hip, 0m))
+  + white((box(9cm, 6cm, 7cm) |> bevel(8mm, 2) |> move(0m, -25cm, -8cm)) + (box(12cm, 5cm, 5cm) |> bevel(6mm, 2) |> move(8cm, 10cm, 5cm)) + (box(3cm, 5cm, 11cm) |> bevel(6mm, 2) |> move(12cm, 10cm, 8cm)))
+  + white(box(3cm, 5cm, 6cm) |> bevel(6mm, 2) |> move(0m, -40cm, 7.6cm))
+  + steel(across(1.4cm, 13cm, -25cm, -9cm) + (across(1.6cm, 10cm, 10cm, 12cm) |> move(15cm, 0m, 0m)) + across(1cm, 9cm, -40cm, 9cm))
+
+# ---- shock strut, wheels and torque links ----
+part strut at (0m, axle, 0m) on leg slide y 0cm..12cm = chrome(cylinder(3.5cm, 90cm, 48) |> move(0m, -1m, 0m))
+  + dark((box(9cm, 11cm, 10cm) |> bevel(1.5cm, 3) |> move(0m, axle, 0m)) + across(3cm, 40cm, axle, 0m) + (box(3cm, 5cm, 8cm) |> bevel(6mm, 2) |> move(0m, -90cm, 6cm)))
+  + steel(across(1cm, 9cm, -90cm, 9cm))
+let tire = rubber(lathe(64, 14cm,-5cm, 20cm,-6.5cm, 23cm,-5.5cm, 24cm,-3cm, 24cm,3cm, 23cm,5.5cm, 20cm,6.5cm, 14cm,5cm, 14cm,-5cm))
+let rim = steel(lathe(48, 3.1cm,-4cm, 6cm,-4cm, 7cm,-1cm, 12cm,-1cm, 14.3cm,-5cm, 14.3cm,5cm, 12cm,3cm, 7cm,2cm, 6cm,5cm, 3.1cm,5cm, 3.1cm,-4cm)
+  - (for i in 0..8: cylinder(1.4cm, 20cm, 16) |> move(9.5cm, -10cm, 0m) |> rotate_y(i*45deg)))
+part wheels at (0m, axle, 0m) on strut spin x = ((tire + rim) |> rotate_z(-90deg) |> move(14cm, axle, 0m)) |> mirror("x")
+let knee = 25cm         # how far the torque link knee stands forward
+fn link(w, y1, z1, y2, z2) = tube(1.1cm, 0cm + 2cm, w, y1, z1, w, y2, z2)
+part link_up at (0m, -40cm, 9cm) on leg hinge x within 2.4cm = dark(link(3cm, -40cm, 9cm, -65cm, knee)) |> mirror("x")
+part link_low at (0m, -90cm, 9cm) on strut hinge x within 2.4cm = (dark(link(5.4cm, -90cm, 9cm, -65cm, knee)) |> mirror("x"))
+  + steel(across(8mm, 13cm, -65cm, knee))
+pin link_up link_low at (0m, -65cm, knee) within 2.4cm
+
+# ---- folding brace: two links that meet at a knee and fold upward ----
+part brace_up at (0m, 40cm, -42cm) on body hinge x within 3.4cm = yellow(tube(1.8cm, 3cm, 0m, 40cm, -42cm, 0m, 2.7cm, -35cm))
+  + dark(across(3cm, 5cm, 40cm, -42cm) + across(2.8cm, 3.6cm, 2.7cm, -35cm))
+part brace_low at (0m, -25cm, -9cm) on leg hinge x within 5cm = (yellow(tube(1.3cm, 3cm, 5.4cm, -25cm, -9cm, 5.4cm, 2.7cm, -35cm)) |> mirror("x"))
+  + steel(across(1.2cm, 14cm, 2.7cm, -35cm))
+pin brace_up brace_low at (0m, 2.7cm, -35cm) within 3.4cm
+
+# ---- ram: pushes the leg back and up ----
+part ram_tube at (18cm, 12cm, 80cm) on body hinge x = dark(across(3.4cm, 4cm, 12cm, 80cm) |> move(18cm, 0m, 0m))
+  + yellow(lathe(40, 1.6cm,2cm, 3.6cm,2cm, 3.6cm,57cm, 1.9cm,57cm, 1.9cm,54cm, 2.8cm,54cm, 2.8cm,6cm, 1.6cm,6cm, 1.6cm,2cm) |> along(18cm, 12cm, 80cm, 18cm, 10cm, 12cm))
+part ram_rod at (18cm, 10cm, 12cm) on leg hinge x = dark(across(3cm, 3.6cm, 10cm, 12cm) |> move(18cm, 0m, 0m))
+  + chrome((cylinder(1.8cm, 58cm, 32) + (cylinder(2.7cm, 3cm, 32) |> move(0m, 55cm, 0m))) |> along(18cm, 10cm, 12cm, 18cm, 12cm, 80cm))
+ram ram_tube ram_rod 66cm..100cm within 4.5cm
+
+socket tow at (0m, axle, 9cm) on strut facing z
+
+clip retract(6s) {
+  leg     0s: 0deg, 3.6s: 90deg smooth
+  door_l  0s: 0deg, 3.8s: 0deg, 5.6s: -90deg smooth
+}
+clip touchdown(1.6s) {
+  strut   0s: 0cm, 0.25s: 11cm out, 0.7s: 5cm smooth, 1.1s: 8cm smooth, 1.6s: 7cm smooth
+  wheels  0s: 0deg, 0.2s: 180deg in, 1.6s: 3600deg
+}

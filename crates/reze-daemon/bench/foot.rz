@@ -1,0 +1,9 @@
+# Machine foot. Change shift, then change finish, keeping the shift.
+let shift = 0mm
+let finish = "#d66522"
+show box(300mm,18mm,180mm) |> bevel(3mm,3) |> move(y:9mm) |> paint("#576575",0.47,0.8)
+show box(190mm,45mm,148mm) |> bevel(6mm,4) |> move(y:40.5mm) |> paint(finish,0.38,0.1)
+let washer = cylinder(16mm,3mm,32)
+let head = cylinder(11mm,10mm,6) |> move(y:3mm)
+show for i in 0..2: for j in 0..2: (washer + head) |> move(-123mm + i*246mm + i*j*shift,18mm,-60mm + j*120mm) |> paint("#b0b6bd",0.32,1)
+show import("pad.glb")

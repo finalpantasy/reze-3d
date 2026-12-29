@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "reze-info-rows"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "reze-info-rows"
+path = "rows.rs"
+
+[dependencies]
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }

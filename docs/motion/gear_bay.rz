@@ -1,0 +1,119 @@
+# Airliner main landing gear in its bay: four-wheel truck, shock strut, torque links, tilt ram,
+# folding side stay, retraction ram, a belly door on two rams and a leg door pulled by a link rod.
+# Drawn in flight with the gear down and the belly door shut. Nose is +z, the leg folds inboard (-x).
+fn white(m) = m |> paint("#d9dddd", 0.35, 0.1)
+fn steel(m) = m |> paint("#a9b0b6", 0.3, 0.9)
+fn chrome(m) = m |> paint("#eef0f2", 0.08, 1)
+fn dark(m) = m |> paint("#2a2d31", 0.5, 0.5)
+fn primer(m) = m |> paint("#7f9463", 0.55, 0.05)
+fn skin(m) = m |> lacquer("#e9ebec", 0.25)
+fn red(m) = m |> lacquer("#a3201d", 0.3)
+fn rubber(m) = m |> paint("#1b1b1c", 0.85)
+# round bars: across (along x) and fore-aft (along z), and a box with softened edges by its middle
+fn across(r, w, y, z) = cylinder(r, w, 40) |> move(0m, 0m - w/2, 0m) |> rotate_z(-90deg) |> move(0m, y, z)
+fn bar(r, w, x, y, z) = cylinder(r, w, 40) |> move(0m, 0m - w/2, 0m) |> rotate_x(90deg) |> move(x, y, z)
+fn block(w, h, d, x, y, z) = box(w, h, d) |> bevel(8mm, 2) |> move(x, y, z)
+fn both(m) = m + (m |> scale(1, 1, -1))
+
+let belly = -95cm       # height of the skin; the leg hinge is at 0
+let axle = -3m
+
+# ---- bay: skin with its cut-out, keel, roof beams, bulkheads, ribs ----
+let cut = (box(3.09m, 20cm, 3m) |> move(-2.295m, belly, 0m)) + (box(1.4m, 20cm, 1.06m) |> move(-20cm, belly, 0m))
+show skin((box(5.6m, 2.5cm, 3.9m) |> move(-1.6m, belly, 0m)) - cut)
+show primer(both(for i in 0..5: block(8cm, 2.3m, 8cm, -4.1m + i*1.25m, 21cm, 1.84m)) + both(block(5.2m, 10cm, 8cm, -1.6m, 1.4m, 1.84m)) + both(block(5.2m, 8cm, 8cm, -1.6m, -90cm, 1.84m)))
+show primer(for i in 0..6: block(5.1m, 14cm, 7cm, -1.6m, 1.42m, -1.5m + i*60cm))
+fn hole(z, y, r) = cylinder(r, 40cm, 40) |> rotate_z(-90deg) |> move(-4.3m, y, z)
+show primer(((box(3cm, 2.26m, 3.7m) |> move(-4.1m, 20cm, 0m)) - (for i in 0..5: hole(-1.4m + i*70cm, 90cm, 20cm) + hole(-1.4m + i*70cm, -45cm, 20cm)))
+  + (for i in 0..6: block(8cm, 2.26m, 4cm, -4.08m, 20cm, -1.75m + i*70cm)) + block(16cm, 10cm, 3.7m, -4.08m, 25cm, 0m))
+show primer(((box(4.96m, 2.3m, 2cm) |> move(-1.6m, 21cm, -1.87m)) - (for i in 0..4: cylinder(38cm, 40cm, 48) |> rotate_x(90deg) |> move(-3.475m + i*1.25m, 25cm, -2.1m))))
+# ribs that hold the leg hinge
+show primer(both(block(30cm, 2.32m, 7cm, 0m, 23cm, 1.02m)) + both(block(1.0m, 10cm, 7cm, 40cm, 0m, 1.02m)) + both(block(8cm, 2.3m, 1.9m, 86cm, 21cm, 1.0m) - (block(20cm, 1.7m, 1.3m, 86cm, 25cm, 1.0m))))
+show dark(both(bar(17cm, 9cm, 0m, 0m, 1.02m)))
+# hangers and pins for the side stay, the retraction ram and the two door rams
+show primer(both(block(24cm, 1.18m, 4cm, -95cm, 81cm, 22cm)) + block(18cm, 52cm, 3cm, -1.7m, 1.12m, 41cm) + block(18cm, 52cm, 3cm, -1.7m, 1.12m, 59cm)
+  + both(block(44cm, 16cm, 3cm, -3.86m, 60cm, 1.32m) + block(44cm, 16cm, 3cm, -3.86m, 60cm, 1.48m)))
+show steel(bar(3cm, 50cm, -95cm, 30cm, 0m) + bar(2.8cm, 24cm, -1.7m, 95cm, 50cm) + both(bar(2cm, 20cm, -3.72m, 60cm, 1.4m)))
+# hinge rods of the doors, their ends let into the skin
+show steel(bar(1.2cm, 3.1m, -3.8m, belly, 0m) + bar(1.2cm, 1.2m, 45cm, belly, 0m))
+
+# ---- leg: cylinder, hinge tube, two braces, horn for the ram, lugs ----
+part leg at (0m, 0m, 0m) on body hinge -z 0deg..92deg within 13cm = white(lathe(64, 12.2cm,-1.75m, 19cm,-1.75m, 19cm,-1.62m, 17cm,-1.6m, 17cm,12cm, 0m,12cm, 0m,-14cm, 12.2cm,-14cm, 12.2cm,-1.75m)
+  + bar(11cm, 2.08m, 0m, 0m, 0m) + both(cylinder(6cm, 1.49m, 32) |> along(0m, -1.4m, 19cm, 0m, -4cm, 80cm)) + both(bar(14cm, 14cm, 0m, 0m, 80cm)))
+  + white(block(14cm, 56cm, 3cm, 0m, 25cm, 44cm) + block(14cm, 56cm, 3cm, 0m, 25cm, 56cm) + block(17cm, 14cm, 14cm, -21.5cm, -1.15m, 0m)
+  + both(block(20cm, 10cm, 3cm, 23cm, -62cm, 4.7cm)) + block(8cm, 10cm, 14cm, 0m, -1.66m, -21cm))
+  + steel(bar(2.8cm, 18cm, 0m, 48cm, 50cm) + bar(3cm, 32cm, -24cm, -1.15m, 0m) + bar(1.6cm, 14cm, 28cm, -62cm, 0m) + across(1.5cm, 20cm, -1.66m, -24cm))
+
+# ---- shock strut with the fork that carries the truck ----
+part strut at (0m, axle, 0m) on leg slide y 0cm..42cm = chrome(cylinder(12cm, 2.1m, 64) |> move(0m, -2.7m, 0m))
+  + white((cylinder(15cm, 53cm, 48) |> bevel(1cm, 2) |> move(0m, -2.78m, 0m)) + block(42cm, 12cm, 28cm, 0m, -2.72m, 0m)
+  + block(5cm, 44cm, 26cm, 17cm, -2.9m, 0m) + block(5cm, 44cm, 26cm, -17cm, -2.9m, 0m) + block(8cm, 10cm, 16cm, 0m, -2.62m, -20cm)
+  + block(3cm, 10cm, 14cm, 7.7cm, -2.3m, 17cm) + block(3cm, 10cm, 14cm, -7.7cm, -2.3m, 17cm))
+  + steel(across(1.5cm, 30cm, -2.62m, -24cm) + across(1.6cm, 20cm, -2.3m, 20cm))
+fn pair(x, r, y1, z1, y2, z2) = (cylinder(r, 63.8cm, 24) |> along(x, y1, z1, x, y2, z2)) |> mirror("x")
+part link_up at (0m, -1.66m, -24cm) on leg hinge x within 3cm = dark(pair(6.8cm, 2.2cm, -1.66m, -24cm, -2.14m, -66cm) + (across(2.6cm, 4.4cm, -1.66m, -24cm) |> move(6.8cm, 0m, 0m) |> mirror("x")) + across(2.8cm, 18cm, -2.14m, -66cm))
+part link_low at (0m, -2.62m, -24cm) on strut hinge x within 3cm = dark(pair(12cm, 2.2cm, -2.62m, -24cm, -2.14m, -66cm) + (across(2.6cm, 4.4cm, -2.62m, -24cm) |> move(12cm, 0m, 0m) |> mirror("x")) + (across(2.6cm, 4.4cm, -2.14m, -66cm) |> move(12cm, 0m, 0m) |> mirror("x")))
+  + steel(across(1.5cm, 30cm, -2.14m, -66cm))
+pin link_up link_low at (0m, -2.14m, -66cm) within 3cm
+
+# ---- truck, tilt ram, wheels ----
+part truck at (0m, axle, 0m) on strut hinge x -15deg..15deg within 7cm = white(block(24cm, 26cm, 1.5m, 0m, axle, 0m) + block(3cm, 14cm, 9cm, 4.6cm, -2.84m, 50cm) + block(3cm, 14cm, 9cm, -4.6cm, -2.84m, 50cm))
+  + steel(across(6cm, 44cm, axle, 0m) + both(across(7cm, 1.5m, axle, 72cm)) + across(1.4cm, 14cm, -2.8m, 50cm) + both((across(10cm, 2cm, axle, 72cm) |> move(75cm, 0m, 0m)) |> mirror("x")))
+  + dark(both(across(19cm, 68cm, axle, 72cm)))
+part tilt_tube at (0m, -2.3m, 20cm) on strut hinge x = dark(across(3.6cm, 12cm, -2.3m, 20cm)) + red(lathe(40, 2.3cm,2cm, 4.2cm,2cm, 4.2cm,36cm, 2.3cm,36cm, 2.3cm,2cm) |> along(0m, -2.3m, 20cm, 0m, -2.8m, 50cm))
+part tilt_rod at (0m, -2.8m, 50cm) on truck hinge x = dark(across(3.2cm, 5.8cm, -2.8m, 50cm)) + chrome(cylinder(2.2cm, 40cm, 32) |> along(0m, -2.8m, 50cm, 0m, -2.3m, 20cm))
+ram tilt_tube tilt_rod 45cm..71cm within 4.5cm
+let tire = rubber(lathe(96, 29cm,-14cm, 36cm,-17cm, 44cm,-18cm, 50cm,-16cm, 52.6cm,-12cm, 53cm,-8cm, 52cm,-7.4cm, 52cm,-6.6cm, 53cm,-6cm, 53cm,-1cm, 52cm,-0.4cm, 52cm,0.4cm, 53cm,1cm, 53cm,6cm, 52cm,6.6cm, 52cm,7.4cm, 53cm,8cm, 52.6cm,12cm, 50cm,16cm, 44cm,18cm, 36cm,17cm, 29cm,14cm, 29cm,-14cm))
+let rim = steel(lathe(64, 7.1cm,-16cm, 12cm,-16cm, 14cm,-4cm, 25cm,-2cm, 27cm,-15cm, 30cm,-15cm, 30cm,15cm, 27cm,15cm, 25cm,3cm, 14cm,4cm, 12cm,16cm, 7.1cm,16cm, 7.1cm,-16cm)
+  - (for i in 0..10: cylinder(2.6cm, 20cm, 20) |> move(19.5cm, -10cm, 0m) |> rotate_y(i*36deg)))
+let wheels = ((tire + rim) |> rotate_z(-90deg) |> move(55cm, axle, 0m)) |> mirror("x")
+part wheels_front at (0m, axle, 72cm) on truck spin x = wheels |> move(0m, 0m, 72cm)
+part wheels_rear at (0m, axle, -72cm) on truck spin x = wheels |> move(0m, 0m, -72cm)
+
+# ---- side stay: two links, nearly straight when down, folded up into the roof when stowed ----
+part stay_up at (-95cm, 30cm, 0m) on body hinge z within 7cm = white((cylinder(5cm, 81cm, 32) |> along(-95cm, 30cm, 0m, -64.9cm, -45.1cm, 0m)) + bar(6cm, 36cm, -95cm, 30cm, 0m) + bar(6cm, 14cm, -64.9cm, -45.1cm, 0m))
+part stay_low at (-24cm, -1.15m, 0m) on leg hinge z within 7cm = white(both((cylinder(2.6cm, 81cm, 32) |> along(-24cm, -1.15m, 0m, -64.9cm, -45.1cm, 0m) |> move(0m, 0m, 10.5cm)) + bar(5.5cm, 5cm, -24cm, -1.15m, 10.5cm) + bar(5.5cm, 5cm, -64.9cm, -45.1cm, 10.5cm)))
+  + steel(bar(3cm, 27cm, -64.9cm, -45.1cm, 0m))
+pin stay_up stay_low at (-64.9cm, -45.1cm, 0m) within 7cm
+
+# ---- retraction ram ----
+part ram_tube at (-1.7m, 95cm, 50cm) on body hinge z = dark(bar(5.5cm, 14cm, -1.7m, 95cm, 50cm)) + red(lathe(48, 3.6cm,3cm, 7cm,3cm, 7cm,1.5m, 3.6cm,1.5m, 3.6cm,3cm) |> along(-1.7m, 95cm, 50cm, 0m, 48cm, 50cm))
+part ram_rod at (0m, 48cm, 50cm) on leg hinge z = dark(bar(5cm, 8cm, 0m, 48cm, 50cm)) + chrome(cylinder(3.5cm, 1.68m, 40) |> along(0m, 48cm, 50cm, -1.7m, 95cm, 50cm))
+ram ram_tube ram_rod 1.75m..2.45m within 7cm
+
+# ---- belly door on two rams ----
+part belly_door at (-3.8m, belly, 0m) on body hinge -z 0deg..85deg within 3cm = skin(box(2.99m, 2.5cm, 2.96m) |> move(-2.275m, belly, 0m))
+  + primer((for i in 0..5: block(2.8m, 8cm, 4cm, -2.26m, -90.5cm, -1.1m + i*55cm)) + (for i in 0..3: block(4cm, 6cm, 2.8m, -3.4m + i*1.2m, -91.5cm, 0m)) + (for i in 0..6: block(8cm, 2cm, 9cm, -3.775m, belly, -1.35m + i*54cm)))
+  + dark(both(block(12cm, 13cm, 3cm, -3.1m, -88cm, 1.355m) + block(12cm, 13cm, 3cm, -3.1m, -88cm, 1.445m))) + steel(both(bar(1.8cm, 14cm, -3.1m, -85cm, 1.4m)))
+fn door_tube(z) = dark(bar(3.8cm, 12cm, -3.72m, 60cm, z)) + red(lathe(40, 2.3cm,2cm, 4.4cm,2cm, 4.4cm,1.35m, 2.3cm,1.35m, 2.3cm,2cm) |> along(-3.72m, 60cm, z, -3.1m, -85cm, z))
+fn door_rod(z) = dark(bar(3.2cm, 5.6cm, -3.1m, -85cm, z)) + chrome(cylinder(2.2cm, 1.5m, 32) |> along(-3.1m, -85cm, z, -3.72m, 60cm, z))
+part door_tube_f at (-3.72m, 60cm, 1.4m) on body hinge z = door_tube(1.4m)
+part door_rod_f at (-3.1m, -85cm, 1.4m) on belly_door hinge z = door_rod(1.4m)
+part door_tube_r at (-3.72m, 60cm, -1.4m) on body hinge z = door_tube(-1.4m)
+part door_rod_r at (-3.1m, -85cm, -1.4m) on belly_door hinge z = door_rod(-1.4m)
+ram door_tube_f door_rod_f 1.55m..2.35m within 5cm
+ram door_tube_r door_rod_r 1.55m..2.35m within 5cm
+
+# ---- leg door: a link rod pulls it shut behind the leg, exactly a quarter turn ----
+part leg_door at (45cm, belly, 0m) on body hinge -z -8deg..92deg within 3cm = skin(box(2.5cm, 1.15m, 1.03m) |> move(45cm, -1.555m, 0m))
+  + primer(both(block(6cm, 1.08m, 4cm, 41.5cm, -1.56m, 36cm)) + block(6cm, 4cm, 90cm, 41.5cm, -2.05m, 0m) + (for i in 0..3: block(2cm, 7cm, 9cm, 45cm, -97cm, -42cm + i*42cm)))
+  + dark(both(block(12cm, 10cm, 3cm, 39cm, -1.43786m, 4.7cm))) + steel(bar(1.6cm, 13cm, 36cm, -1.43786m, 0m))
+part door_link at (28cm, -62cm, 0m) on leg hinge z within 4cm = dark((cylinder(1.8cm, 82.1cm, 24) |> along(28cm, -62cm, 0m, 36cm, -1.43786m, 0m)) + bar(3.2cm, 5.6cm, 28cm, -62cm, 0m) + bar(3.2cm, 5.6cm, 36cm, -1.43786m, 0m))
+pin door_link leg_door at (36cm, -1.43786m, 0m) within 4cm
+
+clip retract(9s) {
+  belly_door  0s: 0deg, 2s: 80deg smooth, 6.6s: 80deg, 8.8s: 0deg smooth
+  truck       0s: -12deg, 1.8s: 0deg smooth
+  leg         0s: 0deg, 2s: 0deg, 6.6s: 90deg smooth
+}
+clip extend(9s) {
+  belly_door  0s: 0deg, 2s: 80deg smooth, 6.6s: 80deg, 8.8s: 0deg smooth
+  leg         0s: 90deg, 2s: 90deg, 6.6s: 0deg smooth
+  truck       0s: 0deg, 6.8s: 0deg, 8.6s: -12deg smooth
+}
+clip touchdown(2.5s) {
+  truck         0s: -12deg, 0.35s: 0deg in, 0.5s: 1deg smooth, 0.8s: 0deg smooth
+  strut         0s: 0cm, 0.1s: 0cm, 0.6s: 36cm out, 1.2s: 24cm smooth, 1.7s: 30cm smooth, 2.5s: 28cm smooth
+  wheels_rear   0s: 0deg, 0.2s: 2turn in, 2.5s: 40turn
+  wheels_front  0s: 0deg, 0.3s: 0deg, 0.5s: 2turn in, 2.5s: 36turn
+}

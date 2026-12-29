@@ -1,0 +1,4 @@
+# The linker that ships with Rust. Linking reze.exe alone: 4.9 s against 29 s with
+# link.exe (docs/buildspeed.md). Delete these lines to go back.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld.exe"

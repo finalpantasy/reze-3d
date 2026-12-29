@@ -1,0 +1,29 @@
+# A clearance test rig. Meters, Y up, nose +Z. Change wheelbase with --set.
+# All axle centers, spin pivots and splash guards follow their mounting station.
+let wheelbase = 2.60m
+let front_z = 1.30m
+let rear_z = front_z - wheelbase
+let guard_gap = 40mm
+let radius = 32cm
+let guard_z = rear_z - radius - guard_gap - 1cm
+
+fn steel(m) = m |> paint("#526172", 0.48)
+fn axle(z) = steel(cylinder(4cm,1.52m,32) |> rotate_z(-90deg) |> move(-76cm,32cm,z))
+let tire = cylinder(radius,16cm,48) |> rotate_z(-90deg) |> move(-8cm,0m,0m) |> paint("#23272c", 0.75)
+let flaps = (box(20cm,30cm,2cm) |> move(84cm,31cm,guard_z) |> mirror("x")) |> paint("#344049", 0.7)
+let bar = steel(box(1.86m,4cm,2cm) |> move(0m,44cm,guard_z))
+part chassis = steel(box(92cm,12cm,4.2m) |> move(0m,42cm,0m))
+part cab = box(90cm,70cm,1m) |> move(0m,83cm,front_z) |> paint("#008282", 0.26)
+part front_axle = axle(front_z)
+part rear_axle = axle(rear_z)
+part rear_guard = bar + flaps
+part front_left at (84cm,32cm,front_z) on front_axle spin x within 9cm = tire |> move(84cm,32cm,front_z)
+part front_right at (-84cm,32cm,front_z) on front_axle spin x within 9cm = tire |> move(-84cm,32cm,front_z)
+part rear_left at (84cm,32cm,rear_z) on rear_axle spin x within 9cm = tire |> move(84cm,32cm,rear_z)
+part rear_right at (-84cm,32cm,rear_z) on rear_axle spin x within 9cm = tire |> move(-84cm,32cm,rear_z)
+clip drive(2s) loop {
+  front_left spin 1turn
+  front_right spin 1turn
+  rear_left spin 1turn
+  rear_right spin 1turn
+}

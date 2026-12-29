@@ -1,0 +1,9 @@
+[package]
+name = "reze-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rapier3d = { version = "0.36", features = ["enhanced-determinism"] }
+serde_json.workspace = true

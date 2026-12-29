@@ -1,0 +1,57 @@
+use "house"
+use "pipes"
+use "machine"
+use "vehicle"
+show box(6m, 2.4m, 5cm) |> move(0m, 1.2m, -30cm) |> paint("#777777", 0.8)
+let p1 = [-2.6m, 1m, -26.9cm]
+show leaf_hinge(only: "fixed") |> move(p1)
+part h1 at p1 on body hinge -y 0deg..150deg within 1cm = leaf_hinge(only: "moving") |> move(p1)
+let p2 = [-2.3m, 1m, -26.72cm]
+show strap_hinge(only: "fixed") |> move(p2)
+part h2 at p2 on body hinge -y 0deg..150deg within 1.2cm = strap_hinge(only: "moving") |> move(p2)
+let p3 = [-1.7m, 1m, -26.6cm]
+show toggle_latch(only: "fixed") |> move(p3)
+part h3 at p3 on body hinge -x 0deg..120deg within 9mm = toggle_latch(only: "moving") |> move(p3)
+let p4 = [-1.5m, 1m, -27.5cm]
+show slide_latch(only: "fixed", out: 1) |> move(p4)
+part hook at p3 + toggle_latch_pin() on h3 hinge x = toggle_latch(only: "hook") |> move(p3 + toggle_latch_pin())
+drive hook = h3
+part h4 at p4 on body slide -x 0mm..35mm = slide_latch(only: "moving", out: 1) |> move(p4)
+let p5 = [-1m, 1m, -25.1cm]
+show paddle_handle(only: "fixed") |> move(p5)
+part h5 at p5 on body hinge -x 0deg..35deg within 4mm = paddle_handle(only: "moving") |> move(p5)
+let p6 = [-60cm, 1m, 0m]
+show gate_valve(only: "fixed") |> move(p6)
+part h6 at p6 on body spin y within 3cm = gate_valve(only: "moving") |> move(p6)
+let p7 = [0m, 1m, -27.5cm]
+show side_buffer(only: "fixed") |> move(p7)
+part h7 at p7 on body slide -z 0mm..105mm = side_buffer(only: "moving") |> move(p7)
+let p8 = [60cm, 1m, -25cm]
+show wiper_arm(only: "fixed") |> move(p8)
+part h8 at p8 on body hinge z -60deg..60deg within 1.6cm = wiper_arm(only: "moving") |> move(p8)
+let p9 = [1.4m, 1m, -20cm]
+show port_light(only: "fixed") |> move(p9)
+part h9 at p9 on body hinge -y 0deg..120deg within 1.2cm = port_light(only: "moving") |> move(p9)
+let q1 = [2m, 1m, -27.48cm]
+show dial_gauge(only: "fixed") |> move(q1)
+part needle at q1 on body hinge -z 0deg..270deg within 5mm = dial_gauge(value: 0, only: "moving") |> move(q1)
+let q2 = [-1m, 0m, 2m]
+show sash_window(only: "fixed") |> move(q2)
+part sash at q2 on body slide y 0m..60cm = sash_window(only: "moving") |> move(q2)
+let q3 = [1m, 0m, 2m]
+show panel_door(only: "fixed") |> move(q3)
+part leaf at q3 + panel_door_pin() on body hinge -y 0deg..110deg within 1.4cm = panel_door(only: "moving") |> move(q3)
+clip go(2s) {
+ h1 0deg -> 150deg
+ h2 0deg -> 150deg
+ h3 0deg -> 120deg
+ h4 0mm -> 35mm
+ h5 0deg -> 35deg
+ h6 spin 1turn
+ h7 0mm -> 105mm
+ h8 -60deg -> 60deg
+ h9 0deg -> 120deg
+ needle 0deg -> 270deg
+ sash 0m -> 60cm
+ leaf 0deg -> 110deg
+}

@@ -1,0 +1,6 @@
+# A curved handrail: along() sets posts on a curve, bend_along() bends the rail over the same points.
+let post = cylinder(2.5cm, 92cm, 24)
+let posts = post |> along(7, -2m,0m,0m, -1m,0m,60cm, 0m,0m,0m, 1m,0m,-60cm, 2m,0m,0m)
+# drawn from z = 0 forward, then laid on the curve
+let rail = tube(3.5cm, 4cm, 0m,0m,0m, 0m,0m,4.75m) |> bend_along(-2m,94cm,0m, -1m,94cm,60cm, 0m,94cm,0m, 1m,94cm,-60cm, 2m,94cm,0m)
+show (posts |> paint("#2b2d30", 0.5, 0.7)) + (rail |> paint("#7a5636", 0.5))

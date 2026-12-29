@@ -1,0 +1,39 @@
+# A trout-like fish, 45 cm long, nose at +z.
+let R = 20cm
+fn thick(z) = (0.95 + 0.35*z/R - 0.35*z*z/(R*R))
+warp fish() = [x*0.14*thick(z), y*0.235*thick(z), z]
+warp gulp(a) = [x*(1 + a*(1 + z/R)*(1 + z/R)*(1 + z/R)), y, z]
+let olive = "#5d6236"
+let body = sphere(R, 72) |> rotate_x(90deg) |> fish()
+let top = common(body, box(20cm, 20cm, 50cm) |> move(0cm, 10.3cm, 0cm)) |> lacquer(olive, 0.4)
+let belly = common(body, box(20cm, 20cm, 50cm) |> move(0cm, 0cm - 9.7cm, 0cm)) |> lacquer("#c9c3ad", 0.3)
+# fins are drawn in side view: x = -z, y = y
+fn fin(s, c) = s |> rotate_y(90deg) |> paint(c, 0.5)
+let caudal = prism(3mm, 1mm, 15cm,1.2cm,5mm, 19cm,3cm,1cm, 25cm,6.5cm,6mm, 23.2cm,0cm,2cm, 25cm,-6.5cm,6mm, 19cm,-3cm,1cm, 15cm,-1.2cm,5mm)
+let dorsal = prism(3mm, 1mm, -3cm,3cm,5mm, -1.5cm,8.4cm,8mm, 5.5cm,6.2cm,6mm, 5cm,2.6cm,5mm)
+let adipose = prism(3mm, 1mm, 9.5cm,1.6cm,3mm, 12cm,4cm,5mm, 13cm,3.6cm,3mm, 12cm,1cm,3mm)
+let anal = prism(3mm, 1mm, 7.5cm,-1.6cm,3mm, 9.5cm,-5.6cm,6mm, 12cm,-4.4cm,5mm, 11.5cm,-0.8cm,3mm)
+let side = prism(3mm, 1mm, 0cm,-0.9cm,4mm, 6cm,-2.2cm,1cm, 6.6cm,-0.6cm,6mm, 0cm,0.9cm,4mm)
+let paired = (side |> rotate_y(50deg) |> move(1.8cm, -2cm, 10cm)) + (side |> scale(0.75) |> rotate_y(60deg) |> move(1.2cm, -3.6cm, -1cm))
+let eye = (sphere(8.5mm, 24) |> scale(0.3, 1, 1) |> paint("#c7b25a", 0.2)) + (sphere(5mm, 24) |> scale(0.3, 1, 1) |> move(1.4mm, 0mm, 0mm) |> lacquer("#0a0a0a", 0.1))
+fn high(z) = 4.7cm*thick(z)*sqrt(1 - z*z/(R*R))
+fn spot(i) = {
+  let z = -13cm + 25cm*rand(i)
+  let v = 0.15 + 0.7*rand(i + 100)
+  sphere(2.6mm + 1.6mm*rand(i + 200), 10) |> scale(0.09, 1, 1) |> rotate_z(0deg + 60deg*v) |> move(high(z)*0.596*sqrt(1 - v*v), high(z)*v, z)
+}
+let spots = for i in 0..70: spot(i)
+show top + belly + fin(caudal + dorsal + adipose + anal, "#6b5b36") + ((paired |> paint("#a86f3c", 0.5)) + (eye |> move(1.95cm, 0.9cm, 15.2cm)) + (spots |> paint("#23241a", 0.5)) |> mirror("x"))
+
+skeleton trout on body {
+  chain spine 9 = [0cm, 0cm, 18cm] [0cm, 0cm, -17cm]
+  chain tail 3 on spine = [0cm, 0cm, -17cm] [0cm, 0cm, -23cm]
+  chain dorsal 2 on spine = [0cm, 3.5cm, 0cm] [0cm, 7cm, -3cm]
+  bone anal on spine = [0cm, -1.5cm, -9.5cm] [0cm, -4.5cm, -10.5cm]
+  both chain pec 2 on spine = [2cm, -2cm, 9.5cm] [5.6cm, -3cm, 6.2cm]
+  both bone pelvic on spine = [1.2cm, -3.6cm, -1.4cm] [3.4cm, -4.6cm, -3.2cm]
+}
+morph gulp = gulp(0.05)
+clip swim 1s = swim(spine) + flap(pec, swing: 10deg, twist: 14deg) + key(gulp)
+clip dart 0.5s = swim(spine, swing: 5.5cm, waves: 1.1, follow: 24deg) + flap(pec, swing: 4deg, rest: -20deg)
+clip drift 3s = 0.35*swim(spine) + flap(pec, swing: 16deg, twist: 20deg, times: 2) + key(gulp, times: 2)

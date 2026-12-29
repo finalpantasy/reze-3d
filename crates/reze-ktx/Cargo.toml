@@ -1,0 +1,18 @@
+[package]
+name = "reze-ktx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-types.workspace = true
+reze-tex.workspace = true
+sha2.workspace = true
+png.workspace = true
+rayon.workspace = true
+ctt = { version = "0.5.0", default-features = false, features = ["encoder-intel", "encoder-bc7enc", "ispc-prebuilt", "rayon"] }
+ktx2 = "0.5.0"
+bcdec_rs = "0.2.1"
+zstd = "0.13.6"
+flate2 = "1.1.11"
+basis-universal = "0.3.1"

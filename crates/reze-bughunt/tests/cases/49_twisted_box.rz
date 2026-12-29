@@ -1,0 +1,2 @@
+# triangles cross [formula_warp<box]
+show box(0.6m, 1.24021m, 0.3m) |> twist(48deg/1m)

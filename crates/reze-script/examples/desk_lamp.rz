@@ -1,0 +1,9 @@
+# Desk lamp with a bent arm, a cone shade and a glowing bulb. light furniture
+let green = "#2f6b55"
+let base = lathe(48, 0m,0m, 9cm,0m, 9cm,1.5cm, 7cm,3cm, 0m,3.5cm)
+let arm = tube(8mm, 3cm, 0m,3cm,0m, 0m,30cm,-7cm, 0m,42cm,10cm)
+let shade = lathe(40, 2.5cm,4cm, 7.5cm,-6cm, 7cm,-6cm, 2cm,3.4cm, 2.5cm,4cm)
+let bulb = sphere(3cm, 24) |> move(0m, -3cm, 0m)
+let neck = sphere(1.6cm, 16)
+let head = (shade |> lacquer(green)) + (bulb |> glow("#ffd9a0", 2)) + (neck |> paint("#c0c4c8", 0.3, 1))
+show ((base + arm) |> lacquer(green)) + (head |> rotate_x(-35deg) |> move(0m, 42cm, 10cm))

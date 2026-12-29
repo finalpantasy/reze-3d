@@ -1,0 +1,16 @@
+[package]
+name = "reze-batch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "reze-batch"
+path = "src/main.rs"
+
+[dependencies]
+reze-id.workspace = true
+reze-qa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

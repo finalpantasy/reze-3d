@@ -1,0 +1,2 @@
+# open surface [difference]
+show ((prism(150m, 5m, 50m, 0m, 0m, 0m, 50m, 10m, -40m, 0m, 0m, 0m, -40m, 10m) |> lump(3m, 139.257137m)) - (cylinder(50m, 150m, 5)) |> bevel(30m, 4)) - (box(1m, 1m, 1m))

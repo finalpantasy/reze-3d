@@ -1,0 +1,106 @@
+# Pipes, hoses, cables and their fittings. dn is the nominal pipe size: 15 20 25 32 40 50 65 80 100 125 150 200 mm.
+# Runs go through up to five points; leave the last ones out for a shorter run.
+use "stock"
+use "fasteners"
+
+# steel pipe through 2 to 5 points with long bends; ends: "flange" "plain"
+fn pipe_run(p = [0m,0m,0m], q = [1m,0m,0m], s = q, t = s, u = t, dn = 50mm, ends = "flange", color = "#7d868c", detail = 1) = {
+  let r = pipe_od(dn)/2
+  let n = run_count(q, s, t, u)
+  let end = pipe_flange(dn, color, detail)
+  coat(run_tube(r, r*3, n, p, q, s, t, u), color) + (if ends == "flange" then (end |> aim(p, q)) + (end |> aim(u, run_point(n - 2, p, q, s, t, u))) else nothing())
+}
+
+# weld neck flange EN 1092-1 PN16; joint face at y = 0, pipe goes up, nuts on the back
+fn pipe_flange(dn = 50mm, color = "#7d868c", detail = 1) = {
+  let r = pipe_od(dn)/2
+  let big = by_dn(dn, 95mm, 105mm, 115mm, 140mm, 150mm, 165mm, 185mm, 200mm, 220mm, 250mm, 285mm, 340mm)/2
+  let ring = by_dn(dn, 65mm, 75mm, 85mm, 100mm, 110mm, 125mm, 145mm, 160mm, 180mm, 210mm, 240mm, 295mm)/2
+  let t = by_dn(dn, 16mm, 18mm, 18mm, 18mm, 18mm, 18mm, 18mm, 20mm, 20mm, 22mm, 22mm, 24mm)
+  let neck = by_dn(dn, 38mm, 40mm, 40mm, 42mm, 45mm, 45mm, 45mm, 50mm, 52mm, 55mm, 55mm, 62mm)
+  let n = by_dn(dn, 4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 12)
+  let m = by_dn(dn, 12mm, 12mm, 12mm, 16mm, 16mm, 16mm, 16mm, 16mm, 16mm, 16mm, 20mm, 20mm)
+  coat(lathe(sides(40, detail), 0m,0m, ring*0.8,0m, ring*0.8,2mm, big - 1mm,2mm, big,3mm, big,t - 1mm, big - 1mm,t, r*1.25,t, r + 1.4mm,neck - 2mm, r + 1.4mm,neck, 0m,neck), color) + (bolt_ring(ring, n, m, m*0.3, detail) |> move(y: t))
+} |> mount("bottom")
+
+# two flanges bolted face to face with a gasket, pipe along y, joint at the origin
+fn flange_joint(dn = 50mm, color = "#7d868c", detail = 1) = {
+  let one = pipe_flange(dn, color, detail) |> move(y: 1mm)
+  one + (one |> rotate_x(180deg)) + rubbery(cylinder(pipe_od(dn)*0.72, 4mm, sides(32, detail)) |> move(y: -2mm))
+}
+
+# welded tee: run along x, branch up y, reach is center to end (EN 10253)
+fn pipe_tee(dn = 50mm, reach = dn*0.76 + 26mm, color = "#7d868c", detail = 1) = {
+  let r = pipe_od(dn)/2
+  let k = sides(32, detail)
+  let bead = lathe(k, 0m,-3mm, r + 0.4mm,-3mm, r + 1.8mm,0m, r + 0.4mm,3mm, 0m,3mm)
+  coat((cylinder(r, 2*reach, k) |> move(y: 0m - reach) |> axis_x()) + cylinder(r, reach, k) + lathe(k, 0m,r*0.7, r*1.28,r*0.7, r*1.1,r*1.12, r,r*1.4, 0m,r*1.4) + (for i in 0..2: bead |> axis_x() |> move(x: (2*i - 1)*(reach - 4mm))) + (bead |> move(y: reach - 4mm)), color)
+}
+
+# flanged gate valve; pipe along x, stem up y; the handwheel turns about y through the origin
+fn gate_valve(dn = 50mm, turn = 0deg, only = "all", color = "#3f5f86", detail = 1) = {
+  let r = pipe_od(dn)/2
+  let half = 6.25cm + dn*0.275
+  let k = sides(32, detail)
+  let end = pipe_flange(dn, color, detail)
+  let bell = by_dn(dn, 95mm, 105mm, 115mm, 140mm, 150mm, 165mm, 185mm, 200mm, 220mm, 250mm, 285mm, 340mm)/2
+  let top = bell + r + 3cm
+  let trunk = lathe(k, 0m,r*-1.35, r*0.7,r*-1.3, r*1.3,r*-0.7, r*1.35,0m, r*1.3,top - 2.2cm, r*2,top - 2.2cm, r*2,top - 0.4mm, 0m,top - 0.4mm)
+  let bonnet = lathe(k, 0m,top, r*2,top, r*2,top + 1.6cm, r*1.1,top + 1.8cm, r*0.8,top + r*1.6 + 2cm, r*0.95,top + r*1.7 + 2cm, r*0.95,top + r*1.7 + 3cm, 6mm,top + r*1.7 + 3.4cm, 0m,top + r*1.7 + 3.4cm)
+  let still = coat((cylinder(r*1.15, 2*half - 3cm, k) |> move(y: 1.5cm - half) |> axis_x()) + trunk + bonnet, color) + (for i in 0..2: end |> scale(1, 1, 1) |> rotate_z(90deg - i*180deg) |> scale(-1, 1, 1) |> move(x: (2*i - 1)*half)) + (for i in 0..6: stud_nut(max(8mm, r*0.3), 3mm, detail) |> move(r*1.62, top + 1.6cm, 0m) |> rotate_y(i*60deg)) + rubbery(cylinder(r*1.9, 2mm, k) |> move(y: top - 1.2mm))
+  let up = top + r*1.7 + 5.5cm
+  let wheel = handwheel(max(12cm, dn*2.2 + 4cm), detail) |> move(y: up)
+  let stem = zinc(cylinder(max(6mm, r*0.24), up + 2.6cm - top, sides(14, detail)) |> move(y: top + 1cm))
+  halves(still |> name("valve_fixed"), wheel + stem |> rotate_y(turn) |> name("valve_moving"), only)
+}
+
+# cast handwheel lying flat, turns about y; round rim, dished spokes, hub at y = 0
+fn handwheel(d = 16cm, detail = 1, spokes = 5, color = "#9c2f28") = {
+  let r = d/2
+  let w = d*0.05
+  coat(torus(r - w, w, sides(40, detail), sides(10, detail)) |> move(y: d*0.04), color) + coat(lathe(sides(20, detail), 0m,d*-0.05, d*0.1,d*-0.05, d*0.1,d*0.06, d*0.08,d*0.08, 0m,d*0.08), color) + (for i in 0..spokes: coat(prism(d*0.05, 0m, d*0.05,d*-0.035,0m, r - w,d*0.015,0m, r - w,d*0.06,0m, d*0.05,d*0.04,0m), color) |> rotate_y(i*360deg/spokes)) + (stud_nut(d*0.07, 2mm, detail) |> move(y: d*0.075))
+}
+
+# two-bolt saddle clamp for a pipe or cable of radius r running along x; back on z = 0, r + stand off the wall
+fn pipe_saddle(r = 30.2mm, stand = 0m, wide = 3cm, detail = 1) = {
+  let t = 2.5mm
+  let z = r + stand
+  let band = disc_ring(r, r + t, wide, sides(32, detail)) |> move(y: wide/-2) |> axis_x() |> move(z: z)
+  let ears = for i in 0..2: box(wide, 2.4cm, t) |> soft(0.6mm, detail) |> move(0m, (2*i - 1)*(r + t + 0.9cm), z)
+  let legs = for i in 0..2: box(wide*0.5, 8mm, z) |> move(0m, (2*i - 1)*(r + t + 1.2cm), z/2)
+  zinc(band + ears + legs) + (for i in 0..2: hex_bolt(8mm, 8mm, detail) |> axis_z() |> move(0m, (2*i - 1)*(r + t + 1.2cm), z + t/2))
+} |> mount("back")
+
+# worm drive hose clamp DIN 3017 round a hose of radius r, axis y, centered
+fn hose_clamp(r = 2cm, wide = 9mm, detail = 1) = {
+  let t = 0.9mm
+  let screw = zinc(hex_bar(4.5mm, 5mm, detail)) + zinc(cylinder(3mm, wide*1.6, 10) |> move(y: wide*-1.55)) + blued(box(6mm, 0.7mm, 1.1mm) |> move(y: 5mm))
+  zinc(disc_ring(r - 0.1mm, r + t, wide, sides(36, detail)) |> move(y: wide/-2)) + zinc(box(wide*1.25, wide*1.25, 8mm) |> soft(1.2mm, detail) |> move(0m, 0m, r + t + 2.6mm)) + zinc(box(wide*2, wide*0.94, 1mm) |> move(wide*0.4, 0m, r + t + 0.1mm)) + (screw |> axis_x() |> move(wide*0.62, 0m, r + t + 3.4mm))
+}
+
+# cable through 2 to 5 points with a gland nut on both ends; r is the cable radius
+fn cable_run(p = [0m,0m,0m], q = [50cm,0m,0m], s = q, t = s, u = t, r = 5mm, bend = r*6, color = "#1c1d1f", detail = 1) = {
+  let n = run_count(q, s, t, u)
+  let gland = blued(lathe(sides(18, detail), 0m,0m, r*2,0m, r*2,r*1.2, r*1.7,r*2.2, r*1.1,r*3, 0m,r*3) + (hex_bar(r*2.2, r*1.4, detail) |> move(y: r*0.2)))
+  (run_tube(r, bend, n, p, q, s, t, u) |> paint(color, 0.6)) + (gland |> aim(p, q)) + (gland |> aim(u, run_point(n - 2, p, q, s, t, u)))
+}
+
+# steel conduit through 2 to 5 points with threaded couplings at the ends and beside each corner; d is its outside size
+fn conduit_run(p = [0m,0m,0m], q = [1m,0m,0m], s = q, t = s, u = t, d = 25mm, color = "#a9aeb2", detail = 1) = {
+  let r = d/2
+  let n = run_count(q, s, t, u)
+  let sleeve = zinc(lathe(sides(18, detail), 0m,0m, r*1.25,0m, r*1.32,r*0.15, r*1.32,r*2.4, r*1.25,r*2.55, 0m,r*2.55))
+  let at = for i in 0..n: run_point(i, p, q, s, t, u)
+  (run_tube(r, d*2.5, n, p, q, s, t, u) |> paint(color, 0.4, 0.9)) + (sleeve |> aim(p, q)) + (sleeve |> aim(u, run_point(n - 2, p, q, s, t, u)))
+   + (for i in 1..n - 1: (if length(run_point(i + 1, p, q, s, t, u) - run_point(i, p, q, s, t, u)) > d*6 then sleeve |> move(y: d*2.6) |> aim(run_point(i, p, q, s, t, u), run_point(i + 1, p, q, s, t, u)) else nothing()))
+}
+
+# junction box with a gasketed lid, four screws and glands below; back on z = 0
+fn junction_box(wide = 15cm, high = 11cm, deep = 7cm, glands = 2, color = "#c9cbc8", detail = 1) = {
+  let e = 4mm
+  let shell = coat((box(wide, high, deep*0.74) |> soft(e, detail) |> move(z: deep*0.37)) + (box(wide + 2mm, high + 2mm, deep*0.25) |> soft(e, detail) |> move(z: deep*0.875)), color)
+  let seal = rubbery(box(wide - 2mm, high - 2mm, 3mm) |> move(z: deep*0.745))
+  let ears = coat(for i in 0..2: box(2.4cm, 2.2cm, 4mm) |> soft(1mm, detail) |> move((2*i - 1)*(wide/2 + 0.8cm), 0m, 2mm), color)
+  let gland = blued(hex_bar(20mm, 8mm, detail) + lathe(sides(18, detail), 0m,6mm, 11mm,6mm, 11mm,16mm, 7mm,20mm, 0m,20mm)) |> rotate_x(180deg)
+  shell + seal + ears + (for i in 0..4: socket_screw(5mm, 6mm, detail) |> axis_z() |> move((i%2 - 0.5)*(wide - 1.8cm), (floor(i/2) - 0.5)*(high - 1.8cm), deep - 0.4mm)) + (for i in 0..2: hex_bolt(6mm, 4mm, detail) |> axis_z() |> move((2*i - 1)*(wide/2 + 1.1cm), 0m, 4mm)) + (for i in 0..glands: gland |> move(wide*((i + 0.5)/glands - 0.5)*0.8, high/-2 + 0.4mm, deep*0.36))
+} |> mount("back")

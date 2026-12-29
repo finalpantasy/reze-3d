@@ -1,0 +1,87 @@
+task = 1
+name = "truck"
+size = [2.50, 3.20, 7.00]
+triangles = 40000
+image_sizes = [1024, 1024, 1024, 1024]
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9"]
+parts = ["chassis","cab","cargo_box","door_l","door_r","rear_door_l","rear_door_r","wheel_{1..6}","mirror_l","mirror_r","headlight_l","headlight_r","steering_wheel","seat_l","seat_r"]
+
+[[clip]]
+name = "drive"
+duration = 2.0
+loop = true
+turn = [{ node = "wheel_{1..6}", axis = "x", angle = 360, net = true }]
+
+[[clip]]
+name = "doors"
+duration = 3.0
+turn = [
+  { node = "door_l", axis = "y", angle = 70 }, { node = "door_r", axis = "y", angle = 70 },
+  { node = "rear_door_l", axis = "y", angle = 250 }, { node = "rear_door_r", axis = "y", angle = 250 },
+]
+
+[[pivot]]
+node = "wheel_{1..6}"
+kind = "center"
+axes = "yz"
+[[pivot]]
+node = "door_l"
+kind = "edge"
+axes = "xz"
+tol = 0.04
+[[pivot]]
+node = "door_r"
+kind = "edge"
+axes = "xz"
+tol = 0.04
+[[pivot]]
+node = "rear_door_l"
+kind = "edge"
+axes = "x"
+tol = 0.04
+[[pivot]]
+node = "rear_door_r"
+kind = "edge"
+axes = "x"
+tol = 0.04
+
+# Doors must not pass through the body or each other while they open.
+[[pair]]
+a = "door_l"
+b = "cargo_box"
+[[pair]]
+a = "door_r"
+b = "cargo_box"
+[[pair]]
+a = "rear_door_l"
+b = "rear_door_r"
+[[pair]]
+a = "rear_door_l"
+b = "cargo_box"
+[[pair]]
+a = "rear_door_r"
+b = "cargo_box"
+# Spinning wheels stay clear of the box and cab.
+[[pair]]
+a = "wheel_{1..6}"
+b = "cargo_box"
+[[pair]]
+a = "wheel_{1..6}"
+b = "cab"
+
+[[x]]
+id = "X-wheel-radius"
+kind = "radius"
+parts = "wheel_{1..6}"
+value = 0.50
+tol = 0.01
+[[x]]
+id = "X-front-axle"
+kind = "front_z"
+parts = "wheel_{1..6}"
+value = 2.4
+tol = 0.02
+[[x]]
+id = "X-cab-windows"
+kind = "blend"
+parts = ["cab", "door_l", "door_r"]

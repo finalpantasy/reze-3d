@@ -1,0 +1,204 @@
+# Machine parts: cylinders, springs, gears, chain, pulleys, bearings, gauges, vents.
+# Gears, sprockets and pulleys lie flat and turn about y; rotate_x(90deg) stands them up with the axis along z.
+use "stock"
+use "fasteners"
+
+# pin to pin length of ram_cylinder when shut
+fn ram_shut(bore, stroke) = stroke + bore*2.4
+
+# hydraulic cylinder up the y axis from its base pin (pins along x); pins is the pin to pin length, stroke more than ram_shut at most
+fn ram_cylinder(bore = 50mm, stroke = 30cm, pins = ram_shut(bore, stroke) + stroke*0.4, only = "all", color = "#d9a01e", detail = 1) = {
+  let k = sides(28, detail)
+  let e = bore*0.55
+  let wide = bore*0.7
+  let top = e + bore*1.1 + stroke
+  let eye = eye_x(bore*0.27, e, wide, k)
+  let bush = zinc(eye_x(bore*0.2, bore*0.29, wide + 2mm, sides(18, detail)))
+  let port = coat(cylinder(bore*0.17, bore*0.3, sides(14, detail)), color) + zinc(hex_bar(bore*0.24, bore*0.22, detail) |> move(y: bore*0.28)) |> axis_z()
+  let tube1 = coat(eye + lathe(k, 0m,e*0.8, bore*0.42,e*0.8, bore*0.6,e*1.35, bore*0.6,top - bore*0.55, bore*0.68,top - bore*0.52, bore*0.68,top - bore*0.05, bore*0.62,top, 0m,top), color) + bush + (port |> move(0m, e*1.35 + bore*0.3, bore*0.56)) + (port |> move(0m, top - bore*0.85, bore*0.56)) + blued(cylinder(bore*0.34, bore*0.05, k) |> move(y: top - 0.4mm))
+  let low = pins - ram_shut(bore, stroke) + e + bore*0.3
+  let rod = chromed(cylinder(bore*0.28, pins - low - e*0.7, k) |> move(y: low)) + coat(eye |> move(y: pins), color) + (bush |> move(y: pins)) + coat(cylinder(bore*0.36, bore*0.2, k) |> move(y: pins - e - bore*0.12), color)
+  halves(tube1 |> name("ram_fixed"), rod |> name("ram_moving"), only)
+}
+
+# telescopic shock absorber up the y axis from its lower pin (pins along x); pins is the pin to pin length, shut to shut + stroke
+fn damper(shut = 40cm, stroke = 20cm, d = 65mm, pins = shut + stroke*0.5, only = "all", color = "#2f3338", detail = 1) = {
+  let k = sides(28, detail)
+  let eye = coat(eye_x(d*0.24, d*0.36, d*0.5, sides(20, detail)), color)
+  let bush = rubbery(eye_x(d*0.13, d*0.26, d*0.56, sides(20, detail))) + zinc(eye_x(d*0.09, d*0.14, d*0.66, sides(14, detail)))
+  let tall = shut - d*0.9
+  # shut, the rod reaches down to shut - stroke - 1.2 d and has to stop inside the tube
+  let most = min(shut, pins) - d*1.52
+  let fits = if stroke > most then refuse("damper: the rod would come out through its own lower eye; give a longer shut or pins, or a stroke of at most", most) else 0
+  let lower = eye + bush + coat(lathe(k, 0m,d*0.32, d*0.3,d*0.32, d*0.42,d*0.46, d*0.42,tall - 4mm, d*0.38,tall, 0m,tall), color)
+  let cap = coat(lathe(k, d*0.46,d*-1.0 - stroke*0.96, d*0.5,d*-1.0 - stroke*0.96, d*0.5,d*-0.48, d*0.4,d*-0.34, d*0.1,d*-0.34, d*0.1,d*-0.42, d*0.4,d*-0.42, d*0.46,d*-0.52, d*0.46,d*-1.0 - stroke*0.96), color)
+  let upper = eye + bush + cap + chromed(cylinder(d*0.15, stroke + d*0.9, sides(16, detail)) |> move(y: d*-1.2 - stroke)) |> move(y: pins)
+  halves(lower |> name("damper_fixed"), upper |> name("damper_moving"), only)
+}
+
+warp leaf_bow(c, l) = [x, y + c*(z*z/(l*l)), z]
+# leaf spring along z, seat at the origin on top of the main leaf's middle, ends curl up by `bow`; eyes along x
+fn leaf_spring(long = 1.4m, leaves = 6, wide = 8cm, thick = 1.3cm, bow = 12cm, detail = 1) = {
+  let bent = blued(for i in 0..leaves: hull(if i == 0 then long else long*(1 - 0.78*i/leaves), 0m, wide/-2,thick*(0 - i - 1) + 0.4mm,0m, wide/2,thick*(0 - i - 1) + 0.4mm,0m, wide/2,thick*(0 - i),0m, wide/-2,thick*(0 - i),0m) |> leaf_bow(bow, long/2))
+  let eye = blued(eye_x(thick*1.15, thick*2.1, wide, sides(20, detail))) + rubbery(eye_x(thick*0.5, thick*1.2, wide + 4mm, sides(20, detail)))
+  let h = thick*leaves
+  let ubolt = zinc(tube(8mm, 2.2cm, wide/-2 - 9mm,0m - h - 5.2cm,0m, wide/-2 - 9mm,2.4cm,0m, wide/2 + 9mm,2.4cm,0m, wide/2 + 9mm,0m - h - 5.2cm,0m)) + (for i in 0..2: hex_nut(16mm, detail) |> rotate_x(180deg) |> move((2*i - 1)*(wide/2 + 9mm), 0m - h - 2.5cm + 0.5mm, 0m))
+  let seat = cast_grey((box(wide + 5.5cm, 2.5cm, 16cm) |> soft(4mm, detail) |> move(y: 0m - h - 1.25cm + 0.3mm)) + (box(wide, 1.6cm, 14cm) |> soft(3mm, detail) |> move(y: 7.6mm)))
+  let clip = blued(box(wide + 1.2cm, h*0.52, 3cm) |> soft(2mm, detail))
+  bent + (for i in 0..2: eye |> move(0m, bow + thick*0.75, (2*i - 1)*(long/2 + thick*1.0))) + (for i in 0..2: ubolt |> move(z: (2*i - 1)*5cm)) + seat + (for i in 0..2: clip |> move(0m, bow*0.2 - h*0.2, (2*i - 1)*long*0.22))
+}
+
+#: angle whose involute function is wanted, and the half width of an involute tooth at radius q
+fn involute(a) = sin(a)/cos(a)*1rad - a
+fn tooth_half(q, rp, teeth, slack) = {
+  let rb = rp*cos(20deg)
+  90deg/teeth*(1 - slack) + involute(20deg) - involute(if q <= rb then 0deg else atan(sqrt((q/rb)*(q/rb) - 1)))
+}
+# distance between the axes of two meshing gears
+fn gear_gap(module, a, b) = module*(a + b)/2
+
+# involute spur gear, 20 degrees (ISO 53), axis y, lying on y = 0; mesh: 1 turns a gap to -x for the partner of a gear there
+fn spur_gear(module = 3mm, teeth = 24, wide = 25mm, bore = 20mm, mesh = 0, detail = 1) = {
+  let rp = module*teeth/2
+  let ra = rp + module
+  let rr = rp - module*1.25
+  let a = max(rr/1m, rp*cos(20deg)/1m)*1m
+  let m1 = rp*0.5 + a*0.5
+  let m2 = rp + module*0.5
+  let base = tooth_half(a, rp, teeth, 0.03)
+  let foot = base*1.12
+  let h1 = tooth_half(m1, rp, teeth, 0.03)
+  let h2 = tooth_half(rp, rp, teeth, 0.03)
+  let h3 = tooth_half(m2, rp, teeth, 0.03)
+  let h4 = tooth_half(ra, rp, teeth, 0.03)
+  let q = rr - module*0.35
+  let tooth = if detail < 0.6 then prism(wide*0.99, 0m, q,q*sin(0deg - foot),0m, a,a*sin(0deg - base),0m, ra,ra*sin(0deg - h4),0m, ra,ra*sin(h4),0m, a,a*sin(base),0m, q,q*sin(foot),0m)
+    else prism(wide*0.99, 0m, q,q*sin(0deg - foot),0m, a*cos(base),a*sin(0deg - base),0m, m1*cos(h1),m1*sin(0deg - h1),0m, rp*cos(h2),rp*sin(0deg - h2),0m, m2*cos(h3),m2*sin(0deg - h3),0m, ra*cos(h4),ra*sin(0deg - h4),0m,
+      ra*cos(h4),ra*sin(h4),0m, m2*cos(h3),m2*sin(h3),0m, rp*cos(h2),rp*sin(h2),0m, m1*cos(h1),m1*sin(h1),0m, a*cos(base),a*sin(base),0m, q,q*sin(foot),0m)
+  let one = tooth |> rotate_x(-90deg) |> move(y: wide/2)
+  let k = max(sides(40, detail), teeth)
+  let b = bore/2
+  let hub = b*1.8
+  let web = rr - module*2
+  let disc = if web > hub*1.5 then lathe(k, b,wide*-0.12, hub,wide*-0.12, hub,wide*0.3, web,wide*0.3, web,0m, rr,0m, rr,wide, web,wide, web,wide*0.7, hub,wide*0.7, hub,wide*1.12, b,wide*1.12, b,wide*-0.12) else disc_ring(b, rr, wide, k)
+  let turn = if mesh == 1 then (if teeth%2 == 0 then 180deg/teeth else 0deg) else 0deg
+  zinc(disc + (for i in 0..teeth: one |> rotate_y(i*360deg/teeth))) |> rotate_y(turn)
+}
+
+# straight rack along x to match spur_gear, teeth up; the pitch line is at y = 0
+fn gear_rack(module = 3mm, teeth = 12, wide = 25mm, detail = 1) = {
+  let p = module*3.14159265
+  let tooth = prism(wide*0.99, 0m, p*-0.25 - module*0.6,module*-1.6,0m, p*0.25 + module*0.6,module*-1.6,0m, p*0.24 + module*0.45,module*-1.25,0m, p*0.24 - module*0.364,module,0m, p*-0.24 + module*0.364,module,0m, p*-0.24 - module*0.45,module*-1.25,0m)
+  zinc((box(p*teeth, module*2.5, wide) |> move(y: module*-2.5)) + (for i in 0..teeth: tooth |> move(x: p*(i + 0.5 - teeth/2))))
+}
+
+# roller chain ISO 606 along x, pins along z, first pin at the origin; 12.7mm is 08B. links: 2 is one repeat for `track`
+fn roller_chain(pitch = 12.7mm, links = 12, detail = 1) = {
+  let p = pitch
+  let h = p*0.465
+  let plate = prism(p*0.126, 0m, h*-0.7,h*-0.7,0m, 0m,0m - h,0m, h*0.6,h*-0.8,0m, p/2,h*-0.62,0m, p - h*0.6,h*-0.8,0m, p,0m - h,0m, p + h*0.7,h*-0.7,0m, p + h,0m,0m, p + h*0.7,h*0.7,0m, p,h,0m, p - h*0.6,h*0.8,0m, p/2,h*0.62,0m, h*0.6,h*0.8,0m, 0m,h,0m, h*-0.7,h*0.7,0m, 0m - h,0m,0m)
+  let pin = cylinder(p*0.175, p*1.34, sides(10, detail)) |> move(y: p*-0.67) |> axis_z()
+  let roll = cylinder(p*0.335, p*0.6, sides(16, detail)) |> move(y: p*-0.3) |> axis_z()
+  let inner = zinc(roll + (roll |> move(x: p))) + blued(for i in 0..2: plate |> move(z: (2*i - 1)*p*0.37))
+  let outer = blued(for i in 0..2: plate |> move(z: (2*i - 1)*p*0.505)) + zinc(pin + (pin |> move(x: p)))
+  for i in 0..links: (if i%2 == 0 then inner else outer) |> move(x: i*p)
+}
+
+# one cranked link of roller_chain for `track chain on body z round ... links n`: x along, z across
+fn chain_link_crank(pitch = 12.7mm, detail = 1) = {
+  let p = pitch
+  let h = p*0.465
+  let plate = prism(p*0.126, 0m, h*-0.7,h*-0.7,0m, 0m,0m - h,0m, h*0.6,h*-0.8,0m, p - h*0.6,h*-0.8,0m, p,0m - h,0m, p + h*0.7,h*-0.7,0m, p + h,0m,0m, p + h*0.7,h*0.7,0m, p,h,0m, p - h*0.6,h*0.8,0m, h*0.6,h*0.8,0m, 0m,h,0m, h*-0.7,h*0.7,0m, 0m - h,0m,0m) |> chain_shear(0.135) |> move(z: p*0.44)
+  let pin = cylinder(p*0.175, p*1.4, sides(10, detail)) |> move(y: p*-0.7) |> axis_z()
+  let roll = cylinder(p*0.33, p*0.78, sides(16, detail)) |> move(y: p*-0.39) |> axis_z()
+  blued(plate + (plate |> scale(1, 1, -1))) + zinc(pin + roll) |> move(x: p/-2)
+}
+#: slope of a cranked plate
+warp chain_shear(k) = [x, y, z + k*x]
+
+# pitch circle radius of a sprocket
+fn sprocket_radius(pitch, teeth) = pitch/2/sin(180deg/teeth)
+# radius to give `track` for that sprocket: whole links then fall into the seats
+fn sprocket_track(pitch, teeth) = pitch*teeth/6.2831853
+# turn a sprocket this far about z so its seats meet the links of `track`; keep the axes a whole number of pitches apart
+fn sprocket_turn(teeth) = 90deg - 180deg/teeth
+# chain sprocket to match roller_chain, axis y, middle of the teeth at y = 0, a roller seat at +x
+fn chain_sprocket(pitch = 12.7mm, teeth = 19, bore = 20mm, detail = 1) = {
+  let r = sprocket_radius(pitch, teeth)
+  let rr = sprocket_track(pitch, teeth) - pitch*0.345
+  let w = pitch*0.56
+  let e = 0.444 - 3.14159265*rr/teeth/pitch
+  let w1 = pitch*(0.36 - e)
+  let w2 = pitch*(0.245 - e)
+  let w3 = pitch*(0.17 - 0.8*e)
+  let w4 = pitch*(0.14 - 0.4*e)
+  let q = rr + pitch*0.06
+  let tooth = prism(w, 0m, rr - pitch*0.16,0m - w1,0m, rr + pitch*0.01,0m - w1,0m, q,0m - w2,0m, rr + pitch*0.15,0m - w3,0m, rr + pitch*0.3,0m - w4,0m, r + pitch*0.12,w4*-0.9,0m, r + pitch*0.3,pitch*-0.05,0m, r + pitch*0.3,pitch*0.05,0m, r + pitch*0.12,w4*0.9,0m, rr + pitch*0.3,w4,0m, rr + pitch*0.15,w3,0m, q,w2,0m, rr + pitch*0.01,w1,0m, rr - pitch*0.16,w1,0m) |> rotate_x(-90deg)
+  let b = bore/2
+  let disc = lathe(max(teeth, sides(36, detail)), b,w*-0.505, rr - pitch*0.03,w*-0.505, rr - pitch*0.03,w*0.505, b*2.1,w*0.505, b*2.0,w*2.4, b,w*2.4, b,w*-0.505)
+  zinc(disc + (for i in 0..teeth: tooth |> rotate_y((i + 0.5)*360deg/teeth)))
+}
+
+# V-belt pulley, SPA groove at 15 mm pitch, axis y, centered; d is the outside size
+fn belt_pulley(d = 14cm, grooves = 2, bore = 28mm, color = "#3b3e42", detail = 1) = {
+  let r = d/2
+  let k = sides(48, detail)
+  let e = 15mm
+  let half = e*grooves/2 + 2.5mm
+  let deep = 12mm
+  let rib = lathe(k, r - deep - 2mm,-4.9mm, r - deep,-4.9mm, r,-1.4mm, r,1.4mm, r - deep,4.9mm, r - deep - 2mm,4.9mm, r - deep - 2mm,-4.9mm)
+  let b = bore/2
+  let ring = disc_ring(r - deep - 7mm, r - deep, 2*half - 6mm, k) |> move(y: 3mm - half)
+  let web = lathe(k, b,half*-0.96, b*1.9,half*-0.96, b*1.9,-4mm, r - deep - 5mm,-4mm, r - deep - 5mm,4mm, b*1.9,4mm, b*1.9,half*0.96, b,half*0.96, b,half*-0.96)
+  coat(ring + web + (for i in 0..grooves + 1: rib |> move(y: (i - grooves/2)*e)), color)
+}
+
+# pillow block bearing UCP size for a shaft along x; stands on y = 0, shaft centre 1.43 shaft sizes up
+fn pillow_block(shaft = 30mm, color = "#3f6f56", detail = 1) = {
+  let u = shaft/30mm
+  let h = u*42.9mm
+  let k = sides(36, detail)
+  let shell = eye_x(u*31mm, u*41mm, u*36mm, k)
+  let foot = prism(u*46mm, 0m, u*-82mm,0m,0m, u*82mm,0m,0m, u*82mm,u*12mm,u*3mm, u*46mm,u*17mm,u*8mm, u*30mm,u*15mm,0m, u*-30mm,u*15mm,0m, u*-46mm,u*17mm,u*8mm, u*-82mm,u*12mm,u*3mm) |> rotate_y(90deg)
+  let race = zinc(eye_x(shaft/2, u*24mm, u*38mm, k)) + blued(eye_x(u*23mm, u*32mm, u*28mm, k))
+  coat((shell |> move(y: h)) + foot, color) + (race |> move(y: h)) + (for i in 0..2: stud_nut(u*12mm, 4mm, detail) |> move(0m, u*12.5mm, (2*i - 1)*u*60.5mm)) + (brassy(hex_bar(u*6mm, u*8mm, detail)) |> move(y: h + u*40.4mm))
+}
+
+# round pressure gauge with a glass, dial and needle; back on z = 0; value 0 to 1 over 270 degrees, needle axis z
+fn dial_gauge(d = 10cm, value = 0.4, only = "all", stem = 1, detail = 1) = {
+  let r = d/2
+  let k = sides(48, detail)
+  let case = brassy(lathe(k, 0m,0m, r*0.97,0m, r*0.97,r*0.5, r*1.06,r*0.52, r*1.06,r*0.66, r*0.98,r*0.72, r*0.9,r*0.7, r*0.9,r*0.44, 0m,r*0.44) |> axis_z())
+  let face = cylinder(r*0.905, r*0.02, k) |> axis_z() |> move(z: r*0.435) |> paint("#f1efe6", 0.5)
+  let ticks = (for i in 0..31: box(if i%5 == 0 then r*0.03 else r*0.015, if i%5 == 0 then r*0.17 else r*0.09, r*0.02) |> move(y: if i%5 == 0 then r*0.75 else r*0.79) |> rotate_z(135deg - i*9deg)) |> move(z: r*0.458) |> paint("#1b1c1d", 0.6)
+  let red = (for i in 0..6: box(r*0.075, r*0.03, r*0.012) |> move(y: r*0.86) |> rotate_z(-90deg - i*9deg + 2deg)) |> move(z: r*0.457) |> paint("#b3261e", 0.5)
+  let glass1 = lathe(k, 0m,r*0.645, r*0.905,r*0.645, r*0.905,r*0.675, 0m,r*0.7) |> axis_z() |> glass("#f4f8fa", 0.12, 0.03)
+  let neck = brassy((cylinder(r*0.17, r*0.5, sides(16, detail)) |> move(0m, r*-1.4, r*0.25)) + (hex_bar(r*0.34, r*0.22, detail) |> move(0m, r*-1.36, r*0.25)))
+  let hand = (prism(r*0.02, 0m, r*-0.045,r*-0.24,0m, r*0.045,r*-0.24,0m, r*0.03,0m,0m, r*0.008,r*0.74,0m, r*-0.008,r*0.74,0m, r*-0.03,0m,0m) |> move(z: r*0.52)) + (cylinder(r*0.07, r*0.1, sides(16, detail)) |> axis_z() |> move(z: r*0.452)) |> paint("#1b1c1d", 0.45)
+  halves(case + face + ticks + red + glass1 + (if stem == 1 then neck else nothing()) |> name("gauge_fixed"), hand |> rotate_z(135deg - value*270deg) |> name("gauge_moving"), only)
+} |> mount("back")
+
+# louvred vent in a flanged frame, back on z = 0; blades slope down to the outside, slant 45 is usual
+fn louvre_vent(wide = 40cm, high = 30cm, gap = 35mm, slant = 45deg, deep = 4cm, color = "#8b9196", detail = 1) = {
+  let n = max(2, round((high - 4cm)/gap))
+  let h = high - 4cm
+  let w = wide - 4cm
+  let step = h/n
+  let blade = box(w + 4mm, 1.6mm, deep*0.92) |> rotate_x(slant)
+  let edge = 2.6cm
+  let frame = (for i in 0..2: (box(edge, high, 3mm) |> move((i - 0.5)*(wide - edge), high/2, 1.5mm)) + (box(3mm, h + 4mm, deep) |> move((i - 0.5)*(w + 3mm), high/2, deep/2)) + (box(wide - 2*edge + 2mm, edge, 2.8mm) |> move(0m, high/2 + (i - 0.5)*(high - edge), 1.4mm)) + (box(w + 5mm, 3mm, deep) |> move(0m, high/2 + (i - 0.5)*(h + 3mm), deep/2 - 0.2mm)))
+  let screws = for i in 0..6: rivet(5mm, detail) |> axis_z() |> move((i%2 - 0.5)*(wide - 1.3cm), high*(0.08 + 0.42*floor(i/2)), 3mm)
+  let dark = box(w + 2mm, h + 2mm, 1.2mm) |> move(0m, high/2, 0.7mm) |> paint("#101113", 0.9)
+  coat(frame + (for i in 0..n: blade |> move(0m, 2cm + (i + 0.5)*step, deep*0.52)), color) + screws + dark
+} |> mount("back")
+
+# wire fan guard with a hub plate, back on z = 0, slightly domed
+fn fan_guard(d = 30cm, rings = 6, detail = 1) = {
+  let r = d/2
+  let wire1 = 1.4mm
+  let ribs = for i in 0..4: tube(1.8mm, 6mm, r - 1mm,0m,2mm, r - 1mm,0m,2.6cm, r*0.1,0m,3.2cm) |> rotate_z(i*90deg + 45deg)
+  let hoops = for i in 0..rings: torus(r*(0.24 + 0.76*(i + 1)/rings) - 1mm, wire1, sides(44, detail), 6) |> axis_z() |> move(z: 3.13cm - 5.5mm*(0.24 + 0.76*(i + 1)/rings))
+  let plate = lathe(sides(28, detail), 0m,3cm, r*0.2,3cm, r*0.2,3.3cm, r*0.17,3.5cm, 0m,3.5cm) |> axis_z()
+  let feet = for i in 0..4: (box(2.4cm, 1.4cm, 2mm) |> move(x: r + 6mm)) + (rivet(5mm, detail) |> axis_z() |> move(r + 1.1cm, 0m, 0.9mm)) |> move(z: 1mm) |> rotate_z(i*90deg + 45deg)
+  blued(ribs + hoops + plate) + zinc(feet)
+} |> mount("back")

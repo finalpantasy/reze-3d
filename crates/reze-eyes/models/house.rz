@@ -1,0 +1,15 @@
+# test building: one-node house with cut openings
+let ridge_up = 0m
+let win_w = 1.0
+let door_dx = 0m
+let chim_up = 0m
+fn pane(w,h) = box(w,h,4cm) |> paint("#2b3b4a",0.2,0.0)
+let w2 = 1.4m*win_w
+let body = box(9m, 3.2m, 6m) |> move(0m,1.6m,0m) |> paint("#d9cfb8",0.9,0.0)
+let cuts = (box(1.4m,1.3m,40cm) |> move(-3.0m,1.75m,3m)) + (box(w2,1.3m,40cm) |> move(2.9m,1.75m,3m)) + (box(1.1m,2.2m,40cm) |> move(door_dx,1.1m,3m)) + (box(40cm,1.3m,1.6m) |> move(4.5m,1.75m,0.8m))
+let gable = prism(6.8m, 0m, -4.95m,3.2m,0m, 4.95m,3.2m,0m, 0m,5.6m+ridge_up,0m) |> paint("#8a3b2c",0.8,0.0)
+show (body - cuts) + gable
+part glass at (0m,1.7m,2.9m) = (pane(1.4m,1.3m) |> move(-3.0m,1.75m,2.84m)) + (pane(w2,1.3m) |> move(2.9m,1.75m,2.84m)) + (pane(1.6m,1.3m) |> rotate_y(90deg) |> move(4.34m,1.75m,0.8m))
+part door at (0m,1.1m,2.9m) = box(1.1m,2.2m,5cm) |> paint("#2f5d3a",0.6,0.0) |> move(door_dx,1.1m,2.86m)
+part chimney at (2m,5m,-1m) = box(80cm,2.4m+chim_up,80cm) |> paint("#77706a",0.9,0.0) |> move(2.4m, 4.8m+chim_up/2, -1m)
+part step at (0m,0.1m,3.4m) = box(1.8m,18cm,90cm) |> paint("#9a9a98",0.9,0.0) |> move(0m,9cm,3.45m)

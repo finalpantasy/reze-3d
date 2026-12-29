@@ -1,0 +1,2 @@
+# error boolean operand has non-positive signed volume [difference]
+show (box(0.05m, 1m, 3m) |> twist(14deg/1m)) - (box(1m, 1m, 1m))

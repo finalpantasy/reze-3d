@@ -1,0 +1,11 @@
+# Straight staircase with treads and a tube handrail. building steps
+let steps = 12
+let rise = 18cm
+let run = 28cm
+let w = 1m
+let treads = for i in 0..steps: box(w - (i % 2)*4mm, rise, run + 1cm) |> move(0m, i*rise + rise/2, 0m - i*run)
+let rail_x = w/2 - 5cm
+fn post(i) = cylinder(2cm, 90cm, 16) |> move(rail_x, (i + 1)*rise - 1cm, 0m - i*run)
+let posts = post(0) + post(5) + post(11)
+let rail = tube(2.5cm, 8cm, rail_x,rise + 89cm,0m, rail_x,12*rise + 89cm,0m - 11*run)
+show (treads |> texture("concrete", 1m, "#b9b6b0", "#94918b")) + ((posts + rail) |> paint("#2e3033", 0.4, 1))

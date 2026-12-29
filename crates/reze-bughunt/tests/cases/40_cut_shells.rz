@@ -1,0 +1,3 @@
+fn o(e) = hull(2m, 8cm, -1m + e,0m + e,10cm, 1m - e,0m + e,10cm, 1m - e,1m - e,10cm, -1m + e,1m - e,10cm)
+fn w(e) = prism(4m, 0m, -0.5m + e,0.2m + e,5cm, 0.5m - e,0.2m + e,5cm, 0.5m - e,0.8m - e,5cm, -0.5m + e,0.8m - e,5cm)
+show (o(0m) - o(4cm)) |> common(w(0m) - w(2cm) |> move(0.6m,0m,0m))

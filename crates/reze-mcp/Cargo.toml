@@ -1,0 +1,24 @@
+[package]
+name = "reze-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-files.workspace = true
+reze-script.workspace = true
+reze-scene.workspace = true
+reze-protocol.workspace = true
+reze-render.workspace = true
+reze-export.workspace = true
+reze-view.workspace = true
+reze-film.workspace = true
+reze-types.workspace = true
+reze-tex.workspace = true
+reze-check.workspace = true
+reze-qa.workspace = true
+reze-eyes.workspace = true
+serde_json.workspace = true
+png.workspace = true
+glam.workspace = true
+rayon.workspace = true

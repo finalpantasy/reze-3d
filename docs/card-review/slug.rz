@@ -1,0 +1,6 @@
+# Start wholly below the guide. A +58 mm Y translation ends above it.
+# For the angular control, rotate by half a facet (3.75 degrees).
+let lift = 0mm
+let twist = 0deg
+let r = 8mm
+part slug = cylinder(r, 6mm, 48) |> rotate_y(twist) |> move(y: lift - 11mm) |> paint("#d64721", 0.35)

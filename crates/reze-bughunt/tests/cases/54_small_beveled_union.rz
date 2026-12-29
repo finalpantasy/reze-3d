@@ -1,0 +1,2 @@
+# union fails: boolean rhs operand is not a closed #-manifold (edge count=#, # more one way than the other)
+show (box(1m, 1m, 1m)) + (box(0.03m, 0.008m, 0.04m) |> bevel(0.0008m, 4) |> bevel(0.0002m, 4)) |> bevel(0.003m, 1)

@@ -1,0 +1,2 @@
+# A cast iron post, 90 cm high, standing on y = 0.
+show lathe(48, 0mm,0mm, 11cm,0mm, 11cm,4cm, 7cm,8cm, 6cm,72cm, 8cm,74cm, 8cm,78cm, 5cm,88cm, 0mm,90cm) |> paint("#23282c", 0.45, 0.6)

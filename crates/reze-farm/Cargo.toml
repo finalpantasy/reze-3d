@@ -1,0 +1,22 @@
+[package]
+name = "reze-farm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "reze-farm"
+path = "src/main.rs"
+
+[dependencies]
+reze-types.workspace = true
+reze-ops.workspace = true
+reze-geom.workspace = true
+reze-tex.workspace = true
+reze-render.workspace = true
+reze-export.workspace = true
+reze-qa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+rayon.workspace = true

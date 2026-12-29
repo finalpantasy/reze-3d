@@ -1,0 +1,89 @@
+# Field stone masonry: irregular stones that share their corners, so they fit with an even mortar joint.
+
+#: corner k of joint line j: half a stone apart, pushed about, straight along the bottom, the top and the ends
+fn stone_corner(j, k, rows, halves, w, h, long, seed) = {
+  let a = rand(seed*7.13 + j*31.7 + k*3.3) - 0.5
+  let b = rand(seed*3.71 + j*17.9 + k*5.7) - 0.5
+  let x = if k < 1 then 0m else if k > halves - 1 then long else (k + a*0.45)*w/2
+  let y = if j < 1 then 0m else if j > rows - 1 then rows*h - (b + 0.5)*0.16*h else (j + b*0.36)*h
+  [x - long/2, y, 0m]
+}
+
+#: one stone between corners k0..k1 of lines j and j + 1, shrunk to its middle for the joint
+fn stone_cell(j, k0, n, rows, halves, w, h, long, deep, joint, seed, detail) = {
+  let a = stone_corner(j, k0, rows, halves, w, h, long, seed)
+  let b = stone_corner(j, k0 + 1, rows, halves, w, h, long, seed)
+  let c = stone_corner(j, k0 + n, rows, halves, w, h, long, seed)
+  let d = stone_corner(j + 1, k0 + n, rows, halves, w, h, long, seed)
+  let e = stone_corner(j + 1, k0 + 1, rows, halves, w, h, long, seed)
+  let f = stone_corner(j + 1, k0, rows, halves, w, h, long, seed)
+  let m = (a + c + d + f)*0.25
+  let s = 1 - joint/w*1.4
+  let t = 1 - joint/h*1.4
+  let r = min(w, h)*0.09
+  let q = rand(seed + j*5.1 + k0*9.7)
+  let z = deep*(0.86 + 0.22*q)
+  let body = if n > 1 then prism(z, r*0.97, (x(a) - x(m))*s,(y(a) - y(m))*t,r, (x(b) - x(m))*s,(y(b) - y(m))*t,r, (x(c) - x(m))*s,(y(c) - y(m))*t,r, (x(d) - x(m))*s,(y(d) - y(m))*t,r, (x(e) - x(m))*s,(y(e) - y(m))*t,r, (x(f) - x(m))*s,(y(f) - y(m))*t,r) else prism(z, r*0.97, (x(a) - x(m))*s,(y(a) - y(m))*t,r, (x(c) - x(m))*s,(y(c) - y(m))*t,r, (x(d) - x(m))*s,(y(d) - y(m))*t,r, (x(f) - x(m))*s,(y(f) - y(m))*t,r)
+  body |> remesh(w*0.1) |> smooth(0.4, 2) |> lump(r*0.4, w*0.6) |> decimate(round(200*detail)) |> rotate_y((q - 0.5)*9deg) |> move(m)
+}
+
+#: the four looks of a stone, picked by chance
+fn stone_look(s, q, color, dark) = s |> paint(if q < 0.3 then dark else if q < 0.62 then color else if q < 0.82 then "#8d8b85" else "#666a6c", 0.9)
+
+#: one layer of stones
+fn stone_layer(long, high, deep, stone, joint, seed, color, dark, detail) = {
+  let n = max(1, round(long/stone))
+  let w = long/n
+  let rows = max(1, round(high/(stone*0.72)))
+  let h = high/rows
+  (for j in 0..rows: (for i in 0..n - j%2: stone_look(stone_cell(j, 2*i + j%2, 2, rows, 2*n, w, h, long, deep, joint, seed, detail), rand(seed*1.7 + j*13.1 + i*4.9), color, dark)) + (if j%2 == 1 then (for i in 0..2: stone_look(stone_cell(j, i*(2*n - 1), 1, rows, 2*n, w, h, long, deep, joint, seed, detail), rand(seed*2.3 + j*3.1 + i*7.7), color, dark)) else nothing()))
+}
+
+# field stone wall, pier, base or island: fitted irregular stones with an even mortar joint; stands on y = 0, centered, long along x; stone = usual stone length
+fn stone_wall(long = 3m, high = 70cm, deep = 25cm, stone = 32cm, joint = 1.5cm, seed = 1, color = "#7c7b77", dark = "#5a5c5e", mortar = "#77736a", detail = 1) = {
+  let layers = max(1, round(deep/(stone*1.25)))
+  let d = deep/layers
+  let core = box(long - stone*0.12, high - stone*0.22, deep - d*0.28) |> move(y: high/2 - stone*0.07) |> paint(mortar, 0.95)
+  (for i in 0..layers: stone_layer(long, high, if layers > 1 then d*0.93 else d, stone, joint, seed + i*37, color, dark, detail) |> move(z: (i + 0.5)*d - deep/2)) + core
+}
+
+#: one boulder about the origin: rounder than a box, flatter than a ball, no two alike
+fn boulder(w, h, d, q, detail) = {
+  let b = min(w, h, d)*0.42
+  box(w, h, d) |> bevel(b, 3) |> remesh((w + h)*0.055) |> lump(b*0.15, (w + h)*0.6) |> smooth(0.55, 9) |> scale(1.06) |> decimate(round(300*detail)) |> rotate_z((q - 0.5)*44deg)
+}
+
+#: the four looks of a river stone, picked by chance
+fn river_look(s, q, color, dark) = s |> paint(if q < 0.32 then dark else if q < 0.64 then color else if q < 0.74 then "#7b776e" else "#50514e", 0.88) |> grain("rust", 60cm)
+
+#: one layer of boulders in loose rows, small stones in the gaps between them
+fn river_layer(long, high, deep, stone, seed, color, dark, detail) = {
+  let n = max(1, round(long/stone))
+  let w = long/n
+  let rows = max(1, round(high/(stone*0.74)))
+  let h = high/rows
+  (for j in 0..rows: for i in 0..n + j%2: {
+    let q = rand(seed*1.7 + j*13.1 + i*4.9)
+    let p = rand(seed*2.3 + j*7.7 + i*11.3)
+    let u = rand(seed*5.9 + j*3.1 + i*17.7)
+    let end = j%2 == 1 and (i == 0 or i == n)
+    let sw = w*(if end then 0.62 else 0.92 + 0.62*p*p)
+    let sh = h*(1.02 + 0.6*u*u)
+    let cx = if end then (if i == 0 then sw/2 else long - sw/2) else (i + 0.5 - 0.5*(j%2))*w + (q - 0.5)*w*0.34
+    let cy = if j == 0 then sh*0.54 else min(max((j + 0.5)*h + (p - 0.5)*h*0.6, sh*0.54), high - sh*0.55)
+    river_look(boulder(sw, sh, deep*(1.04 + 0.1*q), u, detail), q, color, dark) |> move(cx - long/2, cy, 0m)
+  }) + (for j in 1..rows: for i in 0..n: {
+    let q = rand(seed*3.3 + j*5.3 + i*8.9)
+    river_look(boulder(w*(0.46 + 0.3*q), h*(0.54 + 0.3*q), deep*0.98, q, detail*0.6), 1 - q, color, dark) |> move((i + 0.5*(j%2) + 0.5 + (q - 0.5)*0.3)*w*0.96 - long/2, j*h, 0m)
+  })
+}
+
+# river stone wall (cobblestones, round boulders, field rock) in flush mortar: base of a house, pier, island, or a low kerb one stone high; stones of mixed size and tone; the default colors are real river stone, sunlight makes a photo look paler; stands on y = 0, centered, long along x; stone = usual stone length
+fn river_wall(long = 3m, high = 70cm, deep = 25cm, stone = 30cm, seed = 1, color = "#5e5b55", dark = "#3c3c3b", mortar = "#77736a", detail = 1) = {
+  let layers = max(1, round(deep/(stone*1.25)))
+  let d = deep/layers
+  let poke = min(stone*0.18, deep*0.2)
+  let lift = 3mm + 12mm*rand(seed*4.1)
+  let core = box(long - poke*2, high - poke - lift, deep - poke*2) |> bevel(min(poke, deep*0.24), 4) |> move(y: (high - poke + lift)/2) |> paint(mortar, 0.95)
+  (for i in 0..layers: river_layer(long, high, if layers > 1 then d*1.0 else d, stone, seed + i*37, color, dark, detail) |> move(z: (i + 0.5)*d - deep/2)) + core
+}

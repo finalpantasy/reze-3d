@@ -1,0 +1,105 @@
+# Aonami tōrō • Kasumi, garden light. A turned granite cap, six stone courses and a bronze grille.
+# Scale in millimeters. Ground plane y=0, service door faces +Z. The bronze front opens for maintenance.
+let draft = 0
+let powered = 1
+let spill = 1
+detail 0.88mm
+fn rect(w,h,d,r) = prism(d,0mm,0mm-w/2,0mm-h/2,r,w/2,0mm-h/2,r,w/2,h/2,r,0mm-w/2,h/2,r)
+fn horizontal(a) = a |> rotate_x(-90deg)
+fn oct(w,d,h,c,r) = horizontal(prism(h,0mm,0mm-w/2+c,0mm-d/2,r,w/2-c,0mm-d/2,r,w/2,0mm-d/2+c,r,w/2,d/2-c,r,w/2-c,d/2,r,0mm-w/2+c,d/2,r,0mm-w/2,d/2-c,r,0mm-w/2,0mm-d/2+c,r))
+# Old gunmetal. Keep burnished edges mostly on the handle and screw slots.
+let salt = noise(13mm,0.39,soft: 0.13,seed: 231)*(0.29+noise(2.1mm,0.37,soft: 0.21,seed: 29)*0.63)
+let scuff = near("edges",1.3mm)*noise(6.3mm,0.257,soft: 0.20,seed: 41)
+fn alloy(a) = if draft>0 then a |> paint("#73573c",0.482,0.715) else a |> texture("cast_iron",49mm,"#886840","#806046") |> coat(salt,paint("#46644f",0.63,0),depth: 0.13mm) |> coat(scuff,paint("#dcb677",0.315,1)) |> res(256)
+fn oxide(a) = if draft>0 then a |> paint("#455042",0.48,0.50) else a |> texture("cast_iron",91mm,"#755c3b","#644630") |> coat(0.77+0.22*noise(3mm,0.61,seed: 67),paint("#383c30",0.532,0)) |> coat(salt,paint("#69907b",0.62,0),depth: 0.13mm) |> coat(scuff,paint("#a88553",0.384,1)) |> res(512)
+# The central diffuser goes dark towards its eight stiles. Each open face has its own light pool.
+let pools = near([0mm,663mm,200.5mm],89mm)+near([0mm,663mm,-200.5mm],89mm)+near([213.5mm,663mm,0mm],83mm)+near([-213.5mm,663mm,0mm],83mm)
+let sidepools = near([159.5mm,663mm,159.5mm],62mm)+near([159.5mm,663mm,-159.5mm],62mm)+near([-159.5mm,663mm,159.5mm],62mm)+near([-159.5mm,663mm,-159.5mm],62mm)
+let fringe = ramp("up",640mm,586mm)+ramp("up",689mm,740mm)
+let fiber = noise(2.22mm,0.49,soft: 0.26,seed: 54)*(0.83+0.16*noise(11mm,0.68,seed: 6))
+fn paper(a) = a |> texture("plaster",171mm,"#b89160","#88603a") |> coat(1.13*(pools+sidepools),paint("#ffefba",0.77)) |> coat(0.46*fringe,paint("#483521",0.85)) |> coat(fiber*0.42,paint("#80532c",0.85),depth: 0m-0.05mm)
+fn embers(a) = if draft>0 then a |> paint("#ffda76",0.6) else if powered>0 then paper(a) |> glow("#ffcc80", 2.5) else paper(a) |> res(1024)
+# Compact granite with flecks of mica. Pale crusts sit on worn faces, moss at the wettest footing.
+let spall = noise(3.4mm,0.176,soft: 0.08,seed: 49)*(0.53+0.47*noise(43mm,0.46,seed: 8))
+let chalk = noise(24mm,0.158,soft: 0.06,seed: 16)*noise(7mm,0.49,soft: 0.09,seed: 12)*(0.61+0.39*noise(3.1mm,0.68,seed: 44))
+let damp = noise(86mm,0.7,soft: 0.5,seed: 51)*noise(23mm,0.67,soft: 0.35,seed: 19)
+let tuft = noise(48mm,0.55,soft: 0.046,seed: 131)*(0.1+0.81*noise(14mm,0.72,soft: 0.08,seed: 271)+0.31*noise(4.3mm,0.57,seed: 63))
+let low = ramp("up",111mm,-2mm)+ramp("up",216mm,32mm)*noise(148mm,0.32,soft: 0.27,seed: 777)
+let weather = ramp("+x",39mm,-195mm)*ramp("up",779mm,856mm)*ramp("front",-290mm,-43mm)
+let flake = noise(3.7mm,0.16,soft: 0.12,seed: 43)*noise(19mm,0.48,seed: 865)
+fn stone(a) = if draft>0 then a |> paint("#948677",0.76) else a |> texture("granite",84mm,"#9b8875","#534634") |> coat(0.31+0.32*noise(87mm,0.51,soft: 0.72,seed: 5),texture("stone",218mm,"#88705a","#6b5846")) |> coat(0.92*spall,paint("#33271a",0.81),depth: 0m-0.61mm) |> coat(0.76*flake,paint("#dbc599",0.764),depth: 0.32mm) |> coat(0.72*chalk,texture("granite",46mm,"#d6ceae","#988d77"),depth: 0.53mm)
+fn mineral(a) = if draft>0 then stone(a) else stone(a) |> coat(0.43*low+0.13*damp,dirt(0.66)) |> coat(1.67*(low*tuft),texture("soil",70mm,"#454421","#2f3216"),depth: 2.6mm) |> coat(low*damp*0.4,paint("#454724",0.9),depth: 0.65mm) |> res(2048)
+fn ash(a) = if draft>0 then stone(a) else stone(a) |> coat(0.25*damp,dirt(0.61)) |> res(1024)
+fn karst(a) = if draft>0 then stone(a) else stone(a) |> coat(facing("down",71deg)*0.54+weather*0.46,dirt(0.78)) |> coat(1.7*(weather*tuft),texture("soil",70mm,"#514821","#2f3216"),depth: 3.8mm) |> coat(weather*damp*0.17,paint("#5d5425",0.91),depth: 0.75mm) |> res(2048)
+fn petals(a) = if draft>0 then stone(a) else stone(a) |> coat(0.49*damp,dirt(0.73)) |> res(512)
+
+# The two intersecting vaults have a small pointed shoulder on every face.
+let tunnel = prism(987mm,0mm,-209mm,-29mm,2mm,209mm,-29mm,2mm,192mm,160mm,25mm,182mm,218mm,37mm,165mm,264mm,46mm,120mm,294mm,34mm,67mm,308mm,42mm,31mm,314mm,19mm,18mm,321mm,17mm,0mm,346mm,10.9mm,-18mm,321mm,17mm,-31mm,314mm,19mm,-67mm,308mm,42mm,-120mm,294mm,34mm,-165mm,264mm,46mm,-182mm,218mm,37mm,-192mm,160mm,25mm)
+let pillar = horizontal(rect(755mm,747mm,440mm,83mm)) |> move(0mm,220mm,0mm) |> bevel(21.7mm,4)
+let doorways = pillar - tunnel - (tunnel |> rotate_y(90deg))
+fn curve(h) = 1-0.15*h/440mm-0.046*pow(h/440mm,3)-0.141*pow(h/440mm,11)
+fn legscale(u,h,v) = curve(h)*(1-0.183*pow(u*v/(374mm*374mm),2)*pow(h/440mm,2))
+warp haunch(v) = [x*legscale(x,y,z),y,z*legscale(x,y,z)]
+let legs = doorways |> edges(ridge() and sharp(55deg) and (not in_box(-320mm,-30mm,-320mm,320mm,460mm,320mm)) and in_box(-380mm,22mm,-380mm,380mm,347mm,380mm)) |> bevel_edges(11.8mm,4) |> haunch(1)
+part Kiso at (0mm,0mm,0mm) = mineral(legs)
+# An octagonal pedestal with a chamfered bed for the fire chamber.
+fn trim(h) = 1-0.082*pow(max(0,(462mm-h)/22mm),1)-0.017*pow(max(0,(h-547mm)/9mm),1)
+warp footing(v) = [x*trim(y),y,z*trim(y)]
+let dais = oct(596mm,596mm,116mm,147mm,15mm) |> move(0mm,498mm,0mm) |> bevel(12.2mm,3) |> footing(1)
+part Ukebachi at (0mm,440mm,0mm) = ash(dais)
+# One pierced octagonal stone. Windows are open from both faces through to the lamp.
+let cy = 663mm
+let room = oct(468mm,434mm,214mm,103mm,11mm) |> move(0mm,cy,0mm)
+let core = oct(429mm,403mm,254mm,96mm,8mm) |> move(0mm,cy,0mm)
+fn port(a,b,k) = rect(a,b,777mm,k) |> move(0mm,cy,0mm)
+let walls = room - core - port(169mm,139mm,5mm) - (port(147mm,134mm,6mm) |> rotate_y(90deg)) - (port(82mm,129mm,6mm) |> rotate_y(45deg)) - (port(82mm,129mm,6mm) |> rotate_y(-45deg))
+part Hibukuro at (0mm,556mm,0mm) = ash(walls |> bevel(3.1mm,2))
+# Alabaster diffuser with amber glass exposed in the recesses.
+let wick = oct(427mm,401mm,189mm,95mm,9mm) |> move(0mm,650.5mm,0mm) |> bevel(3mm,2)
+part Light at (0mm,556mm,0mm) = embers(wick)
+# A pierced bronze door outboard of the stone. Opposite grille is fixed by four screws.
+fn obverse(a) = a |> rotate_x(90deg)
+fn screw(d) = obverse(lathe(16,0mm,0mm,d,0mm,d,d*0.24,d*0.92,d*0.39,d*0.6,d*0.54,0mm,d*0.55) - (box(d*1.32,d*0.52,d*0.225) |> move(0mm,d*0.61,0mm)))
+let grid = rect(215mm,188mm,9mm,6mm) - (for i in 0..3: (rect(51mm,65.9mm,16mm,1.2mm) |> move((i-1)*57.5mm,34.75mm,0mm) |> mirror("y")))
+let bead = rect(183mm,154mm,3.92mm,4.1mm) - rect(174mm,145mm,13mm,2.7mm)
+part Frames at (0mm,cy,217mm) = oxide(grid |> edges(ridge() and sharp(51deg)) |> bevel_edges(0.76mm,2) |> move(0mm,cy,221.5mm) |> mirror("z"))
+part Bezels at (0mm,cy,226mm) = oxide(bead |> edges(ridge() and sharp(51deg)) |> bevel_edges(1.04mm,2) |> move(0mm,cy,227.96mm) |> mirror("z"))
+part RearPegs at (0mm,cy,-226mm) = for i in 0..2: alloy(screw(3.16mm) |> rotate_z(21deg+i*35deg) |> rotate_y(180deg) |> move(98.3mm,582.5mm+i*161mm,-226mm) |> mirror("x"))
+part TrimPegs at (0mm,cy,226mm) = for i in 0..2: alloy(screw(3.06mm) |> rotate_z(-17deg+i*39deg) |> move(98.6mm,580.5mm+i*165mm,226mm) |> mirror("x"))
+# Knuckled hinges. Both feet return across the thickness of the door to the stone.
+let fixedwing = rect(14.8mm,33.6mm,15.2mm,2.1mm) |> bevel(0.88mm,2) |> move(118.4mm,0mm,224.6mm)
+let freewing = rect(13.45mm,30.3mm,6.2mm,2.1mm) |> bevel(0.98mm,2) |> move(100.25mm,0mm,229.1mm)
+let pivot = lathe(20,0mm,-19mm,3.52mm,-19mm,4.35mm,-18.35mm,4.35mm,-7.6mm,3.8mm,-7mm,3.8mm,-6.6mm,4.56mm,-6.2mm,4.56mm,6.2mm,3.8mm,6.6mm,3.8mm,7mm,4.35mm,7.6mm,4.35mm,18.35mm,3.52mm,19mm,0mm,19mm) |> move(109.25mm,0mm,232.2mm)
+let hinge = fixedwing + pivot + freewing
+part Hinges at (109.25mm,cy,232.2mm) = for i in 0..2: alloy(hinge |> move(0mm,614mm+i*98mm,0mm))
+part WingScrews at (109.25mm,cy,232.2mm) = for i in 0..2: for j in 0..2: oxide(screw(2.87mm) |> rotate_z(27deg+i*18deg+j*35deg) |> move(99.62mm+j*19.9mm,9.1mm,232.2mm) |> mirror("y") |> move(0mm,614mm+i*98mm,0mm))
+let rest = rect(17mm,35mm,9mm,3mm) |> bevel(0.9mm,2) |> move(-117.7mm,cy,221.5mm)
+let thumb = prism(6.7mm,0mm,-121mm,-10mm,5mm,-99mm,-9.8mm,8mm,-94mm,-5mm,5mm,-94mm,5mm,5mm,-99mm,9.8mm,8mm,-121mm,10mm,5mm) |> bevel(1.21mm,2) |> move(0mm,cy,229.35mm)
+part Strike at (-117.7mm,cy,217mm) = oxide(rest)
+part Thumb at (-100mm,cy,226mm) = alloy(thumb)
+part ThumbPeg at (-101.4mm,cy,232.7mm) = oxide(screw(4.41mm) |> rotate_z(-32deg) |> move(-101.4mm,cy,232.7mm))
+# Slabs of honey-coloured glass bed on the central housing.
+fn frost(a) = a |> glass("#ffe5ae",0.205,0.289)
+fn pane(w,h,f) = frost(rect(w,h,3.2mm,6.6mm) |> bevel(0.75mm,2) |> move(0mm,cy,f+1.6mm))
+part Screens at (0mm,cy,200.5mm) = pane(168.64mm,138.64mm,200.5mm) |> mirror("z")
+part Sides at (213.5mm,cy,0mm) = pane(146.64mm,133.64mm,213.5mm) |> rotate_y(90deg) |> mirror("x")
+part Corners at (159.5mm,cy,159.5mm) = pane(81.64mm,128.64mm,319mm/sqrt(2)) |> rotate_y(45deg) |> mirror("z") |> mirror("x")
+# A broad rounded canopy, carved in one piece.
+let lid = lathe(96,0mm,770mm,272mm,770mm,331mm,772mm,389mm,775mm,437mm,779mm,462mm,783mm,475mm,786mm,484mm,790mm,491mm,795mm,497mm,802mm,500mm,809mm,501mm,815mm,499mm,823mm,495mm,831mm,479mm,848mm,451mm,871mm,417mm,890mm,380mm,907mm,347mm,920mm,299mm,936mm,253mm,948mm,216mm,955mm,165mm,963mm,125mm,968mm,0mm,968mm)
+# A faint waviness around the lip preserves both flat bearing lands.
+fn rim(u,v) = min(1,max(0,(u*u+v*v-273mm*273mm)/(470mm*470mm-273mm*273mm)))
+fn rake(u,v) = 1.52mm*sin(1.7deg/1mm*u+1.2deg/1mm*v)+1.36mm*cos(0.82deg/1mm*u-0.73deg/1mm*v)+0.74mm*sin(3.9deg/1mm*u-2.8deg/1mm*v)
+warp roughlip(k) = [x+rim(x,z)*rake(z,x)*0.93,y+rim(x,z)*rake(x,z),z+rim(x,z)*rake(z+x,x-z)*0.87]
+part Kasa at (0mm,770mm,0mm) = karst(lid |> roughlip(1))
+let plinth = lathe(104,0mm,968mm,105mm,968mm,112mm,969mm,119mm,972mm,122mm,975mm,123mm,979mm,121mm,983mm,117mm,986mm,109mm,988mm,92mm,990mm,0mm,990mm)
+part Horo at (0mm,968mm,0mm) = petals(plinth)
+# Eight stone sepals and the flame share one turned blank, so the creases are carved.
+let pearl = lathe(128,0mm,990mm,65mm,990mm,73mm,993mm,82mm,1000mm,90mm,1013mm,96mm,1027mm,97mm,1036mm,95mm,1045mm,90mm,1053mm,85mm,1059mm,79mm,1062mm,74mm,1061mm,70mm,1058mm,68mm,1053mm,65mm,1044mm,62mm,1044mm,61mm,1054mm,59mm,1067mm,52mm,1076mm,42mm,1084mm,30mm,1090mm,17mm,1095mm,9mm,1098mm,4mm,1099.5mm,0mm,1100mm)
+fn clove(u,v) = 1-8*pow((u*v)/(u*u+v*v+0.01mm*0.01mm),2)
+fn skirt(u,v,h) = min(1,max(0,(u*u+v*v-60mm*60mm)/(81mm*81mm-60mm*60mm)))*min(1,max(0,(h-991mm)/35mm))
+fn valley(u,v,h) = skirt(u,v,h)*(0.65*pow(clove(u,v),2)+0.35*pow(clove(u,v),8))
+fn peak(u,v,h) = skirt(u,v,h)*(1-pow(clove(u,v),2))*min(1,max(0,(h-1033mm)/31mm))
+warp carved(k) = [x*(1-0.127*valley(x,z,y)),y-12.6mm*valley(x,z,y)+6.5mm*peak(x,z,y),z*(1-0.127*valley(x,z,y))]
+part Hoju at (0mm,990mm,0mm) = petals(pearl |> carved(1))
+# Four localized lamps. Set spill=0 to keep only the luminous surface.
+show if powered*spill>0 then (for i in 0..4: bulb("#ffc87b",powered*spill*4.7,range: 0.42m) |> move(sin(i*90deg)*255mm,663mm,cos(i*90deg)*255mm)) else nothing()

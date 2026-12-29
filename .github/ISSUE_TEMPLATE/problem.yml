@@ -1,0 +1,30 @@
+name: Something is wrong
+description: A crash, a wrong shape, a wrong message or a bad picture
+labels: [bug]
+body:
+  - type: textarea
+    id: script
+    attributes:
+      label: The smallest script that shows it
+      description: Paste the .rz text. For an opened file, say which kind it is and attach it if you may share it.
+      render: text
+    validations: { required: true }
+  - type: textarea
+    id: command
+    attributes:
+      label: The command, and what it printed
+      description: Remove private folder names first.
+      render: text
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: Add a picture if it is about looks.
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      placeholder: "reze --version, Windows 11, graphics card"
+    validations: { required: true }

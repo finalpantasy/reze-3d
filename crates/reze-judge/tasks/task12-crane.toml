@@ -1,0 +1,57 @@
+task = 12
+name = "crane"
+size = [3.80, 32.00, 36.00]
+origin = "free"
+triangles = 50000
+image_sizes = [1024, 1024]
+# The stated budget cannot hold base + normal + ORM (C6), so only color images are counted.
+maps_free = true
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9"]
+parts = ["base","mast_{1..8}","slew_ring","cab","jib","counter_jib","counterweight","trolley","hook_block","cable_hoist","cable_trolley","ladder"]
+
+[[clip]]
+name = "slew"
+duration = 8.0
+turn = [{ node = "slew_ring", axis = "y", angle = 180 }]
+[[clip]]
+name = "lift"
+duration = 6.0
+move = [{ node = "trolley", axis = "z", travel = 15.0 }, { node = "hook_block", axis = "y", travel = 12.0 }]
+
+[[pivot]]
+node = "slew_ring"
+kind = "center"
+axes = "xz"
+
+[[pair]]
+a = "trolley"
+b = "mast_8"
+[[pair]]
+a = "hook_block"
+b = "jib"
+
+[[x]]
+id = "X-mast-lattice"
+kind = "lattice"
+part = "mast_4"
+min = 0.60
+[[x]]
+id = "X-jib-lattice"
+kind = "lattice"
+part = "jib"
+along = "z"
+min = 0.60
+[[x]]
+id = "X-cable-ends"
+kind = "gap"
+clip = "lift"
+a = "cable_hoist"
+b = ["trolley", "hook_block"]
+max_mm = 10
+[[x]]
+id = "X-hook-under"
+kind = "under"
+clip = "lift"
+a = "trolley"
+b = "hook_block"
+tol_mm = 10

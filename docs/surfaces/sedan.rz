@@ -1,0 +1,40 @@
+# A small four-door body: one skin, with hood, doors and glass cut out of it.
+# ring(z, roof edge radius, sill x,y, middle x,y, belt x,y, roof x,y) lists the right half from bottom to top.
+fn ring(z, soft, sx, sy, mx, my, bx, by, rx, ry) =
+  half(0.05, sx,sy,8cm, mx,my,30cm, bx,by,24cm, rx,ry,soft) |> move(0m, 0m, z)
+let body = skin(8cm, 7cm,
+  ring(0m-2.08m, 40cm, 62cm,34cm, 72cm,58cm, 69cm,84cm, 44cm,97cm),
+  ring(0m-1.70m, 40cm, 69cm,27cm, 80cm,56cm, 76cm,86cm, 47cm,99cm),
+  ring(0m-1.30m, 38cm, 73cm,22cm, 85cm,55cm, 80cm,89cm, 50cm,110cm),
+  ring(0m-0.70m, 34cm, 74cm,20cm, 86cm,54cm, 80cm,91cm, 54cm,138cm),
+  ring(0.12m, 34cm,    74cm,20cm, 86cm,54cm, 80cm,90cm, 54cm,141cm),
+  ring(0.98m, 40cm,    74cm,20cm, 86cm,53cm, 79cm,87cm, 54cm,93cm),
+  ring(1.55m, 40cm,    72cm,22cm, 83cm,51cm, 76cm,79cm, 50cm,85cm),
+  ring(2.08m, 40cm,    60cm,30cm, 71cm,48cm, 67cm,66cm, 44cm,71cm))
+# side outlines: x runs toward the tail, y is up
+fn side(o) = o |> rotate_y(90deg) |> move(1.2m, 0m, 0m)
+fn top(o) = o |> rotate_x(-90deg) |> move(0m, 1.8m, 0m)
+let hood = top(outline(0.02, 0m-58cm,0m-1.84m,9cm, 58cm,0m-1.84m,9cm, 62cm,0m-1.06m,9cm, 0m-62cm,0m-1.06m,9cm))
+let door = side(outline(0, 0m-68cm,30cm,5cm, 29cm,30cm,5cm, 33cm,87cm,4cm, 0m-68cm,85cm,4cm))
+let rear = side(outline(0, 34cm,30cm,5cm, 90cm,32cm,16cm, 1.10m,88cm,5cm, 38cm,87cm,4cm))
+let window = side(outline(0.01, 0m-55cm,95cm,3cm, 30cm,95cm,3cm, 30cm,1.27m,4cm, 0m-12cm,1.27m,10cm))
+let quarter = side(outline(0.01, 35cm,95cm,3cm, 1.12m,97cm,4cm, 78cm,1.26m,10cm, 35cm,1.27m,4cm))
+let shield = top(outline(0.02, 0m-58cm,0m-86cm,8cm, 58cm,0m-86cm,8cm, 42cm,0m-34cm,8cm, 0m-42cm,0m-34cm,8cm))
+let back = top(outline(0.02, 0m-42cm,95cm,8cm, 42cm,95cm,8cm, 52cm,1.36m,8cm, 0m-52cm,1.36m,8cm))
+fn other(o) = o |> scale(-1, 1, 1)
+fn hole(b, o) = opening(b, o, 4mm, 2cm)
+fn both(b, o) = hole(hole(b, o), other(o))
+let arches = (for i in 0..2: cylinder(33cm, 30cm, 72) |> rotate_z(-90deg) |> move(62cm, 32cm, 1.32m - i*2.62m)) |> mirror("x")
+fn coat(s) = s |> lacquer("#0b0d12", 0.12)
+fn loose(o) = panel(body, o, 4mm, 2cm)
+fn pane(o) = loose(o) |> glass("#05070a", 0.92, 0.03)
+show coat(hole(hole(hole(both(both(both(both(body, door), rear), window), quarter), hood), shield), back) - arches)
+show pane(window) + pane(other(window)) + pane(quarter) + pane(other(quarter)) + pane(shield) + pane(back)
+part hood at (0m, 95cm, 1.05m) = coat(loose(hood))
+part door_left at (85cm, 60cm, 66cm) = coat(loose(door))
+part door_right at (0m-85cm, 60cm, 66cm) = coat(loose(other(door)))
+part rear_left at (85cm, 60cm, 0m-35cm) = coat(loose(rear))
+part rear_right at (0m-85cm, 60cm, 0m-35cm) = coat(loose(other(rear)))
+let wheel = (cylinder(30cm, 19cm, 64) |> bevel(2cm, 4) |> paint("#141414", 0.8))
+  + (cylinder(20cm, 19.6cm, 48) |> paint("#9a9ea6", 0.3, 1))
+part wheels = (for i in 0..2: wheel |> rotate_z(-90deg) |> move(63cm, 30cm, 1.32m - i*2.62m)) |> mirror("x")

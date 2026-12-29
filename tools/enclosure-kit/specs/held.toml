@@ -1,0 +1,16 @@
+body = [158, 112, 29]
+wall = 2.5
+radius = 14
+lid = 2.5
+lip = 2.7
+gap = 0.25
+seal = 0.65
+web = 1.25
+bolt = 3
+inset = 15
+side = "x"
+colors = ["194941","EAE1C4","8CCDB0","194941"]
+devices = [{id="trim",x=-24.5,z=7.5,bore=21,depth=14,label="TRIM",color="285248",dial=true}]
+mounts = [[0,-35,4.5],[0,35,4.5]]
+vents = [{id="grille",x=29,z=-3,length=32,width=2.5,pitch=4.5,count=13}]
+keep = [[23,0,43,55,12]]

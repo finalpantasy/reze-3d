@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Variant review · Reze</title>
+<style>
+:root { color-scheme:dark; --bg:#0d1117; --card:#151b23; --line:#303944; --ink:#f0f6fc; --muted:#a1adbb; --green:#5fe0b4; --gold:#ffd08c }
+* { box-sizing:border-box }
+[hidden] { display:none!important }
+body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif; font-variant-numeric:tabular-nums }
+header { background:var(--card); border-bottom:1px solid var(--line) }
+nav,main { max-width:1680px; margin:auto; padding:0 clamp(16px,3.3vw,62px) }
+nav,.row,.between { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+nav { min-height:68px; gap:10px; font-size:15px; font-weight:500 }
+nav svg { width:32px }
+nav strong { font-size:22px; letter-spacing:-1px }
+nav span,p,.dim { color:var(--muted) }
+nav button { margin-left:auto }
+.between { justify-content:space-between }
+main { margin-top:26px; margin-bottom:48px }
+h1,h2,p { margin:0; overflow-wrap:anywhere }
+h1 { font-size:clamp(23px,2.4vw,32px); letter-spacing:-.8px; font-weight:620; line-height:1.3 }
+h2 { font-size:18px }
+p { margin-top:5px }
+button,select { cursor:pointer; font:inherit; color:inherit; border:1px solid #404b57; background:#1e2732; border-radius:7px; padding:8px 13px; font-weight:550 }
+select { font-size:13px; padding:8px 6px }
+button:hover,select:hover { border-color:var(--green) }
+:focus-visible { outline:3px solid #91caff; outline-offset:3px }
+button.primary { background:var(--green); color:#052d21; border-color:transparent }
+button.primary:hover { background:#98f3d6 }
+button:disabled { opacity:.55; cursor:auto }
+#notice { padding:12px 15px; margin-bottom:14px; border:1px solid var(--gold); border-radius:10px; color:var(--gold); overflow-wrap:anywhere }
+#start { max-width:740px; padding:72px 24px; margin:10vh auto; border:1px dashed #536474; background:var(--card); border-radius:15px; text-align:center }
+#start p { max-width:450px; margin:14px auto 24px; font-size:16px }
+code,textarea,.tag { font:13px/1.55 ui-monospace,Consolas,monospace }
+code { color:var(--ink) }
+body.drag:after { content:'Drop the files from one vary run'; position:fixed; inset:16px; display:grid; place-items:center; z-index:3; background:#102521ee; font-size:22px; border:2px dashed var(--green); border-radius:16px; pointer-events:none }
+#toolbar { margin:18px 0; gap:10px }
+#filters { display:flex; flex-wrap:wrap; gap:6px }
+#filters button { border:1px solid transparent; background:transparent; color:var(--muted); font-size:13px; padding:7px 10px }
+#filters button[aria-pressed=true] { color:var(--green); background:#18342f; border-color:#2b6651 }
+#filters button:hover { border-color:#526572 }
+#work { display:grid; grid-template-columns:minmax(0,1fr) clamp(330px,28vw,420px); align-items:start; gap:24px }
+#grid { display:grid; gap:15px; grid-template-columns:repeat(auto-fill,minmax(min(240px,100%),1fr)) }
+.card { display:flex; flex-direction:column; text-align:left; background:var(--card); padding:0; min-width:0; overflow:hidden; border-color:var(--line); border-radius:11px; position:relative; font-weight:400 }
+.card[aria-pressed=true] { box-shadow:0 0 0 1px var(--green); border-color:var(--green) }
+.card .info { padding:12px 14px; display:grid; gap:7px; overflow-wrap:anywhere }
+.card .info b { font-size:15px; font-weight:650 }
+.card .info div { font-size:13px }
+.card .between { gap:4px }
+.card .dim { font-size:12px }
+.tag { font-weight:bold; background:#101820df; border-radius:5px; padding:2px 8px; position:absolute; left:10px; top:10px; color:#fff }
+.card[aria-pressed=true] .tag { color:#082e22; background:var(--green) }
+.status { font-size:12px; font-weight:600; display:inline-flex; align-items:center; gap:6px }
+.status:before { content:''; width:7px; height:7px; border-radius:100%; background:currentColor }
+.pass { color:var(--green) }
+.pending { color:var(--gold) }
+.fail { color:#ff9c98 }
+.unknown { color:#b4c5dc }
+#inspector { position:sticky; top:12px; border-radius:12px; background:var(--card); border:1px solid var(--line); min-width:0; overflow:hidden }
+.block { padding:15px 17px; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+.block:last-child { border:0 }
+#stage { position:relative; overflow:hidden; background:#242d37; --split:50% }
+canvas { width:100%; display:block; object-fit:contain }
+.card canvas { flex:none; min-height:78px; max-height:min(42vh,320px) }
+#stage canvas { min-height:110px; max-height:44vh }
+.placeholder { min-height:128px; display:grid; place-items:center; background:#202a36; color:#becad8; font-size:13px; text-align:center }
+#ref { position:absolute; inset:0; clip-path:inset(0 calc(100% - var(--split)) 0 0) }
+#split { appearance:none; position:absolute; width:100%; height:100%; margin:0; inset:0; background:transparent; cursor:ew-resize; touch-action:pan-y }
+#split:focus-visible { outline-offset:-4px }
+#split::-webkit-slider-thumb { appearance:none; width:4px; height:1600px; background:white; box-shadow:0 0 5px #0007 }
+#split::-moz-range-thumb { width:4px; height:1600px; background:white; border:0 }
+#labels { position:absolute; inset:10px 10px auto; display:flex; justify-content:space-between; pointer-events:none }
+#labels span { border-radius:5px; background:#0d1117e6; padding:3px 8px; font-weight:bold; font-size:12px }
+#pin { padding:6px 10px; font-size:13px }
+table { width:100%; font-size:13px; border-spacing:0; table-layout:fixed }
+th,td { text-align:right; padding:4px 0; overflow-wrap:anywhere }
+th:first-child,td:first-child { text-align:left; color:var(--muted); font-weight:400 }
+td:last-child:not(:nth-child(2)) { color:#a4bcda }
+#details { margin-top:8px; font-size:13px }
+#details p { white-space:pre-line }
+#replaceOption { gap:6px; margin-bottom:8px; font-size:13px; cursor:pointer }
+#replaceSet { margin:0; accent-color:var(--green) }
+#copy { width:100% }
+#payload { display:block; width:100%; margin-top:10px; padding:10px; background:var(--bg); color:var(--ink); border:1px solid var(--line); border-radius:7px; resize:vertical }
+#intro .dim,.hint { font-size:13px }
+.hint { display:block; color:var(--muted); margin-top:10px }
+@media(min-width:1180px) { #grid { grid-template-columns:repeat(3,minmax(0,1fr)) } }
+@media(max-width:960px) { #work { gap:14px; grid-template-columns:minmax(0,1fr) 314px } #grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px } }
+@media(max-width:760px) {
+  nav { min-height:58px; padding-block:6px; font-size:13px; gap:6px } nav strong { font-size:19px } nav svg { width:24px }
+  nav button { font-size:12px; padding:7px 9px }
+  #work { display:flex; flex-direction:column } #inspector,#grid { width:100% } #inspector { position:static }
+  #grid { display:flex; overflow-x:auto; padding:4px 3px 13px; scroll-snap-type:x proximity }
+  #work>div { width:100% } .card { flex:0 0 155px; scroll-snap-align:start }
+  .card .info { padding:8px; gap:2px } .card .info .dim { display:none } .card .info b { font-size:13px }
+  #toolbar { margin:12px 0 } #filters { gap:0 } #filters button { padding:5px 7px }
+  .hint { font-size:12px } main { margin-top:15px }
+}
+</style>
+<header><nav><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 98"><g ><path d="M6 20L32 20L68 56L94 41L58 5L32 5Z" fill="#5fe0b4" stroke="#5fe0b4" stroke-width=".4" stroke-linejoin="round"/><path d="M68 56L32 92L58 77L94 41Z" fill="#0a6446" stroke="#0a6446" stroke-width=".4" stroke-linejoin="round"/><path d="M6 20L32 20L68 56L32 92L6 92L42 56Z" fill="#12b47c" stroke="#12b47c" stroke-width=".4" stroke-linejoin="round"/></g></svg><strong>Reze</strong><span> / </span>Variant review
+<button id="open">Open files</button></nav></header>
+<main>
+<input id="files" type="file" accept=".json,.png,application/json,image/png" multiple hidden>
+<div id="notice" role="alert" tabindex="-1" hidden></div>
+<section id="start">
+<h1>Review a variation run</h1>
+<p>Choose or drop <code>variants.json</code> and <code>contact_sheet.png</code> together, or open just the manifest for measurements and checks.</p>
+<button class="primary" id="choose">Choose run files</button>
+<span class="hint">From <code>reze vary</code> or the MCP vary tool. Files stay on this device.</span>
+</section>
+<section id="app" hidden>
+<div class="between" id="intro"><div><h1 id="title"></h1><p id="summary"></p></div>
+<div class="row"><select id="sort" aria-label="Sort variants"><option value="grid">Sheet order</option><option value="triangles">Fewest triangles</option><option value="glb_bytes">Smallest file</option><option value="build_ms">Fastest build</option><option value="width">Narrowest</option></select>
+<select id="unit" aria-label="Dimension units"><option value="mm">mm</option><option value="m">m</option><option value="in">in</option></select></div></div>
+<div id="toolbar" class="between"><div id="filters"></div><span class="dim" id="count"></span></div>
+<div id="work">
+<div><div id="grid" role="group" aria-label="Variants" aria-describedby="guide"></div><span class="hint" id="guide"></span></div>
+<aside id="inspector">
+<div class="block"><div class="between"><h2 id="name"></h2><button id="pin"></button></div><p id="params"></p></div>
+<div id="stage"><div id="current"></div><div id="ref"></div><input id="split" type="range" min="0" max="100" value="50" aria-label="Reference image width"><div id="labels"></div></div>
+<div class="block" id="values"><table id="metrics" aria-label="Variant measurements"></table></div>
+<div class="block"><span id="status" class="status"></span><div id="details" role="region" aria-labelledby="name status"></div></div>
+<div class="block">
+<label class="row" id="replaceOption"><input type="checkbox" id="replaceSet">Replace active overrides</label>
+<button class="primary" id="copy">Copy MCP settings</button>
+<textarea id="payload" readonly rows="6" aria-label="MCP settings" hidden></textarea><span id="feedback" class="hint" role="status"></span></div>
+</aside></div>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const node = (tag, text, cls) => {
+  const el = document.createElement(tag);
+  if (text !== undefined) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+};
+let run, active, pinned, filter, rows, image, revision = 0;
+const goodInt = n => Number.isSafeInteger(n) && n >= 0;
+const finite = n => Number.isFinite(n) && n >= 0;
+const string = x => typeof x === 'string';
+const checksum = x => string(x) && /^[0-9a-f]{64}$/i.test(x);
+const strings = a => Array.isArray(a) && a.every(string);
+const ready = v => v.failed == null;
+const baseName = s => s.split(/[\\/]/).pop();
+
+function validate(data) {
+  const {variants,rows,cols} = data;
+  if (!string(data.script) || !goodInt(rows) || !goodInt(cols) || !rows || !cols ||
+      rows>16 || cols>16 || !Array.isArray(variants) || !variants.length || variants.length>16)
+    throw Error('Expected a Reze vary manifest with 1 to 16 variants.');
+  const ids = new Set(), cells = new Set();
+  for (const v of variants) {
+    const cell = v.row * cols + v.col;
+    if (!goodInt(v.row) || !goodInt(v.col) || v.row>=rows || v.col>=cols ||
+        v.id!==String.fromCharCode(65+v.row)+(v.col+1) || ids.has(v.id) || cells.has(cell) ||
+        (ready(v) && v.glb!==undefined && v.glb!==v.id+'.glb') ||
+        !Array.isArray(v.params) || !v.params.length ||
+        !v.params.every(p => strings(p) && p.length===2 && /^[A-Za-z_]\w*$/.test(p[0]) && p[1].trim() && !p[1].includes(',')) ||
+        new Set(v.params.map(p => p[0])).size !== v.params.length)
+      throw Error('Invalid or inconsistent variant ID, grid cell, model or parameter.');
+    ids.add(v.id);
+    cells.add(cell);
+    if (ready(v)) {
+      const e = v.expect;
+      if (!Array.isArray(v.bounds_m) || v.bounds_m.length!==3 || !v.bounds_m.every(finite) ||
+          ![v.triangles,v.glb_bytes,v.check_errors,v.check_warnings].every(goodInt) ||
+          !finite(v.build_ms) || typeof v.check_clean!=='boolean' ||
+          !strings(v.not_checked ?? []) || !strings(v.problems ?? []) || (v.brief != null && !string(v.brief)) ||
+          (e != null && (!goodInt(e.of) || !goodInt(e.failed) || e.failed>e.of || !string(e.text))))
+        throw Error('Invalid measurements or check data for ' + v.id + '.');
+    } else if (!string(v.failed)) throw Error('Invalid build failure for ' + v.id + '.');
+  }
+  // Reze fills the grid row by row. Failed builds keep their original cells.
+  if (cols>variants.length || Math.ceil(variants.length/cols)!==rows || Math.max(...cells)!==variants.length-1)
+    throw Error('Missing cells in the variation grid.');
+  return data;
+}
+function verdict(v) {
+  if (!ready(v)) return ['fail','Build failed'];
+  if (v.check_errors) return ['fail','Geometry error'];
+  if (v.expect?.failed) return ['fail','Brief failed'];
+  if (v.not_checked?.length) return ['pending','Incomplete'];
+  if (!v.check_clean) return ['pending','Review needed'];
+  if (v.check_warnings) return ['pending','Warnings'];
+  if (v.problems?.length) return ['pending','Review needed'];
+  if (!v.expect?.of) return ['unknown','Geometry only'];
+  // Legacy rows don't record skipped checks. Never infer a pass from a partial record.
+  if (!Array.isArray(v.not_checked) || v.brief!==v.expect.of+'/'+v.expect.of+' expect pass')
+    return ['pending','Check details missing or inconsistent'];
+  return ['pass','Checks passed'];
+}
+// Dimensions alone can mistake two rows of small tiles for one row of large ones.
+// Scan borders in the first row and column, and check empty cells in the last row.
+function matchesGrid(bitmap, stride, vertical, offset=8, count=Infinity) {
+  const c = node('canvas');
+  c.width = vertical ? 1 : bitmap.width;
+  c.height = vertical ? bitmap.height : 1;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(bitmap,vertical ? offset : 0,vertical ? 0 : offset,c.width,c.height,0,0,c.width,c.height);
+  const px = ctx.getImageData(0,0,c.width,c.height).data;
+  const gap = [24,27,32,255], edge = [62,70,82,255];
+  for (let i=0; i<px.length/4; i++) {
+    const color = i%stride<8 || i>=count*stride ? gap : edge;
+    for (let k=0; k<4; k++) if (px[i*4+k]!==color[k]) return false;
+  }
+  return true;
+}
+function sheetLayout(data, bitmap, demo=false) {
+  // vary.rs uses 8 px padding, 34 px headers and 24 px footers.
+  const strideX = (bitmap.width-8)/data.cols, strideY = (bitmap.height-8)/data.rows;
+  const width = strideX-16, height = strideY-74;
+  const last = data.rows-1;
+  if (![width,height].every(n => goodInt(n) && n>=128 && n<=1024) ||
+      (!demo && (!matchesGrid(bitmap,strideX,false) || !matchesGrid(bitmap,strideY,true) ||
+        (last>0 && !matchesGrid(bitmap,strideX,false,8+last*strideY,data.variants.length-last*data.cols)))))
+    throw Error('The PNG does not match this sheet layout. Showing measurements only.');
+  return {bitmap,strideX,strideY,width,height};
+}
+function preview(v) {
+  if (!image || !ready(v)) return node('div',ready(v) ? 'No contact sheet' : 'Build failed','placeholder');
+  const {bitmap,strideX,strideY,width,height} = image;
+  const c = node('canvas');
+  c.width = width;
+  c.height = height;
+  c.setAttribute('aria-label','Preview of ' + v.id);
+  c.getContext('2d').drawImage(bitmap,12+v.col*strideX,42+v.row*strideY,width,height,0,0,width,height);
+  return c;
+}
+const num = (v,n=3) => v.toLocaleString('en-US',{maximumFractionDigits:n});
+const scale = n => n * ({mm:1000,m:1,in:1/0.0254}[$('unit').value]);
+const dim = v => num(scale(v),5);
+const badge = v => node('span',verdict(v)[1],'status ' + verdict(v)[0]);
+const params = v => v.params.map(([k,x]) => k + ' = ' + x).join('   ·   ');
+const filters = [
+  ['All',() => true],
+  ['Checks passed',v => verdict(v)[0]==='pass'],
+  ['Geometry only',v => verdict(v)[0]==='unknown'],
+  ['Review',v => verdict(v)[0]==='pending'],
+  ['Failed',v => verdict(v)[0]==='fail']
+];
+
+function drawGrid() {
+  $('filters').replaceChildren();
+  for (const [i,[label,keep]] of filters.entries()) {
+    const count = run.variants.filter(keep).length;
+    if (!count) continue;
+    const button = node('button',label + '  ' + count);
+    button.setAttribute('aria-pressed',filter===i);
+    button.onclick = () => { filter=i; drawGrid(); $('filters').querySelector('[aria-pressed=true]').focus(); };
+    $('filters').append(button);
+  }
+  const key = $('sort').value;
+  const order = v => v.row * run.cols + v.col;
+  const score = v => !ready(v) ? Infinity : key==='width' ? v.bounds_m[0] : v[key];
+  rows = run.variants.filter(filters[filter][1]);
+  rows.sort((a,b) => (key==='grid' ? 0 : score(a)-score(b)) || order(a)-order(b));
+  if (!rows.includes(active)) active = rows[0];
+  $('count').textContent = rows.length + ' of ' + run.variants.length + ' shown';
+  $('grid').replaceChildren();
+  for (const v of rows) {
+    const card = node('button',undefined,'card');
+    const info = node('div',undefined,'info'), top = node('div',undefined,'between');
+    const title = v.params.map(([,x]) => x).join(' · ');
+    top.append(node('b',title || v.id),badge(v));
+    info.append(top);
+    info.append(node('div',ready(v) ?
+      v.bounds_m.map(dim).join(' × ') + ' ' + $('unit').value + '  ·  ' + num(v.triangles) + ' tris'
+      : 'Select to see the error','dim'));
+    card.title = params(v);
+    card.append(preview(v),node('span',v.id,'tag'),info);
+    card.onclick = () => { active=v; inspect(); };
+    $('grid').append(card);
+  }
+  inspect();
+}
+
+// Sorting and changing units replace the card elements. Reveal the same selection
+// inside the mobile strip without scrolling the page away from the inspector.
+function revealSelection() {
+  const grid = $('grid');
+  if (!(grid.scrollWidth>grid.clientWidth)) return;
+  const area = grid.getBoundingClientRect();
+  const card = grid.children[rows.indexOf(active)].getBoundingClientRect();
+  if (card.left<area.left) grid.scrollLeft += card.left-area.left-4;
+  else if (card.right>area.right) grid.scrollLeft += card.right-area.right+4;
+}
+
+function metrics(v,ref) {
+  const table = $('metrics');
+  table.replaceChildren();
+  $('values').hidden = !ready(v);
+  if (!ready(v)) return;
+  function row(items,tag='td') {
+    const tr = node('tr');
+    for (const label of items) tr.append(node(tag,label));
+    table.append(tr);
+  }
+  const unit = $('unit').value;
+  if (ref) row(['Metric',ref.id,v.id,'Change'],'th');
+  const add = (key,read,format) => {
+    const n = read(v), cells = [key];
+    if (ref) cells.push(format(read(ref)));
+    cells.push(format(n));
+    if (ref) {
+      const d = n - read(ref);
+      cells.push((d>0 ? '+' : '') + format(d));
+    }
+    row(cells);
+  };
+  ['Width','Height','Depth'].forEach((k,i) => add(k+' ('+unit+')',x=>x.bounds_m[i],dim));
+  add('Triangles',x=>x.triangles,n=>num(n));
+  add('File (KiB)',x=>x.glb_bytes/1024,n=>num(n,1));
+  if (!run.demo) add('Build (ms)',x=>x.build_ms,n=>num(n,1));
+}
+
+function inspect() {
+  const v = active, ref = pinned !== v && ready(v) ? pinned : null;
+  [...$('grid').children].forEach((el,i) => {
+    // Tab moves from the selected variant to its inspector. Arrows move within the strip.
+    el.tabIndex = rows[i]===v ? 0 : -1;
+    el.setAttribute('aria-pressed',rows[i]===v);
+    const tag = rows[i].id + (rows[i]===pinned ? ' · pinned' : '');
+    el.querySelector('.tag').textContent = tag;
+    el.setAttribute('aria-label',tag + ' · ' + el.title + ' · ' + verdict(rows[i])[1]);
+  });
+  revealSelection();
+  $('name').textContent = 'Variant ' + v.id;
+  $('params').textContent = params(v);
+  $('pin').textContent = pinned ? 'Unpin ' + pinned.id : 'Pin for comparison';
+  $('pin').disabled = !ready(v) && !pinned;
+  $('guide').textContent = pinned ?
+    'Pinned ' + pinned.id + '. Use ← and → to compare measurements' + (image ? ' and adjust the divider to compare images.' : '.') :
+    'Select a variant to inspect it. Pin one to compare it with another. Use ← and → to move between variants.';
+  $('stage').hidden = !image || !ready(v);
+  $('current').replaceChildren(preview(v));
+  $('ref').replaceChildren();
+  $('labels').replaceChildren();
+  $('split').hidden = !ref || !image;
+  if (ref && image) {
+    $('split').setAttribute('aria-label','Pinned ' + ref.id + ' width against ' + v.id);
+    $('ref').append(preview(ref));
+    $('labels').append(node('span',ref.id + ' · pinned'),node('span',v.id));
+    $('split').oninput();
+  }
+  metrics(v,ref);
+  const [color,status] = verdict(v);
+  $('status').className = 'status ' + color;
+  $('status').textContent = status;
+  const lines = $('details');
+  // A failed build can have no enabled actions in the inspector.
+  lines.tabIndex = color==='fail' || color==='pending' ? 0 : -1;
+  lines.replaceChildren();
+  const note = s => lines.append(node('p',s));
+  if (!ready(v)) note(v.failed);
+  else {
+    note(v.check_errors + ' geometry errors · ' + v.check_warnings + ' warnings');
+    const e = v.expect;
+    note(e?.of ? (e.of-e.failed) + ' of ' + e.of + ' requirements met' : 'No measured brief in this manifest.');
+    if (e?.text) note(e.text);
+    for (const msg of v.not_checked || []) note('Skipped · ' + msg);
+    for (const msg of v.problems || []) note(msg);
+  }
+  copyHint();
+}
+
+function copyHint() {
+  const v = active;
+  $('replaceSet').disabled = $('copy').disabled = !ready(v) || !v.params.length;
+  $('payload').hidden = true;
+  $('feedback').textContent = !ready(v) ? 'No model was built.' :
+    run.demo ? 'Example settings only. Open your own run for its parameter names.' :
+    $('replaceSet').checked ? 'Requires make with replace_set. Omitted values come from the current script.' :
+    'Use with make on the same script. Other active overrides stay in effect.';
+}
+
+function notice(message) {
+  $('notice').hidden = !message;
+  $('notice').textContent = message;
+  if (message) $('notice').focus();
+}
+// Decode the bytes we actually checked. Older sheets can only be checked by layout.
+async function checkedSheet(png,expected) {
+  if (expected===undefined) return png;
+  if (!checksum(expected))
+    throw Error('Invalid PNG checksum in variants.json.');
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle?.digest) throw Error('This browser cannot verify the PNG checksum.');
+  const bytes = await png.arrayBuffer();
+  const digest = await subtle.digest('SHA-256',bytes);
+  const actual = Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+  if (actual!==expected.toLowerCase())
+    throw Error('PNG checksum mismatch. Choose contact_sheet.png from this run.');
+  return new Blob([bytes],{type:'image/png'});
+}
+
+async function loadRun(manifest,png,demo=false) {
+  const rev = ++revision;
+  let next, warning = '';
+  try {
+    // A phone picker may supply one file at a time. Only attach to a known checksum.
+    const attach = manifest===null;
+    const data = attach ? run : validate(JSON.parse(await manifest.text()));
+    data.demo = demo;
+    // Only the bundled illustration omits the skipped-check list and uses a JPEG.
+    if (demo) for (const v of data.variants) v.not_checked ??= [];
+    if (png) {
+      let bitmap, sheet;
+      try {
+        sheet = demo ? png : await checkedSheet(png,data.contact_sheet_sha256);
+        if (rev!==revision) return;
+        bitmap = await createImageBitmap(sheet);
+        next = sheetLayout(data,bitmap,demo);
+      } catch (err) {
+        bitmap?.close();
+        const reason = sheet ? 'Choose the original contact_sheet.png from this run.' :
+          (err?.message || 'Could not verify the PNG checksum.');
+        warning = 'Showing measurements only. ' + reason;
+      }
+    }
+    if (rev!==revision) { next?.bitmap.close(); return; }
+    image?.bitmap.close();
+    image = next;
+    if (!attach) {
+      run = data;
+      pinned = active = null;
+      filter = 0;
+      $('sort').value = 'grid';
+      $('replaceSet').checked = false;
+      $('sort').querySelector('[value=build_ms]').hidden = demo;
+      $('split').value = 50;
+      $('split').oninput();
+    }
+    $('title').textContent = demo ? 'Radio study' : baseName(run.script);
+    const n = run.variants.filter(ready).length;
+    $('summary').textContent = (demo ? 'Blender demo · Illustrative checks · ' : '') +
+      n + ' of ' + run.variants.length + ' built' + (image ? '  ·  Common scale' : '  ·  Measurements only');
+    if (image && !demo) $('summary').textContent +=
+      run.contact_sheet_sha256 ? '  ·  PNG checksum matched' : '  ·  Grid checked only (no checksum)';
+    if (canAttach()) $('summary').textContent += '  ·  Open contact_sheet.png to add images.';
+    $('start').hidden = true;
+    $('app').hidden = false;
+    drawGrid();
+    notice(warning);
+  } catch(err) {
+    if (rev===revision) notice('Could not open run. ' + err.message + (run ? ' Keeping the previous run.' : ''));
+  }
+}
+function canAttach() {
+  return !image && !!run && !run.demo && checksum(run.contact_sheet_sha256);
+}
+function openFiles(files) {
+  const manifests = [...files].filter(f=>f.name.toLowerCase()==='variants.json');
+  const sheets = [...files].filter(f=>f.name.toLowerCase()==='contact_sheet.png');
+  if (files.length===1 && sheets.length===1 && canAttach()) return loadRun(null,sheets[0]);
+  if (manifests.length!==1 || sheets.length>1) {
+    revision++;
+    return notice('Choose one variants.json and, optionally, contact_sheet.png from the same run.');
+  }
+  return loadRun(manifests[0],sheets[0]);
+}
+
+$('files').onchange = e => { openFiles(e.target.files); e.target.value=''; };
+$('open').onclick = $('choose').onclick = () => $('files').click();
+document.ondragover = e => { e.preventDefault(); document.body.classList.add('drag'); };
+document.ondragleave = e => { if (!e.relatedTarget) document.body.classList.remove('drag'); };
+document.ondrop = e => {
+  e.preventDefault();
+  document.body.classList.remove('drag');
+  openFiles(e.dataTransfer.files);
+};
+$('sort').onchange = $('unit').onchange = drawGrid;
+$('pin').onclick = () => {
+  pinned = pinned ? null : active;
+  $('split').value = 50;
+  $('split').oninput();
+  inspect();
+};
+$('split').oninput = () => {
+  const pct = Number($('split').value);
+  $('stage').style.setProperty('--split',pct+'%');
+  const [left,right] = $('labels').children;
+  if (left && right) {
+    left.style.visibility = pct===0 ? 'hidden' : 'visible';
+    right.style.visibility = pct===100 ? 'hidden' : 'visible';
+  }
+};
+document.onkeydown = e => {
+  if (!run || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+      ['SELECT','INPUT','TEXTAREA'].includes(e.target.tagName) || !['ArrowLeft','ArrowRight'].includes(e.key)) return;
+  e.preventDefault();
+  const i = (rows.indexOf(active)+(e.key==='ArrowLeft' ? -1 : 1)+rows.length)%rows.length;
+  active = rows[i];
+  inspect();
+  $('grid').children[i].focus({preventScroll:true});
+  $('grid').children[i].scrollIntoView({block:'nearest',inline:'nearest'});
+};
+$('replaceSet').onchange = copyHint;
+$('copy').onclick = async () => {
+  const v = active, replace = $('replaceSet').checked;
+  const current = () => active===v && $('replaceSet').checked===replace;
+  const args = {set:Object.fromEntries(v.params)};
+  if (replace) args.replace_set = true;
+  const payload = JSON.stringify(args,null,2);
+  try {
+    await navigator.clipboard.writeText(payload);
+    if (current()) $('feedback').textContent = 'Copied ' + v.id + ' settings for make.';
+  } catch {
+    if (!current()) return;
+    $('payload').value = payload;
+    $('payload').hidden = false;
+    $('feedback').textContent = 'Copy the selected settings for make.';
+    $('payload').focus();
+    $('payload').select();
+  }
+};
+</script>
+</html>

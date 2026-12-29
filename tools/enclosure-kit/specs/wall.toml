@@ -1,0 +1,18 @@
+body = [98, 150, 46]
+wall = 3.5
+radius = 12
+lid = 4
+lip = 3
+gap = 0.4
+seal = 1
+web = 2
+bolt = 4
+inset = 16
+side = "x"
+colors = ["42565A","F4C24C","232F36","1B303E"]
+mounts = [[-17,-48,5], [17,-48,5], [-17,48,5], [17,48,5]]
+devices = [
+ {id="isolate",x=0,z=11,bore=28,depth=26,label="ISOLATE",color="BB3823",dial=true},
+ {id="live",x=0,z=-32,bore=9,depth=13,label="ON",color="2EAB7A"}
+]
+keep = [[0,32,35,12,12]]

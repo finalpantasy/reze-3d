@@ -1,0 +1,156 @@
+# Fasteners, hinges, latches and brackets in real sizes. m is the thread size (M12 = 12mm).
+# Small parts sit on y = 0 and look up. Parts for a wall or door have their back on z = 0 and look to +z.
+# only: "fixed" or "moving" gives one half of a part that moves; its turning line goes through the origin.
+use "stock"
+
+# hex bolt ISO 4014 with a washer under the head; the shank goes down into the work
+fn hex_bolt(m = 12mm, long = 40mm, detail = 1) = flat_washer(m, detail, 0) + zinc((hex_bar(m, hex_head(m), detail) |> move(y: m*0.17)) + (cylinder(m/2, long + m*0.3, sides(16, detail)) |> move(y: 0m - long))) |> name("bolt") |> mount("bottom")
+
+fn carriage_bolt_dims(m) = if m == 5mm then [13mm, 3mm, 3.5mm, 10.7mm] else if m == 6mm then [16mm, 3.5mm, 4mm, 12.6mm] else if m == 8mm then [20mm, 4.5mm, 5mm, 16mm] else if m == 10mm then [24mm, 5mm, 6mm, 19.2mm] else if m == 12mm then [30mm, 6.5mm, 8mm, 24.1mm] else if m == 16mm then [38mm, 8.5mm, 12mm, 29.3mm] else mount(nothing(), "carriage_bolt size must be 5, 6, 8, 10, 12, or 16mm")
+fn carriage_bolt_steps(detail) = {
+  let tier = "$(detail)"
+  if tier == "full" or tier == "1" or tier == "1.5" then 2 else if tier == "game" or tier == "0.5" then 1 else if tier == "far" or tier == "0" then 0 else mount(nothing(), "carriage_bolt detail must be full, game, or far")
+}
+fn carriage_dome_y(r, h, radius) = h - radius + radius*sqrt(1 - (r/radius)*(r/radius))
+fn carriage_bolt_head(r, h, radius, steps) = {
+  let rim = carriage_dome_y(r, h, radius)
+  if steps == 2 then lathe(48, 0m,0m, r - 0.15mm,0m, r,0.15mm, r,rim,
+      r*0.98,carriage_dome_y(r*0.98,h,radius), r*0.92,carriage_dome_y(r*0.92,h,radius),
+      r*0.83,carriage_dome_y(r*0.83,h,radius), r*0.7,carriage_dome_y(r*0.7,h,radius),
+      r*0.55,carriage_dome_y(r*0.55,h,radius), r*0.38,carriage_dome_y(r*0.38,h,radius),
+      r*0.2,carriage_dome_y(r*0.2,h,radius), 0m,h)
+  else if steps == 1 then lathe(24, 0m,0m, r,0m, r,rim, r*0.85,carriage_dome_y(r*0.85,h,radius),
+      r*0.6,carriage_dome_y(r*0.6,h,radius), r*0.3,carriage_dome_y(r*0.3,h,radius), 0m,h)
+  else lathe(12, 0m,0m, r,0m, r,rim, r*0.7,carriage_dome_y(r*0.7,h,radius), 0m,h)
+}
+
+# DIN 603 carriage bolt with a smooth dome and square neck; length from under the head; full/game/far
+fn carriage_bolt(m = 10mm, long = 40mm, detail = "full") = {
+  let dim = carriage_bolt_dims(m)
+  let steps = carriage_bolt_steps(detail)
+  let f = dim[2]
+  # Keep the dome independent of length so repeated heads can share geometry.
+  let head = carriage_bolt_head(dim[0]/2, dim[1], dim[3], steps)
+  # Small overlaps are buried inside the head and neck, not coincident faces.
+  let neck = box(m, f + 0.02mm, m) |> move(y: (0.02mm - f)/2)
+  let shaft_sides = if steps == 2 then 32 else if steps == 1 then 16 else 12
+  if long <= f then mount(nothing(), "carriage_bolt length must exceed the square neck") else zinc(head + neck + (cylinder(m/2, long - f + 0.02mm, shaft_sides) |> move(y: 0m - long)))
+} |> mount("bottom")
+
+# socket head cap screw ISO 4762
+fn socket_screw(m = 8mm, long = 30mm, detail = 1) = blued((lathe(sides(24, detail), 0m,0m, m*0.75,0m, m*0.75,m*0.93, m*0.68,m, 0m,m) - (cylinder(m*0.46, m, 6) |> move(y: m*0.5))) + (cylinder(m/2, long + m*0.2, sides(14, detail)) |> move(y: 0m - long))) |> name("screw") |> mount("bottom")
+
+# hex nut ISO 4032 with a real hole
+fn hex_nut(m = 12mm, detail = 1) = zinc(hex_bar(m, hex_deep(m), detail) - (cylinder(m*0.5, m*3, sides(20, detail)) |> move(y: 0m - m))) |> name("nut") |> mount("bottom")
+
+# washer, nut and stud end, the usual sight on a bolted joint
+fn stud_nut(m = 12mm, tail = 5mm, detail = 1) = flat_washer(m, detail, 0) + zinc((hex_bar(m, hex_deep(m), detail) |> move(y: m*0.17)) + lathe(sides(14, detail), 0m,m*0.1, m*0.5,m*0.1, m*0.5,m + tail*0.7, m*0.38,m + tail, 0m,m + tail)) |> name("nut") |> mount("bottom")
+
+# flat washer ISO 7089; hole: 0 fills the middle, cheaper under a bolt
+fn flat_washer(m = 12mm, detail = 1, hole = 1) = (if hole == 1 then zinc(disc_ring(m*0.54, m, m*0.19, sides(24, detail))) else zinc(cylinder(m, m*0.19, sides(24, detail)))) |> name("washer") |> mount("bottom")
+
+# round head rivet ISO 1051: head 1.75 d wide, 0.6 d high; sunk a little so it never floats
+fn rivet(d = 8mm, detail = 1) = zinc(if detail < 0.6 then cone(d*0.875, d*0.5, d*0.6, 8) else lathe(sides(12, detail), 0m,d*-0.1, d*0.875,d*-0.1, d*0.8,d*0.26, d*0.52,d*0.5, 0m,d*0.6)) |> name("rivet") |> mount("bottom")
+
+# row of rivets along x from the origin, heads up; usual pitch 3 to 8 d
+fn rivet_row(long = 1m, pitch = 40mm, d = 8mm, detail = 1) = {
+  let n = max(1, round(long/pitch))
+  let one = rivet(d, detail)
+  for i in 0..n + 1: one |> move(x: long*i/n)
+}
+
+# ring of n studs with nuts round the y axis; r is the bolt circle radius
+fn bolt_ring(r = 8cm, n = 8, m = 12mm, tail = 5mm, detail = 1) = {
+  let one = stud_nut(m, tail, detail)
+  for i in 0..n: one |> move(x: r) |> rotate_y((i + 0.5)*360deg/n)
+}
+
+# butt hinge; pin along y through the origin, surface at z = -r (6 mm at 10 cm); moving leaf to +x, opens to +z
+fn leaf_hinge(high = 10cm, wide = 75mm, open = 0deg, only = "all", detail = 1) = {
+  let r = high*0.06
+  let t = high*0.025
+  let g = 1.1mm
+  let k = (high - 4*g)/5
+  let w = wide/2 - r - g
+  let head = lathe(sides(12, detail), 0m,t*-0.5, t*1.5,t*-0.5, t*1.5,t*0.2, 0m,t*0.45) |> axis_z()
+  let leaf = (box(w, high, t) |> soft(t*0.25, detail) |> move(r + g + w/2, 0m, t/2 - r)) + (for i in 0..3: head |> move(r + g + w*(0.35 + 0.3*(i%2)), (i - 1)*high*0.36, t - r))
+  let turn = cylinder(r, k, sides(20, detail)) + (box(r + 2*g, k - 0.2mm, t) |> move(r/2 + g, k/2, t/2 - r))
+  let still = zinc(leaf + (for i in 0..3: turn |> move(y: high/-2 + 2*i*(k + g)))) |> scale(-1, 1, 1)
+  let pin = blued(cylinder(r*0.55, high + r*0.9, sides(12, detail)) |> move(y: high/-2 - r*0.45))
+  let swing = zinc(leaf + (for i in 0..2: turn |> move(y: high/-2 + (2*i + 1)*(k + g)))) |> rotate_y(0deg - open)
+  halves(still + pin |> name("leaf_fixed"), swing |> name("leaf_moving"), only)
+}
+
+# strap hinge for gates and lockers; pin along y through the origin, strap to +x, opens to +z
+fn strap_hinge(long = 30cm, high = 6cm, open = 0deg, only = "all", color = "#2d3034", detail = 1) = {
+  let r = high*0.13
+  let t = 4mm
+  let g = 1.1mm
+  let k = (high - 2*g)/3
+  let bolts = hex_bolt(8mm, 2mm, detail) |> axis_z()
+  let strap = coat(prism(t, 0m, r + g,k/-2,0m, r + g + 2cm,high*-0.42,0m, long,high*-0.2,high*0.15, long,high*0.2,high*0.15, r + g + 2cm,high*0.42,0m, r + g,k/2,0m), color) |> move(z: t/2 - r)
+  let plate = coat(box(3.4cm, high, t) |> soft(1mm, detail) |> move(r*-1 - g - 1.7cm, 0m, t/2 - r), color)
+  let turn = cylinder(r, k, sides(20, detail)) |> move(y: k/-2)
+  let tab = box(r + 2*g, k - 0.2mm, t)
+  let swing = coat(turn + (tab |> move(r/2 + g, 0m, t/2 - r)), color) + strap + (for i in 0..3: bolts |> move(long*(0.25 + 0.31*i), 0m, t - r))
+  let still = coat(for i in 0..2: turn + (tab |> move(r/-2 - g, 0m, t/2 - r)) |> move(y: (2*i - 1)*(k + g)), color) + plate + (for i in 0..2: bolts |> move(r*-1 - g - 1.7cm, (i - 0.5)*high*0.56, t - r)) + blued(cylinder(r*0.5, high + 6mm, sides(12, detail)) |> move(y: high/-2 - 3mm))
+  halves(still |> name("strap_fixed"), swing |> rotate_y(0deg - open) |> name("strap_moving"), only)
+}
+
+# where the hook of toggle_latch hangs on its lever
+fn toggle_latch_pin(long = 9cm) = [0m, long*-0.16, long*0.09]
+# over-centre toggle latch, back on z = -0.11 long; lever pin along x through the origin, opens round -x; only: "hook" is the wire bail
+fn toggle_latch(long = 9cm, open = 0deg, only = "all", detail = 1) = {
+  let w = long*0.3
+  let pin = long*0.11
+  let plate = box(w*1.35, long*0.62, 2mm) |> soft(0.5mm, detail) |> move(0m, long*-0.2, 1mm - pin)
+  let ears = for i in 0..2: prism(2mm, 0m, pin*-1,pin*-1,0m, pin*0.75,pin*-1,0m, pin,pin*0.5,pin*0.4, pin*-0.6,pin*1.1,0m, pin*-1,pin*1.1,0m) |> rotate_y(-90deg) |> move(x: (i - 0.5)*w*1.26)
+  let rivets = for i in 0..2: rivet(3mm, detail) |> axis_z() |> move((i - 0.5)*w*0.8, long*-0.42, 2mm - pin)
+  let keeper = (box(w*1.1, long*0.2, 2mm) |> soft(0.5mm, detail) |> move(0m, long*0.86, 1mm - pin)) + (box(w*0.8, long*0.0267, pin*0.9) |> move(0m, long*0.9, pin*-0.55)) + (box(w*0.8, long*0.06, long*0.0267) |> move(0m, long*0.92 - long*0.0022, pin*-0.1))
+  let lever = prism(w, 1mm, pin*-0.4,pin*0.5,pin*0.3, pin*-0.55,long*-0.5,1mm, pin*0.7,long*-0.56,1mm, pin*0.75,long*-0.5,1mm, pin*-0.1,long*-0.44,1mm, pin*0.45,pin*0.5,pin*0.3) |> rotate_y(-90deg)
+  let c = toggle_latch_pin(long)
+  let hook = chromed(tube(long*0.0222, long*0.055, w*0.44,0m,0m, w*0.44,long*1.09,long*-0.066, w*-0.44,long*1.09,long*-0.066, w*-0.44,0m,0m)) |> name("latch_hook")
+  let still = zinc(plate + ears + keeper) + rivets + blued(cylinder(2.2mm, w*1.34, 10) |> axis_x() |> move(x: w*-0.67))
+  # the bail turns on this pin, a lug holds it off the lever; left out where the bail is a part of its own
+  let axle = (cylinder(long*0.011, w*0.88 - long*0.022, 10) |> axis_x() |> move(x: w*-0.44 + long*0.011)) + (box(w*0.3, long*0.022, long*0.08) |> move(0m, 0m, long*-0.04))
+  let turned = zinc(if only == "all" then lever + (axle |> move(c)) else lever) |> rotate_x(0deg - open) |> name("latch_moving")
+  if only == "hook" then hook else halves(still |> name("latch_fixed"), turned, only) + (if only == "all" then hook |> move(c) |> rotate_x(0deg - open) |> rotate_x(open) else nothing())
+}
+
+# sliding bolt for a door or hatch; back on z = 0, the rod slides along x by `throw`
+fn slide_latch(long = 15cm, d = 12mm, throw = 35mm, out = 1, only = "all", detail = 1) = {
+  let z = d*0.85
+  let plate = box(long, d*2.6, 2.5mm) |> soft(0.6mm, detail) |> move(long/2, 0m, 1.25mm)
+  let ring = disc_ring(d*0.5 + 1mm, d*0.5 + 4mm, d, sides(24, detail)) |> axis_x()
+  let guide = (ring |> move(z: z)) + (for i in 0..2: box(d, d*0.6, 3mm) |> move(d/2, (i - 0.5)*(d*1.6 + 5mm), 3.4mm))
+  let keep = (guide |> move(x: long + throw*0.45)) + (box(d*1.4, d*2.6, 2.5mm) |> move(long + throw*0.45 + d/2, 0m, 1.25mm))
+  let screws = for i in 0..4: rivet(4mm, detail) |> axis_z() |> move(long*(0.32 + 0.36*(i%2)), (floor(i/2) - 0.5)*d*1.9, 2.5mm)
+  let rod = (cylinder(d/2, long + throw*0.2, sides(20, detail)) |> axis_x() |> move(z: z)) + (cylinder(d*0.28, d*1.5, 12) |> axis_z() |> move(long*0.45, 0m, z)) + (sphere(d*0.5, sides(16, detail)) |> move(long*0.45, 0m, z + d*1.6))
+  halves(zinc(plate + (for i in 0..2: guide |> move(x: d*0.3 + i*(long - d*1.6))) + keep) + screws |> name("bolt_fixed"), chromed(rod) |> move(x: throw*(out - 0.72)) |> name("bolt_moving"), only)
+}
+
+# flush paddle handle for a cab or locker door; paddle pin along x through the origin, door skin at z = -4mm
+fn paddle_handle(wide = 13cm, high = 9cm, open = 0deg, only = "all", detail = 1) = {
+  let dish = (box(wide, high, 2.4cm) |> soft(3mm, detail)) - (box(wide - 1.6cm, high - 1.6cm, 2.4cm) |> move(z: 5mm))
+  let still = blued(dish) |> move(0m, high*-0.5 + 1.4cm, -1.2cm)
+  let grip = prism(wide - 2.2cm, 1mm, -3mm,3.5mm,1mm, -3mm,high*-0.4,1mm, 1mm,high*-0.62,2mm, 5mm,high*-0.62,2mm, 3mm,high*-0.4,1mm, 3mm,3.5mm,1mm) |> rotate_y(-90deg)
+  let pin = zinc(cylinder(2mm, wide - 1.4cm, 10) |> axis_x() |> move(x: wide/-2 + 7mm))
+  let lock = chromed(cylinder(8mm, 5mm, sides(20, detail)) |> axis_z()) + blued(box(1.6mm, 7mm, 1mm) |> move(z: 5.2mm))
+  halves(still + pin + (lock |> move(wide*0.32, high*-0.5 + 1mm, -2cm)) |> name("handle_fixed"), blued(grip) |> rotate_x(0deg - open) |> name("handle_moving"), only)
+}
+
+# grab rail along x, back on z = 0: 32 mm tube, 70 mm clear, on bolted feet at most 1 m apart
+fn grab_rail(long = 60cm, reach = 9cm, d = 32mm, color = "#d8b13a", detail = 1) = {
+  let n = max(1, floor(long/1.05m) + 1)
+  let foot = coat(lathe(sides(28, detail), 0m,0m, d*1.15,0m, d*1.15,4mm, d*1.05,6mm, 0m,6mm), color) + (for i in 0..3: hex_bolt(6mm, 5mm, detail) |> move(0m, 6mm, d*0.86) |> rotate_y(i*120deg))
+  let post = coat(cylinder(d*0.42, reach - d*0.4, sides(16, detail)), color)
+  coat(tube(d/2, d*1.6, long/-2,0m,2mm, long/-2,0m,reach, long/2,0m,reach, long/2,0m,2mm), color) + (for i in 0..n + 1: foot |> axis_z() |> move(x: long*(i/n - 0.5))) + (for i in 1..n: post |> axis_z() |> move(x: long*(i/n - 0.5)))
+} |> mount("back")
+
+# bent steel angle bracket: shelf face at y = 0 reaching to +z, back on z = 0, two bolts each way
+fn angle_bracket(high = 10cm, reach = 10cm, wide = 5cm, thick = 5mm, gusset = 1, color = "#5b6167", detail = 1) = {
+  let ell = prism(wide, 0m, 0m,0m,thick, 0m,0m - high,0m, thick,0m - high,0m, thick,0m - thick,thick*0.6, reach,0m - thick,0m, reach,0m,0m) |> rotate_y(-90deg)
+  let web = prism(thick, 0m, thick*0.5,thick*-0.5,0m, thick*0.5,high*-0.8,0m, thick*1.6,high*-0.8,0m, reach*0.8,thick*-1.6,0m, reach*0.8,thick*-0.5,0m) |> rotate_y(-90deg)
+  let one = hex_bolt(thick*2, thick*1.5, detail)
+  coat(ell + (if gusset == 1 then web else nothing()), color) + (for i in 0..2: (one |> axis_z() |> move((i - 0.5)*wide*0.56, high*-0.62, thick)) + (one |> move((i - 0.5)*wide*0.56, 0m, reach*0.66)))
+} |> mount("back")

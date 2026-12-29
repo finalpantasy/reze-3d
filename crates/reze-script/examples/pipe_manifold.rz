@@ -1,0 +1,13 @@
+# Manifold: a thick header pipe with four branches and red hand valves. pipe plumbing valve
+let header = tube(7cm, 8cm, -60cm,40cm,0m, 60cm,40cm,0m)
+let caps = cylinder(9cm, 4cm, 40) |> rotate_z(-90deg) |> move(60cm, 40cm, 0m) |> mirror("x")
+fn branch(x) = tube(3cm, 9cm, x,44cm,0m, x,70cm,0m, x,70cm,22cm)
+fn valve(x) = {
+  let wheel = torus(5cm, 8mm, 32, 8) + box(10cm, 8mm, 8mm) + box(8mm, 8mm, 10cm)
+  let stem = cylinder(1cm, 8cm, 12) |> move(0m, -7cm, 0m)
+  (wheel + stem) |> move(x, 80cm, 0m)
+}
+let branches = for i in 0..4: branch(-45cm + i*30cm)
+let valves = for i in 0..4: valve(-45cm + i*30cm)
+let legs = box(6cm, 34cm, 12cm) |> move(40cm, 17cm, 0m) |> mirror("x")
+show ((header + caps + branches) |> paint("#7d868c", 0.4, 1)) + (valves |> lacquer("#b3261e")) + (legs |> paint("#33363a", 0.6, 1))

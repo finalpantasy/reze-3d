@@ -1,0 +1,12 @@
+# Car wheel: tire with a tread groove, five spoke rim and hub, turning with a clip. wheel vehicle animation
+let r = 33cm
+let width = 22cm
+let tire = lathe(64, 22cm,-10cm, 30cm,-11cm, r,-8cm, r,-2cm, r - 8mm,-1.5cm, r - 8mm,1.5cm, r,2cm, r,8cm, 30cm,11cm, 22cm,10cm, 22cm,-10cm)
+let barrel = lathe(64, 20cm,-9cm, 22.2cm,-10cm, 22.2cm,10cm, 20cm,9cm, 20cm,-9cm)
+let spoke = box(5cm, 3cm, 17cm) |> move(0m, 5cm, 12.5cm) |> bevel(8mm)
+let spokes = for i in 0..5: spoke |> rotate_y(i*72deg)
+let hub = lathe(32, 0m,0m, 6cm,0m, 6cm,7cm, 4cm,9cm, 0m,9cm)
+let nuts = for i in 0..5: cylinder(1cm, 1.5cm, 6) |> move(0m, 8.5cm, 4cm) |> rotate_y(i*72deg + 36deg)
+let wheel = (tire |> paint("#1c1c1e", 0.85)) + ((barrel + spokes + hub) |> paint("#c4c8cc", 0.3, 1)) + (nuts |> paint("#55585c", 0.4, 1))
+part wheel at (0m, r, 0m) = wheel |> rotate_z(-90deg) |> move(0m, r, 0m)
+@ {"op":"create_clip","id":"roll","duration_s":1.0,"tracks":[{"node_id":"wheel","path":"axis_angle","keyframes":[{"time_s":0,"value":[1,0,0,0]},{"time_s":0.5,"value":[1,0,0,3.14159]},{"time_s":1,"value":[1,0,0,6.28318]}]}]}

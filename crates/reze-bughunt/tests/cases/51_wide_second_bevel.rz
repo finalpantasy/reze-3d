@@ -1,0 +1,2 @@
+# triangles cross [bevel<bevel<box]
+show box(0.6m, 0.2m, 1m) |> bevel(0.067427m, 1) |> bevel(0.1m, 3)

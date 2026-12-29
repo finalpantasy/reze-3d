@@ -1,0 +1,23 @@
+[package]
+name = "reze-geom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-types.workspace = true
+reze-ops.workspace = true
+reze-glyph.workspace = true
+reze-uv.workspace = true
+reze-io.workspace = true
+reze-organic.workspace = true
+glam.workspace = true
+earcutr.workspace = true
+rayon.workspace = true
+smallvec.workspace = true
+meshopt-pure.workspace = true
+manifold-rust = { version = "0.19", default-features = false, features = ["parallel"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

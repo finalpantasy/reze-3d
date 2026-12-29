@@ -1,0 +1,17 @@
+# Park bench: wooden slats on two bent steel frames with armrests. furniture seat garden street
+let w = 1.5m
+let r = 1.8cm
+let seat = 42cm
+let x = w/2 - 18cm
+let lean = 18deg
+let wood = "#8a5a34"
+let bar = tube(r, 5cm, x,2cm,22cm, x,seat,22cm, x,seat - 2cm,-18cm, x,seat + 41cm,-31.3cm)
+let leg = tube(r, 2cm, x,2cm,-27cm, x,seat - 3cm,-17cm)
+let arm = tube(1.4cm, 4cm, x,seat,20cm, x,seat + 21cm,20cm, x,seat + 21cm,-24.8cm)
+let foot = cylinder(3.2cm, 2cm, 24) |> bevel(3mm)
+let feet = (foot |> move(x, 1cm, 22cm)) + (foot |> move(x, 1cm, -27cm))
+let frames = (bar + leg + arm + feet) |> mirror("x") |> paint("#23272b", 0.45, 1)
+let slat = box(w, 3cm, 7cm) |> bevel(5mm)
+let sit = for i in 0..5: slat |> move(0m, seat + r + 1.4cm - 4mm*i, 17cm - 8cm*i)
+let back = for i in 0..4: slat |> move(0m, 0m, 11cm + 9cm*i) |> rotate_x(-90deg) |> move(0m, 0m, r + 1.4cm) |> rotate_x(0deg - lean) |> move(0m, seat - 2cm, -18cm)
+show frames + ((sit + back) |> texture("wood", 60cm, wood, "#5e3b20"))

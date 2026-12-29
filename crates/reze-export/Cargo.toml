@@ -1,0 +1,16 @@
+[package]
+name = "reze-export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-files.workspace = true
+reze-types.workspace = true
+reze-io.workspace = true
+reze-ktx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+sha2.workspace = true
+meshopt-pure.workspace = true

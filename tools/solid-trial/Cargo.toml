@@ -1,0 +1,12 @@
+[package]
+name = "solid-trial"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+arris = { version = "=0.15.0", default-features = false }
+monstertruck = { version = "=0.4.3", default-features = false, features = ["solid", "step"] }

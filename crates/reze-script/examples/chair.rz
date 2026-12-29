@@ -1,0 +1,15 @@
+# Wooden chair: four legs, a seat and a slatted back. furniture seat
+let seat_h = 45cm
+let w = 44cm
+let d = 42cm
+let leg = 4cm
+let oak = "#b98a55"
+fn post(x, z, h) = box(leg, h, leg) |> move(x, h/2, z) |> bevel(4mm)
+let x = w/2 - leg/2
+let z = d/2 - leg/2
+let front = post(x, z, seat_h) |> mirror("x")
+let back = post(x, 0m - z, seat_h + 45cm) |> mirror("x")
+let seat = box(w + 2cm, 3cm, d + 2cm) |> move(0m, seat_h + 1.5cm, 0m) |> bevel(8mm)
+let slats = for i in 0..3: box(w - 2*leg, 6cm, 2cm) |> move(0m, seat_h + 14cm + i*12cm, 0m - z)
+let rails = box(w - leg, 3cm, 2cm) |> move(0m, 15cm, z) |> paint(oak, 0.6)
+show ((front + back + seat + slats) |> texture("wood", 40cm, oak, "#8a5f35")) + rails

@@ -1,0 +1,6 @@
+# Two Ø8 holes with Ø12 countersinks in a 20 mm plate. One exits, one ends at a drill point.
+# The 12 mm straight land on the left runs from y=2 to 14. The point ends at 16, leaving 4 mm.
+let block = box(42mm, 20mm, 22mm) |> move(0mm, 10mm, 0mm)
+let tip = lathe(48, 0mm,-2mm, 6mm,-2mm, 6mm,0mm, 4mm,2mm, 4mm,14mm, 0mm,16mm) |> move(-10mm, 0mm, 0mm)
+let thru = lathe(48, 0mm,-2mm, 6mm,-2mm, 6mm,0mm, 4mm,2mm, 4mm,22mm, 0mm,22mm) |> move(10mm, 0mm, 0mm)
+part block = block - tip - thru

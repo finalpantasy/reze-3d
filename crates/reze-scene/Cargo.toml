@@ -1,0 +1,31 @@
+[package]
+name = "reze-scene"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+wal-windows-ntfs-process-kill = []
+wal-test-barrier = []
+
+[dependencies]
+reze-files.workspace = true
+reze-creature.workspace = true
+reze-types.workspace = true
+reze-ops.workspace = true
+reze-protocol.workspace = true
+reze-geom.workspace = true
+reze-tex.workspace = true
+reze-render.workspace = true
+reze-expr.workspace = true
+reze-kernel-abi.workspace = true
+reze-export.workspace = true
+rayon.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+png.workspace = true
+
+[dev-dependencies]
+reze-qa = { path = "../reze-qa" }

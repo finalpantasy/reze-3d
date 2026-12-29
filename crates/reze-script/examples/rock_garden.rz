@@ -1,0 +1,8 @@
+# A rock garden: displace() roughens a stone, scatter() strews copies over the ground.
+let ground = cylinder(1.4m, 8cm, 64) |> move(0m, -8cm, 0m)
+let stone = sphere(8cm, 24) |> displace(3cm, 7cm, 3) |> scale(1, 0.65, 1)
+let tuft = cylinder(1cm, 14cm, 8) |> move(0m, 6cm, 0m) |> rotate_z(12deg) |> ring(5, 1cm)
+let pebbles = stone |> scatter(cylinder(1.25m, 8cm, 64) |> move(0m, -8cm, 0m) |> slice("+y", -1mm), 30, 5, 0.3, 0.9, 10deg)
+let grass = tuft |> scatter(cylinder(1.1m, 8cm, 64) |> move(0m, -8cm, 0m) |> slice("+y", -1mm), 40, 11)
+let boulder = sphere(35cm, 48) |> displace(12cm, 30cm, 9) |> scale(1, 0.75, 1) |> move(30cm, 18cm, -10cm)
+show (ground |> paint("#c9b88f", 0.95)) + (pebbles + boulder |> paint("#77736c", 0.9)) + (grass |> paint("#5a7f36", 0.9))

@@ -1,0 +1,43 @@
+task = 8
+name = "dog"
+size = [0.30, 0.75, 1.05]
+triangles = 20000
+image_sizes = [1024, 1024, 512]
+# The stated budget cannot hold base + normal + ORM (C6), so only color images are counted.
+maps_free = true
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9","C10"]
+parts = ["body","eye_l","eye_r","nose","collar","tag"]
+skinned = ["body"]
+
+[[clip]]
+name = "walk"
+duration = 1.0
+loop = true
+[[clip]]
+name = "trot"
+duration = 0.7
+loop = true
+[[clip]]
+name = "idle"
+duration = 3.0
+loop = true
+
+[[x]]
+id = "X-bones"
+kind = "bones"
+clip = "walk"
+animated = false
+min = 24
+[[x]]
+id = "X-feet"
+kind = "feet"
+clip = "walk"
+part = "body"
+min = 0.55
+max = 0.75
+slide = 0.02
+[[x]]
+id = "X-stretch"
+kind = "stretch"
+part = "body"
+max = 1.5

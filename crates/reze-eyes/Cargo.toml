@@ -1,0 +1,14 @@
+[package]
+name = "reze-eyes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-files.workspace = true
+glam.workspace = true
+rayon.workspace = true
+png.workspace = true
+serde_json.workspace = true
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "KHR_texture_transform", "KHR_materials_unlit", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_specular"] }
+zune-jpeg = "0.5"

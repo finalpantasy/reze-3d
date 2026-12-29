@@ -1,0 +1,2 @@
+# error boolean operand is not a closed #-manifold (edge count=#, # more one way than the other) [difference]
+show (box(1m, 1m, 1m)) - (prism(1m, 0m, 0.105005m, 0m, 0m, -0.05m, 0.09m, 0.006m, -0.044692m, -0.077408m, 0.009m) |> bevel(0.1m, 3) |> bevel(0.06m, 1))

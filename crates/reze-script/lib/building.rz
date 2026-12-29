@@ -1,0 +1,76 @@
+# Doors, windows, railings and ladders. All stand on y = 0, centered, with the front to +z.
+use "hardware"
+
+fn wood(m) = m |> paint("#7a5636", 0.6)
+fn white(m) = m |> paint("#e9e7e1", 0.5)
+fn iron(m) = m |> paint("#2b2d30", 0.5, 0.7)
+fn slab(w, h, d, e = 3mm) = box(w, h, d) |> bevel(e, 2)
+fn bar(w, h, d, x, y, e = 3mm) = slab(w, h, d, e) |> move(x, y, 0m)
+
+fn building_detail_steps(detail) = if detail == "full" then 2 else if detail == "game" then 1 else if detail == "far" then 0 else mount(nothing(), "building detail must be full, game, or far")
+fn building_detail_bar(w, h, d, x, y, e, steps) = if steps == 2 then bar(w, h, d, x, y, e) else (if steps == 1 then box(w, h, d) |> bevel(e, 1) else box(w, h, d)) |> move(x, y, 0m)
+
+# window with a frame, panes and glass; its back edge goes on the wall; detail: full, game or far. Far keeps all mullions, even for dense grids.
+fn window(wide = 1m, high = 1.2m, across = 2, up = 2, thick = 7cm, frame = 6cm, detail = "full") = {
+  let steps = building_detail_steps(detail)
+  let t = 2.4cm
+  let w = wide - 2*frame
+  let h = high - 2*frame
+  let sides = for i in 0..2: building_detail_bar(frame, high, thick, (i - 0.5)*(wide - frame), high/2, 3mm, steps)
+  let ends = for i in 0..2: building_detail_bar(w + 4mm, frame, thick - 4mm, 0m, frame/2 + i*(high - frame), 3mm, steps)
+  let posts = for i in 1..across: building_detail_bar(t, h + 4mm, thick*0.5, w*(i/across - 0.5), high/2, 2mm, steps)
+  let rails = for i in 1..up: building_detail_bar(w + 4mm, t, thick*0.46, 0m, frame + h*i/up, 2mm, steps)
+  let sill = (if steps == 0 then box(wide + 6cm, 3cm, thick + 5cm) else slab(wide + 6cm, 3cm, thick + 5cm, 6mm)) |> move(0m, -1.4cm, 2.5cm)
+  (white(sides + ends + posts + rails + sill) + (box(w + 1cm, h + 1cm, 6mm) |> move(y: high/2) |> glass("#a9c4cf", 0.3, 0.02))) |> move(z: thick/2)
+} |> mount("back")
+
+fn building_game_lever() = steel((lathe(16, 0m,0m, 2.6cm,0m, 2.6cm,5mm, 2.3cm,8mm, 0m,8mm) |> rotate_x(90deg)) + (tube(8mm, 18mm, 0m,0m,0m, 0m,0m,5cm, 11cm,0m,5cm) |> detail(0.7mm)) + (sphere(8mm, 12) |> move(11cm, 0m, 5cm))) |> mount("back")
+fn building_far_lever() = steel(prism(16mm, 0m, -8mm,0m,0m, -8mm,32mm,0m, -5.2mm,43.8mm,0m, -0.4mm,50.4mm,0m, 6.2mm,55.2mm,0m, 14mm,57.7mm,0m, 18mm,58mm,0m, 110mm,58mm,0m, 118mm,50mm,0m, 110mm,42mm,0m, 18mm,42mm,0m, 14mm,32mm,0m, 14mm,0m,0m) |> rotate_x(90deg)) |> mount("back")
+fn building_door_lever(steps) = if steps == 1 then building_game_lever() else building_far_lever()
+
+# panel door with frame, hinges and a lever; `open` swings the leaf; detail: full, game or far
+fn door(wide = 90cm, high = 2.05m, open = 0deg, color = "#5b7065", detail = "full") = {
+  let steps = building_detail_steps(detail)
+  let f = 7cm
+  let t = 4.4cm
+  let w = wide - 2*f - 6mm
+  let h = high - f - 1cm
+  let frame = white(if steps == 0 then (for i in 0..2: building_detail_bar(f, high, 11cm, (i - 0.5)*(wide - f), high/2, 3mm, 0)) + building_detail_bar(wide - 2*f + 4mm, f, 10.6cm, 0m, high - f/2, 3mm, 0) else (for i in 0..2: bar(f, high, 11cm, (i - 0.5)*(wide - f), high/2)) + bar(wide - 2*f + 4mm, f, 10.6cm, 0m, high - f/2))
+  let stile = 11cm
+  let stiles = if steps == 0 then nothing() else (for i in 0..2: bar(stile, h, t, (i - 0.5)*(w - stile), h/2))
+  # A half-mm clearance at either stile keeps the sharp proxy's swung outline
+  # within a millimetre of the rounded leaf; thickness and hinge axis stay fixed.
+  let leaf = if steps == 0 then (box(w - 1mm, h, t) |> move(y: h/2)) else stiles + building_detail_bar(w - 2*stile + 4mm, 20cm, t - 2mm, 0m, 10cm, 3mm, steps) + building_detail_bar(w - 2*stile + 4mm, stile, t - 2mm, 0m, h*0.47, 3mm, steps) + building_detail_bar(w - 2*stile + 4mm, stile, t - 2mm, 0m, h - stile/2, 3mm, steps)
+  let low = h*0.47 - stile/2 - 20cm
+  let top = h*0.53 - stile*1.5
+  let panels = if steps == 0 then nothing() else building_detail_bar(w - 2*stile + 2cm, low + 2cm, t*0.45, 0m, 20cm + low/2, 5mm, steps) + building_detail_bar(w - 2*stile + 2cm, top + 2cm, t*0.45, 0m, h*0.47 + stile/2 + top/2, 5mm, steps)
+  let raised = if steps == 0 then nothing() else building_detail_bar(w - 2*stile - 6cm, low - 6cm, t*0.75, 0m, 20cm + low/2, 8mm, steps) + building_detail_bar(w - 2*stile - 6cm, top - 6cm, t*0.75, 0m, h*0.47 + stile/2 + top/2, 8mm, steps)
+  let solid = (leaf + panels + raised) |> paint(color, 0.45)
+  # Lower detail levers keep the original mount, reach and steel finish. The
+  # game tube keeps the rounded path with a local setting; far uses a flat
+  # extrusion of the bent lever silhouette. A single box sticks out when swung.
+  let front = if steps == 2 then place(lever(11cm) |> mirror_only, on: solid, at: [w/2 - stile/2, 1m, 0m], facing: "front") else place(building_door_lever(steps) |> mirror_only, on: solid, at: [w/2 - stile/2, 1m, 0m], facing: "front")
+  let behind = if steps == 2 then place(lever(11cm), on: solid, at: [w/2 - stile/2, 1m, 0m], facing: "back") else place(building_door_lever(steps), on: solid, at: [w/2 - stile/2, 1m, 0m], facing: "back")
+  let swing = (solid + front + behind) |> move(w/2, 1cm, 0m - t/2) |> rotate_y(0deg - open) |> move(0m - w/2, 0m, t/2)
+  let pin_sides = if steps == 2 then 16 else 8
+  let pins = if steps == 0 then nothing() else (for i in 0..3: (cylinder(8mm, 9cm, pin_sides) |> move(0m - w/2 - 2mm, 20cm + i*(high - 60cm)/2, t/2 + 5mm)))
+  frame + swing + iron(pins)
+}
+fn mirror_only(m) = m |> scale(-1, 1, 1)
+
+# straight railing with balusters and end posts
+fn railing(long = 2m, high = 1m, gap = 11cm, post = 5cm) = {
+  let n = max(1, round((long - post)/gap))
+  let step = (long - post)/n
+  let posts = for i in 0..2: (slab(post, high - 1cm, post) |> move((i - 0.5)*(long - post), high/2 - 5mm, 0m)) + (slab(post*2, 1.2cm, post*2) |> move((i - 0.5)*(long - post), 6mm, 0m))
+  let sticks = for i in 1..n: cylinder(7mm, high - 13cm, 14) |> move(long*-0.5 + post/2 + i*step, 9.5cm, 0m)
+  iron(posts + sticks + (slab(long - post, 2.4cm, 2.4cm) |> move(y: 10cm)) + (slab(long + 4cm, 4cm, 6cm, 1.2cm) |> move(y: high - 1cm)))
+}
+
+# ladder; lean it with rotate_x, rest_on the ground and slide it to the wall
+fn ladder(high = 3m, wide = 42cm, step = 28cm) = {
+  let n = floor((high - 12cm)/step)
+  let rails = for i in 0..2: slab(3cm, high, 7cm, 6mm) |> move((i - 0.5)*(wide - 3cm), high/2, 0m)
+  let rungs = for i in 0..n: cylinder(1.5cm, wide - 2cm, 20) |> rotate_z(90deg) |> move(wide/2 - 1cm, 20cm + i*step, 0m)
+  wood(rails) + (rungs |> paint("#a07a4e", 0.6))
+}

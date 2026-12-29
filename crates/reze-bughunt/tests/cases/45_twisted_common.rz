@@ -1,0 +1,2 @@
+# triangles cross [intersection]
+show (box(1m, 0.3m, 2m)) |> common(box(1m, 1m, 0.8m) |> twist(78deg/1m))

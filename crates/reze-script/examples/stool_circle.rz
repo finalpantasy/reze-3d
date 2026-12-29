@@ -1,0 +1,7 @@
+# A round table with six stools: draw one at the origin, ring() copies it round the middle.
+let wood = "#8a623e"
+let leg = cylinder(2cm, 47cm) |> move(9cm, 0m, 0cm)
+let stool = (cylinder(16cm, 4cm, 40) |> bevel(8mm, 2) |> move(0m, 46cm, 0m)) + (leg |> ring(3, 0m))
+let top = cylinder(55cm, 4cm, 64) |> bevel(1cm, 2) |> move(0m, 71cm, 0m)
+let foot = lathe(48, 0m,0m, 32cm,0m, 30cm,3cm, 6cm,6cm, 5cm,72cm, 0m,72cm)
+show (stool |> ring(6, 85cm) |> paint("#3f5d6b", 0.6)) + (top + foot |> paint(wood, 0.55))

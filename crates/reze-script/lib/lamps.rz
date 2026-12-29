@@ -1,0 +1,44 @@
+# Lamps that carry a real light, so placing the lamp places the light. `power` is in lumens.
+
+fn body(m) = m |> paint("#25272a", 0.45, 0.6)
+
+# wall lantern on a curved arm; detail is "full", "game" or "far" (same outside size, mount and real light)
+fn wall_lamp(high = 38cm, power = 800, warm = "#ffd9a0", detail = "full") = {
+  let k = high/38cm
+  let rings = if detail == "full" then 32 else if detail == "game" then 16 else if detail == "far" then 8 else mount(nothing(), "wall_lamp detail must be full, game, or far")
+  # Keep full under the caller's curve setting. The reduced tiers explicitly coarsen only the arm.
+  # Far raises the two upper path points by 1.85mm*k to compensate for its coarse curve's shorter outside height.
+  let arm = if detail == "far" then (tube(k*8mm, k*3cm, 0m,k*2cm,k*5mm, 0m,k*2cm,k*7cm, 0m,k*17.185cm,k*7cm, 0m,k*17.185cm,k*15cm, 0m,k*11cm,k*15cm) |> detail(k*2cm)) else if detail == "game" then (tube(k*8mm, k*3cm, 0m,k*2cm,k*5mm, 0m,k*2cm,k*7cm, 0m,k*17cm,k*7cm, 0m,k*17cm,k*15cm, 0m,k*11cm,k*15cm) |> detail(k*0.5mm)) else tube(k*8mm, k*3cm, 0m,k*2cm,k*5mm, 0m,k*2cm,k*7cm, 0m,k*17cm,k*7cm, 0m,k*17cm,k*15cm, 0m,k*11cm,k*15cm)
+  let plate = if detail == "far" then (box(k*9cm, k*16cm, k*1.2cm) |> move(0m, k*2cm, k*6mm)) else (prism(k*1.2cm, k*2mm, k*-4.5cm,k*-6cm,k*3cm, k*4.5cm,k*-6cm,k*3cm, k*4.5cm,k*10cm,k*3cm, k*-4.5cm,k*10cm,k*3cm) |> move(z: k*6mm))
+  let cap = lathe(rings, 0m,k*4.2cm, k*2cm,k*4cm, k*7.4cm,k*0.6cm, k*7.4cm,0m, 0m,0m)
+  let foot = lathe(rings, 0m,k*-15.2cm, k*1.2cm,k*-15cm, k*4.6cm,k*-13.6cm, k*5cm,k*-13cm, 0m,k*-13cm)
+  let bars = if detail == "far" then nothing() else (for i in 0..4: tube(k*3mm, k*1cm, k*6.2cm,k*0.2cm,0m, k*4.6cm,k*-13.2cm,0m) |> rotate_y(i*90deg + 45deg))
+  let pane = lathe(rings, 0m,k*-13cm, k*4.2cm,k*-13cm, k*5.7cm,0m, 0m,0m) |> glass("#fff2dc", 0.3, 0.08)
+  let flame = if detail == "far" then nothing() else (sphere(k*2cm, if detail == "full" then 28 else 12) |> scale(1, 1.7, 1) |> move(y: k*-7.6cm) |> glow(warm, 1.6))
+  body(arm + plate) + ((body(cap + foot + bars) + pane + flame + (bulb(warm, power) |> move(y: k*-7cm))) |> move(0m, k*7cm, k*15cm))
+} |> mount("back")
+
+# pendant with a bell shade; the ceiling is at y = 0
+fn pendant(drop = 80cm, d = 36cm, power = 1200, warm = "#ffe2b8") = {
+  let r = d/2
+  let y = 0m - drop
+  body(lathe(32, 0m,0m, 5cm,0m, 5cm,-1cm, 4cm,-2.4cm, 0m,-2.4cm) + (cylinder(3mm, drop - r*0.95, 8) |> move(y: y + r*0.95)))
+   + body(lathe(48, 0m,y + r*1.05, r*0.16,y + r*1.05, r*0.2,y + r*0.8, r*0.55,y + r*0.6, r*0.9,y + r*0.25, r,y, r*0.97,y, r*0.86,y + r*0.23, r*0.5,y + r*0.54, 0m,y + r*0.66))
+   + (sphere(r*0.26, 24) |> move(y: y + r*0.3) |> glow(warm, 1.6)) + (spot_light(warm, power, 130deg) |> move(y: y + r*0.02))
+} |> mount("top")
+
+# lamp post for a path, standing on the ground
+fn post_lamp(high = 2.6m, power = 2500, warm = "#ffe2b8") = {
+  let h = high - 34cm
+  body(lathe(32, 0m,0m, 11cm,0m, 11cm,4cm, 8cm,7cm, 6cm,22cm, 4.4cm,26cm, 3.2cm,h - 6cm, 5cm,h - 4cm, 5cm,h - 1cm, 8.6cm,h, 8.6cm,h + 1.4cm, 0m,h + 1.4cm))
+   + (lathe(32, 0m,h + 1.4cm, 7.4cm,h + 1.4cm, 10cm,h + 24cm, 0m,h + 24cm) |> glass("#fff2dc", 0.35, 0.1)) + body(lathe(32, 0m,h + 34cm, 1.6cm,h + 33cm, 2cm,h + 30.6cm, 12cm,h + 25cm, 12cm,h + 23.6cm, 0m,h + 23.6cm) + (for i in 0..4: tube(4mm, 1cm, 8cm,h + 1cm,0m, 10.6cm,h + 24.4cm,0m) |> rotate_y(i*90deg)))
+   + (cylinder(3cm, 14cm, 24) |> move(y: h + 5cm) |> glow(warm, 1.6)) + (bulb(warm, power) |> move(y: h + 12cm))
+}
+
+# round flood or head lamp; shines out of the surface it sits on
+fn round_lamp(d = 16cm, power = 1500, cold = "#fff4e0") = {
+  let r = d/2
+  body(lathe(48, 0m,0m, r*0.62,0m, r*0.9,r*0.35, r,r*0.6, r,r*0.78, r*0.88,r*0.78, r*0.86,r*0.6, 0m,r*0.4))
+   + (lathe(48, 0m,r*0.42, r*0.86,r*0.62, 0m,r*0.52) |> paint("#e6e8ea", 0.08, 1)) + (sphere(r*0.17, 16) |> move(y: r*0.58) |> glow(cold, 1.6))
+   + (lathe(48, 0m,r*0.8, r*0.87,r*0.7, r*0.7,r*0.88, r*0.4,r*0.97, 0m,r*1.0) |> glass("#eef4f8", 0.2, 0.02)) + (spot_light(cold, power, 60deg) |> rotate_x(180deg) |> move(y: r*1.02))
+} |> mount("bottom")

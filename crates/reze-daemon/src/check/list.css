@@ -1,0 +1,122 @@
+#list[role="listbox"] {
+  height: clamp(232px, 56vh, 696px);
+  overflow-y: auto;
+  overflow-anchor: none;
+  scrollbar-color: #465659 transparent;
+}
+
+#list .finding-window {
+  min-width: 0;
+}
+
+#list .finding-spacer {
+  width: 1px;
+  pointer-events: none;
+}
+
+#list .finding-row {
+  box-sizing: border-box;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: 0.16rem;
+  width: 100%;
+  height: 116px;
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+  overflow: hidden;
+  border: 1px solid #344044;
+  border-left-width: 3px;
+  border-radius: 0.55rem;
+  color: #e8eeee;
+  background: #242c2f;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+#list .finding-row--error {
+  border-left-color: #f47f72;
+}
+
+#list .finding-row--warning {
+  border-left-color: #e7b45c;
+}
+
+#list .finding-row[aria-selected="true"] {
+  border-top-color: #4c8d87;
+  border-right-color: #4c8d87;
+  border-bottom-color: #4c8d87;
+  background: #183b3a;
+}
+
+#list .finding-row:focus-visible {
+  outline: 2px solid #74d4ca;
+  outline-offset: -3px;
+}
+
+#list .finding-row__heading {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+#list .finding-row__severity {
+  color: #f8c7c1;
+}
+
+#list .finding-row--warning .finding-row__severity {
+  color: #f1cb83;
+}
+
+#list .finding-row__kind {
+  overflow: hidden;
+  color: #a9bcba;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#list .finding-row__subject {
+  overflow: hidden;
+  color: #f1f5f4;
+  font-size: 0.9rem;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#list .finding-row__message {
+  display: -webkit-box;
+  overflow: hidden;
+  color: #c7d1d0;
+  font-size: 0.82rem;
+  line-height: 1.28;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+#list .finding-row__context {
+  overflow: hidden;
+  color: #91a3a2;
+  font-size: 0.74rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#list .finding-empty {
+  box-sizing: border-box;
+  min-height: 8rem;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  border: 1px dashed #435154;
+  border-radius: 0.75rem;
+  color: #b1bfbe;
+  background: #1a2023;
+  text-align: center;
+}

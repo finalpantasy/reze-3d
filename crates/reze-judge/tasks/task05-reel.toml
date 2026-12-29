@@ -1,0 +1,62 @@
+task = 5
+name = "reel"
+size = [0.075, 0.135, 0.125]
+# origin is the top of the foot, checked by the foot pivot below
+origin = "free"
+triangles = 20000
+image_sizes = [1024, 1024]
+# The stated budget cannot hold base + normal + ORM (C6), so only color images are counted.
+maps_free = true
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9"]
+parts = ["body","foot","rotor","spool","bail","roller","handle","knob","drag_knob","line"]
+
+[[clip]]
+name = "retrieve"
+duration = 2.0
+loop = true
+turn = [{ node = "handle", axis = "x", angle = 720, net = true }, { node = "rotor", axis = "z", angle = 3600, net = true }]
+move = [{ node = "spool", axis = "z", travel = 0.016, cycles = 2 }]
+[[clip]]
+name = "cast_open"
+duration = 0.5
+turn = [{ node = "bail", angle = 150 }]
+
+# The mount point: the foot node sits at the origin and its top face is at y = 0.
+[[pivot]]
+node = "foot"
+kind = "point"
+point = [0.0, 0.0, 0.0]
+[[pivot]]
+node = "rotor"
+kind = "center"
+axes = "xy"
+
+[[pair]]
+a = "rotor"
+b = "body"
+[[pair]]
+a = "handle"
+b = "body"
+
+[[x]]
+id = "X-turn-ratio"
+kind = "turn_ratio"
+clip = "retrieve"
+num = "rotor"
+num_axis = "z"
+den = "handle"
+den_axis = "x"
+value = 5.0
+[[x]]
+id = "X-spool-clear"
+kind = "gap"
+clip = "retrieve"
+a = "spool"
+b = "rotor"
+min_mm = 0.01
+[[x]]
+id = "X-windings"
+kind = "windings"
+part = "line"
+around = "spool"
+min = 24

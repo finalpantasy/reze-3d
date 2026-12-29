@@ -1,0 +1,4 @@
+# A park bench, 1.6 m wide, standing on y = 0, its front to +z.
+let slat = box(1.6m, 3cm, 9cm) |> bevel(4mm, 2) |> paint("#8a5a33", 0.55)
+show (for i in 0..4: slat |> move(0m, 43cm, i*11cm - 16cm)) + (for i in 0..3: slat |> rotate_x(80deg) |> move(0m, 56cm + i*12cm, -24cm - i*2cm))
+show for x in [-60cm, 60cm]: (box(5cm, 42cm, 42cm) |> move(x, 21cm, 0m)) + (box(5cm, 90cm, 4cm) |> move(x, 45cm, -29cm)) |> paint("#23282c", 0.5, 0.5)

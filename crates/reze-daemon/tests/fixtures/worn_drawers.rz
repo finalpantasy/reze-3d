@@ -1,0 +1,19 @@
+# Steel parts cabinet. Teal enamel, worn where each pull is gripped.
+fn drawer(i) = {
+  let face = box(244mm,119mm,12mm) |> bevel(2mm,2)
+  let mounts = (for k in 0..2: box(10mm,12mm,26mm) |> move(k*90mm - 45mm, -14mm,19mm))
+  let grip = box(110mm,16mm,10mm) |> bevel(2mm,2) |> move(0m,-14mm,37mm)
+  let hold = in_ball((i%5 - 2)*7mm,-14mm,39mm,30mm + (i%4)*7mm)
+  let body = (face + mounts + grip) |> paint("#287875",0.42)
+    |> coat(hold,wear(0.36 + i*0.04)) |> res(512)
+  let rim = box(96mm,28mm,2mm) |> bevel(0.6mm,1) |> move(0m,26mm,7mm) |> paint("#9a8356",0.32)
+  let card = box(87mm,20mm,0.5mm) |> move(0m,26mm,8.25mm) |> paint("#d9d1ae",0.84)
+  let rivets = (for k in 0..2: cylinder(3mm,1.6mm,12) |> rotate_x(90deg) |> move(k*90mm - 45mm,-14mm,42.8mm)) |> paint("#93846b",0.38)
+  body + rim + card + rivets
+}
+part rack = box(1024mm,524mm,310mm) |> bevel(5mm,3) |> move(0m,0m,-161mm) |> paint("#183735",0.48)
+for i in 0..16 {
+  let dx = (i%4 - 1.5)*250mm
+  let dy = (floor(i/4) - 1.5)*125mm
+  part "drawer_$(i)" at (dx,dy,0m) on rack = drawer(i) |> move(dx,dy,0m)
+}

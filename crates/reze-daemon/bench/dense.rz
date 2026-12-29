@@ -1,0 +1,3 @@
+# One dense displaced surface, 12 * cuts * cuts triangles.
+let cuts = 289
+show box(40m, 4m, 40m, cuts) |> lump(0.4m, 3m) |> paint("#6b7a4a", 0.9)

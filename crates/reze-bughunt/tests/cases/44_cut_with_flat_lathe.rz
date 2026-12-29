@@ -1,0 +1,2 @@
+# error boolean operand must be a closed non-empty mesh [merge]
+show ((box(1m, 1m, 1m)) + (box(1m, 1m, 1m))) - (lathe(32, 0m, 0m, 0m, 1m))

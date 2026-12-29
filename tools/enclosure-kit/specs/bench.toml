@@ -1,0 +1,19 @@
+body = [210, 95, 54]
+wall = 3
+radius = 9
+lid = 3.5
+lip = 3.5
+gap = 0.3
+seal = 0.7
+web = 1.5
+bolt = 3.5
+inset = 15
+side = "z"
+colors = ["172633","345168","FFAB4F","FFF2D3"]
+devices = [
+ {id="gain", x=-54, z=5, bore=32, depth=23, label="GAIN", color="D4DED8", dial=true},
+ {id="mute", x=-12, z=9, bore=12, depth=15, label="MUTE", color="E47844"},
+ {id="link", x=15, z=9, bore=10, depth=13, label="LINK", color="55BBB4"}
+]
+vents = [{id="exhaust",x=56,z=0,length=40,width=3,pitch=6,count=10}]
+keep = [[0,0,130,48,20]]

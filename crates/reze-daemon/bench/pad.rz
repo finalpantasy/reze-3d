@@ -1,0 +1,2 @@
+# Shared input for the mounting foot. Prepare once, outside both clocks.
+show box(176mm, 14mm, 134mm) |> bevel(2mm, 3) |> move(y: 70mm) |> texture("foam_grip", 12cm, "#343638", "#202224") |> res(512)

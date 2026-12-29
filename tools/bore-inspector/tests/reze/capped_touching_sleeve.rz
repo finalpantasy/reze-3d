@@ -1,0 +1,8 @@
+# Expected: 2 touching parts; flange Ø60 x 18 mm at y=0..18, neck Ø30 x 24 mm at y=18..42.
+# Default cap=3 mm leaves a blind Ø18 bore ending at y=39; --set cap=0mm opens it at y=42.
+let cap = 3mm
+let drill = cylinder(9mm, 41mm + (3mm - cap), 48) |> move(0mm, -2mm, 0mm)
+let flange = cylinder(30mm, 18mm, 64) |> bevel(1mm, 2)
+let neck = cylinder(15mm, 24mm, 48) |> bevel(1mm, 2) |> move(0mm, 18mm, 0mm)
+part foot = flange - drill
+part stem = neck - drill

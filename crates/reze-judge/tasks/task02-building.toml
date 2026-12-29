@@ -1,0 +1,51 @@
+task = 2
+name = "building"
+size = [9.00, 11.00, 8.00]
+triangles = 30000
+image_sizes = [1024, 1024, 1024, 1024]
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9"]
+parts = ["walls","roof","door_shop","door_side","window_{1..14}","shop_window_{1..2}","awning","sign","chimney","drainpipe"]
+
+[[clip]]
+name = "open"
+duration = 2.0
+turn = [{ node = "door_shop", axis = "y", angle = 90 }, { node = "door_side", axis = "y", angle = 90 }]
+
+[[pivot]]
+node = "door_shop"
+kind = "edge"
+axes = "xz"
+tol = 0.04
+[[pivot]]
+node = "door_side"
+kind = "edge"
+axes = "xz"
+tol = 0.04
+
+[[pair]]
+a = "door_shop"
+b = "walls"
+[[pair]]
+a = "door_side"
+b = "walls"
+
+[[x]]
+id = "X-windows"
+kind = "windows"
+parts = "window_{1..14}"
+walls = "walls"
+glass_first = true
+min = 0.10
+max = 0.20
+[[x]]
+id = "X-floor-height"
+kind = "floor_height"
+parts = "window_{1..14}"
+value = 3.0
+tol = 0.05
+[[x]]
+id = "X-doors-inward"
+kind = "inward"
+parts = ["door_shop", "door_side"]
+walls = "walls"
+clip = "open"

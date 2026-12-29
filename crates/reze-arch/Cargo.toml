@@ -1,0 +1,15 @@
+[package]
+name = "reze-arch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room pure-Rust CGA shape-grammar procedural architecture, layered 3D facade joinery, and instanced city-block generator"
+
+[dependencies]
+reze-types.workspace = true
+reze-tex.workspace = true
+glam.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

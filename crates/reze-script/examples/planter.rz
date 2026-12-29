@@ -1,0 +1,7 @@
+# A square planter hollowed from a box with faces(): inset the top, extrude it down, add soil.
+let clay = "#b0603c"
+let pot = box(60cm, 45cm, 60cm) |> faces("+y") |> inset(5cm) |> extrude(-32cm)
+let soil = box(51cm, 6cm, 51cm) |> move(0m, -10cm, 0m)
+# a ball with its bottom cut off flat, so it sits on the soil
+let bush = sphere(20cm, 40) |> remesh(3cm) |> displace(4cm, 8cm, 4) |> slice("+y", -11cm) |> move(0m, 15cm, 0m)
+show (pot |> paint(clay, 0.85)) + (soil |> paint("#3a2a1e", 1)) + (bush |> paint("#46703a", 0.9)) |> move(0m, 22.5cm, 0m)

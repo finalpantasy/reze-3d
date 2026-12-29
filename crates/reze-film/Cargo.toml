@@ -1,0 +1,22 @@
+[package]
+name = "reze-film"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-files.workspace = true
+reze-view.workspace = true
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }
+pollster = "0.4"
+bytemuck = { version = "1.25", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["hdr", "exr", "png", "jpeg", "webp"] }
+libloading = "0.8"
+glam = { workspace = true, features = ["bytemuck"] }
+obvhs = { version = "0.4", features = ["parallel"] }
+# the version obvhs speaks
+glam_new = { package = "glam", version = "0.33", features = ["bytemuck"] }
+serde_json.workspace = true
+rayon.workspace = true
+png.workspace = true
+sha2.workspace = true

@@ -1,0 +1,2 @@
+# union fails: boolean lhs operand is not a closed #-manifold (edge count=#, # more one way than the other)
+show (prism(100m, 3m, 100m, 0m, 40m, 26.592564m, 46.059672m, 10m, -56.124353m, 97.210231m, 0m, -70m, 0m, 0m, -50m, -80m, 0m, 30m, -60m, 30m) |> wrap(500m) |> bevel(3m, 1) |> bevel(9m, 2)) + (box(1m, 1m, 1m))

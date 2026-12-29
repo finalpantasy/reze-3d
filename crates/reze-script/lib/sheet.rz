@@ -1,0 +1,10 @@
+# A sheet of ready textured pieces, imported once: cut a piece out, give it a size, place it many times.
+
+# the piece of a sheet that lies between two places along x, moved so that its middle is the origin
+fn sheet_piece(sheet, from, to) = middled(sheet |> slice("+x", from) |> slice("-x", to))
+
+# any shape stretched to exactly this wide, high and deep, its middle at the origin
+fn sized(shape, wide = 1m, high = 1m, deep = 1m) = middled(shape) |> scale(wide/width(shape), high/height(shape), deep/depth(shape))
+
+#: a shape moved so that its middle is the origin
+fn middled(s) = s |> move((min_x(s) + max_x(s))/-2, (min_y(s) + max_y(s))/-2, (min_z(s) + max_z(s))/-2)

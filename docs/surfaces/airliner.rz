@@ -1,0 +1,18 @@
+# An invented twin-aisle style jet, 1:1, nose toward +z.
+fn tube_at(z, w, h, y) = oval(w, h, 2.1) |> move(0m, y, z)
+let fuselage = skin(1.1m, 0.5m,
+  tube_at(18.6m, 1.9m, 1.9m, 0m-0.55m),
+  tube_at(17.2m, 3.1m, 3.2m, 0m-0.25m),
+  tube_at(14m,   3.95m, 4.1m, 0m),
+  tube_at(0m-7m, 3.95m, 4.1m, 0m),
+  tube_at(0m-13m, 3.0m, 3.0m, 0.5m),
+  tube_at(0m-18m, 1.0m, 1.1m, 1.15m))
+let wing_half = wing("2414", 16m, 6.4m, 1.7m, 27deg, 5deg, -3deg, "0010") |> move(0.6m, 0m-1.25m, 1.5m)
+let tail_half = wing("0010", 6m, 3.2m, 1.2m, 32deg, 6deg) |> move(5cm, 1.1m, 0m-14.6m)
+let fin = wing("0011", 6.2m, 4.8m, 1.8m, 40deg) |> rotate_z(90deg) |> move(0m, 1.3m, 0m-13m)
+let pod = skin(0.12m, 0.1m, oval(1.6m,1.6m) |> move(0m,0m,1.8m), oval(2.0m,2.0m) |> move(0m,0m,0.9m),
+  oval(1.9m,1.9m) |> move(0m,0m,0m-0.6m), oval(1.0m,1.0m) |> move(0m,0m,0m-2.2m))
+let white = "#0b0d12"
+show fuselage |> lacquer(white, 0.12)
+show (wing_half + tail_half + (pod |> move(5.4m, 0m-1.62m, 1.6m))) |> mirror("x") |> lacquer(white, 0.12)
+show fin |> lacquer(white, 0.12)

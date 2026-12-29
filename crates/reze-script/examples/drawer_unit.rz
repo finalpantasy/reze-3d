@@ -1,0 +1,9 @@
+# Three drawers with knobs: a function with defaults, names, change, and placing by contact.
+use "parts"
+fn front(w = 70cm, h = 22cm) = box(w, h, 2cm) |> bevel(3mm, 2)
+let case = box(76cm, 76cm, 45cm) |> bevel(5mm, 2) |> move(0m, 42cm, 0m)
+let fronts = for i in 0..3: name(front() |> move(0m, 18cm + i*24cm, 23cm), "drawer", i)
+let knobs = for i in 0..3: name(place(knob(4cm), on: fronts, at: [0m, 18cm + i*24cm, 1m], facing: "front"), "knob", i)
+let leg = cylinder(2.5cm, 5cm) |> move(33cm, 0m, 17cm) |> mirror("x") |> mirror("z")
+show (case + leg |> paint("#e7e2d6", 0.6)) + (fronts |> paint("#8a623e", 0.55)) + knobs
+change "drawer_1" |> paint("#3f5d6b", 0.55)

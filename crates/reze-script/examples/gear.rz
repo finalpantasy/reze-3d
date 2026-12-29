@@ -1,0 +1,11 @@
+# Spur gear with trapezoid teeth, a bore, lightening holes and a keyway. wheel machine part
+let teeth = 20
+let r = 10cm
+let t = 3cm
+let tooth = prism(t, 2mm, -1.3cm,0m,0m, 1.3cm,0m,0m, 7mm,2cm,2mm, -7mm,2cm,2mm) |> move(0m, r - 4mm, 0m)
+let ring = for i in 0..teeth: tooth |> rotate_z(i * 360deg / teeth)
+let disc = cylinder(r, t, 80) |> move(0m, -t/2, 0m) |> rotate_x(90deg)
+let bore = cylinder(2cm, 3*t, 32) |> move(0m, -1.5*t, 0m) |> rotate_x(90deg)
+let holes = for i in 0..5: cylinder(2.4cm, 3*t, 32) |> move(0m, -1.5*t, 0m) |> rotate_x(90deg) |> move(0m, 5.8cm, 0m) |> rotate_z(i*72deg)
+let key = box(8mm, 1cm, 3*t) |> move(0m, 2.2cm, 0m)
+show ((disc - (bore + holes + key)) + ring) |> paint("#9ca1a7", 0.35, 1) |> move(0m, r + 1.7cm, 0m)

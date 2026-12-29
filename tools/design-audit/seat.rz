@@ -1,0 +1,4 @@
+let height = 100mm
+let base = box(40mm, height, 40mm)
+let cap = box(10mm, 10mm, 10mm) |> move(0mm, 55mm, 0mm)
+show base + cap

@@ -1,0 +1,18 @@
+[package]
+name = "reze-atlas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reze-types.workspace = true
+reze-uv.workspace = true
+reze-tex.workspace = true
+reze-tex-gpu = { path = "../reze-tex-gpu" }
+png.workspace = true
+rayon.workspace = true
+glam.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+png.workspace = true

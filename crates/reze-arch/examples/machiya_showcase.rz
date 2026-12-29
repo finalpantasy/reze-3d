@@ -1,0 +1,44 @@
+# A Kyoto shop-house: 椿珈琲 | TSUBAKI COFFEE
+# House kit, signs, plants and street props together
+# 1. reze-arch: curved sori 3D kawara roof, shikkui lime plaster, yakisugi cedar, koshi, shoji
+# 2. reze-tex/decals: powder_coat, enamel_paint, CJK decal_plate, warning_placard, gauge_dial
+# 3. eval_plant: botanical branching potted_plant (terracotta + celadon ceramic)
+# 4. eval_props: woven noren_curtain, glowing chochin_lantern, mortised cedar wooden_bench
+
+let house = arch_building("machiya", 8.4m, 2, 42, 7.0m)
+
+# Framed bilingual CJK signboard centered on 2F facade above the hisashi canopy
+let sign_frame = box(2.06m, 0.52m, 0.055m) |> bevel(4mm, 2) |> powder_coat("#251b14") |> move(0m, 3.46m, 3.53m)
+let sign_face = decal_plate(1.96m, 0.43m, "椿珈琲|TSUBAKI COFFEE", "#171d24", "#f4ead4") |> move(0m, 3.46m, 3.562m)
+
+# Indigo woven noren curtain hanging across the right-hand shoji entrance under the hisashi
+let noren = noren_curtain(2.25m, 0.62m, 4, 1) |> move(2.48m, 1.98m, 3.68m)
+
+# Warm glowing ribbed chochin paper lantern suspended beside the entrance
+let lantern_arm = box(0.05m, 0.05m, 0.34m) |> powder_coat("#241911") |> move(0.92m, 2.66m, 3.66m)
+let lantern = chochin_lantern(0.48m, 0.16m, 1) |> move(0.92m, 2.02m, 3.76m)
+
+# Mortised cedar slat bench under the front koshi lattice bay
+let bench = wooden_bench(1.55m, 0.44m) |> move(-1.65m, 0m, 3.92m)
+
+# Flanking botanical branching potted plants (terracotta + glazed celadon ceramic)
+let plant_l = potted_plant(0.92m, 1, "terracotta") |> move(-3.35m, 0m, 3.98m)
+let plant_r = potted_plant(0.98m, 7, "ceramic") |> move(3.85m, 0m, 3.96m)
+
+# Rear utility wall (z = -3.50m): twin powder-coated AC condensers + conduit + electrical panel
+let ac_pad = box(1.90m, 0.10m, 0.48m) |> powder_coat("#6e706c") |> move(2.30m, 0.05m, -3.76m)
+let ac1_body = box(0.76m, 0.56m, 0.32m) |> bevel(5mm, 2) |> powder_coat("#d5d8d4") |> move(1.85m, 0.38m, -3.72m)
+let ac1_fan = cylinder(0.20m, 0.025m, 24) |> rotate_x(90deg) |> powder_coat("#2c3136") |> move(1.74m, 0.38m, -3.89m)
+let ac2_body = box(0.76m, 0.56m, 0.32m) |> bevel(5mm, 2) |> powder_coat("#d5d8d4") |> move(2.75m, 0.38m, -3.72m)
+let ac2_fan = cylinder(0.20m, 0.025m, 24) |> rotate_x(90deg) |> powder_coat("#2c3136") |> move(2.64m, 0.38m, -3.89m)
+let ac_pipe1 = cylinder(0.022m, 2.45m, 12) |> powder_coat("#b8bcb8") |> move(2.26m, 0.35m, -3.55m)
+let ac_pipe2 = cylinder(0.022m, 2.45m, 12) |> powder_coat("#b8bcb8") |> move(3.16m, 0.35m, -3.55m)
+
+# Rear painted-steel electrical breaker cabinet with CJK warning_placard + gauge_dial
+let elec_box = box(0.52m, 0.68m, 0.24m) |> bevel(5mm, 2) |> powder_coat("#52606d") |> move(-2.45m, 1.52m, -3.62m)
+let elec_door = box(0.46m, 0.60m, 0.02m) |> bevel(3mm, 2) |> enamel_paint("#dfe2dc") |> move(-2.45m, 1.52m, -3.745m)
+let elec_warn = warning_placard(0.22m, 0.13m, "高圧危険", "感電注意/240V AC") |> rotate_y(180deg) |> move(-2.45m, 1.40m, -3.758m)
+let elec_dial = gauge_dial(0.12m, 0.72, "V", 240, "LINE VOLT") |> rotate_y(180deg) |> move(-2.45m, 1.66m, -3.760m)
+let elec_pipe = cylinder(0.018m, 1.25m, 12) |> powder_coat("#3f4952") |> move(-2.45m, 0.0m, -3.56m)
+
+show house + sign_frame + sign_face + noren + lantern_arm + lantern + bench + plant_l + plant_r + ac_pad + ac1_body + ac1_fan + ac2_body + ac2_fan + ac_pipe1 + ac_pipe2 + elec_box + elec_door + elec_warn + elec_dial + elec_pipe

@@ -1,0 +1,49 @@
+# A small circuit with a chain hill, a banked turn, rails, ties, posts and two cars.
+let line = route(
+  [0m,1.2m,0m], [0m,1.2m,6m], [0m,1.2m,12m],
+  [0m,3.4m,18m], [0m,6m,23m], [0m,8.6m,28m],
+  [0m,10m,33m], [2m,10m,39m, 15deg], [9m,9.4m,44m, 30deg], [17m,7m,41m, 45deg],
+  [20m,3.5m,32m, 40deg], [20m,1.6m,22m, 5deg], [20m,3.6m,12m], [20m,3m,2m, 10deg],
+  [18m,2m,-7m, 45deg], [10m,1.4m,-13m, 55deg], [2.5m,1.2m,-8m, 30deg], [0m,1.2m,0m])
+
+# The chain pulls it up at 2.2 m a second, two brakes slow it for the station; the rest is height and drag.
+let trip = coast(line, 5m, lift: [[0m, 5m, 2m], [5m, 40m, 2.2m], [125m, length(line), 2m]], brake: [[108m, 120m, 4m], [125m, length(line), 2m]], start: 2m, train: 4m)
+let steel = "#c8452e"
+show box(26m, 10cm, 66m) |> move(10m, -5cm, 15m) |> paint("#6f7a5a", 0.95)
+
+let rails = rail(line, 5cm, x: 50cm) + rail(line, 5cm, x: -50cm)
+let spine = rail(line, 14cm, y: -45cm)
+let tie = box(1m, 7cm, 8cm) |> move(0m, -8cm, 0m)
+let leg = box(9cm, 26cm, 8cm) |> move(0m, -21cm, 0m)
+show (rails + spine + (tie + leg |> along(1.1m, line))) |> paint(steel, 0.4, 0.2)
+
+fn post(d) = {
+  let top = point_on(line, d, y: -45cm)
+  cylinder(11cm, y(top), 24) |> move(x(top), 0m, z(top))
+}
+for i in 0..16 { show post(length(line) * (i + 0.5) / 16) |> paint("#e9e4d6", 0.5) }
+
+# Each axle rides by itself, so the car can cross a twist without a wheel cutting the rail.
+fn axle() = ((box(95cm, 6cm, 10cm) |> move(0m, 17.2cm, 0m)) + (cylinder(5cm, 20cm, 32) |> move(0m, 17cm, 0m)) |> paint("#8b9096", 0.4, 0.8)) +
+  (for s in 0..2: cylinder(12cm, 7cm, 32) |> rotate_z(90deg) |> move((s*2 - 1)*50cm + 3.5cm, 17.2cm, 0m) |> paint("#22252a", 0.6))
+fn car(color) = box(1.1m, 35cm, 1.9m) |> bevel(8cm, 3) |> move(0m, 52cm, 0m) |> paint(color, 0.3)
+
+part car_1 on body ride line from 5m base 1.4m = car("#1f5fa8")
+part car_2 on body ride line from 2.8m base 1.4m = car("#f2b632")
+part axle_1 on body ride line from 5.7m = axle()
+part axle_2 on body ride line from 4.3m = axle()
+part axle_3 on body ride line from 3.5m = axle()
+part axle_4 on body ride line from 2.1m = axle()
+touch car_1 axle_1
+touch car_1 axle_2
+touch car_2 axle_3
+touch car_2 axle_4
+drive car_2 = car_1
+drive axle_1 = car_1
+drive axle_2 = car_1
+drive axle_3 = car_1
+drive axle_4 = car_1
+
+clip lap(coast_time(trip)) loop {
+  car_1 = coast_at(trip, t)
+}

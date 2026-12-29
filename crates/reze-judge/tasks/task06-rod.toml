@@ -1,0 +1,46 @@
+task = 6
+name = "rod"
+size = [0.05, 0.09, 2.10]
+origin = "free"
+triangles = 12000
+image_sizes = [1024, 1024]
+# The stated budget cannot hold base + normal + ORM (C6), so only color images are counted.
+maps_free = true
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9","C10"]
+parts = ["butt_cap","grip_rear","reel_seat","grip_front","blank","guide_{1..8}","tip_top","line","hook_keeper"]
+skinned = ["blank"]
+
+[[clip]]
+name = "bend"
+duration = 2.0
+loop = true
+move = [{ node = "tip_top", axis = "y", travel = 0.60 }]
+
+[[pivot]]
+node = "reel_seat"
+kind = "point"
+point = [0.0, 0.0, 0.0]
+
+[[x]]
+id = "X-taper"
+kind = "taper"
+part = "blank"
+start = 0.016
+end = 0.002
+tol = 0.0008
+[[x]]
+id = "X-guide-rings"
+kind = "decreasing"
+parts = "guide_{1..8}"
+[[x]]
+id = "X-guides-follow"
+kind = "gap"
+clip = "bend"
+a = "guide_{1..8}"
+b = "blank"
+max_mm = 3
+[[x]]
+id = "X-bones"
+kind = "bones"
+clip = "bend"
+min = 8

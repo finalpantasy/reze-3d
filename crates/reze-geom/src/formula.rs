@@ -1,0 +1,562 @@
+//! `formula_warp`: move every point of a mesh by formulas for x, y and z.
+//!
+//! Formulas are compiled once to postfix code and then run over all points.
+
+use crate::normals_uv::crease_normals_with_source;
+use glam::DVec3;
+use rayon::prelude::*;
+use reze_types::{MeshData, RezeError, RezeResult};
+use std::collections::HashMap;
+
+const MAX_DEPTH: usize = 64;
+/// Longest formula text. A warp writes out a `fn` or `let` wherever it is used, so these grow fast.
+pub const MAX_LEN: usize = 65_536;
+pub(crate) const MAX_TRIS: usize = 4_000_000;
+
+#[derive(Debug, Clone, Copy)]
+enum Instr {
+    Var(u8),
+    Const(f64),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Neg,
+    Sin,
+    Cos,
+    Sqrt,
+    Abs,
+    Min,
+    Max,
+    Pow,
+}
+
+/// One compiled formula of the variables `x`, `y`, `z` (meters).
+#[derive(Debug, Clone)]
+pub struct Formula {
+    code: Vec<Instr>,
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    at: usize,
+    depth: usize,
+    code: Vec<Instr>,
+}
+
+impl Parser<'_> {
+    fn fail(&self, what: impl std::fmt::Display) -> RezeError {
+        RezeError::invalid(format!("formula_warp: {what} in '{}'", self.src))
+    }
+
+    fn peek(&mut self) -> Option<char> {
+        let rest = &self.src[self.at..];
+        let trimmed = rest.trim_start();
+        self.at += rest.len() - trimmed.len();
+        trimmed.chars().next()
+    }
+
+    fn eat(&mut self, c: char) -> bool {
+        let hit = self.peek() == Some(c);
+        if hit {
+            self.at += c.len_utf8();
+        }
+        hit
+    }
+
+    fn take_while(&mut self, f: impl Fn(char) -> bool) -> &str {
+        let start = self.at;
+        let rest = &self.src[start..];
+        self.at += rest.find(|c| !f(c)).unwrap_or(rest.len());
+        &self.src[start..self.at]
+    }
+
+    fn sum(&mut self) -> RezeResult<()> {
+        self.product()?;
+        loop {
+            let op = if self.eat('+') {
+                Instr::Add
+            } else if self.eat('-') {
+                Instr::Sub
+            } else {
+                return Ok(());
+            };
+            self.product()?;
+            self.code.push(op);
+        }
+    }
+
+    fn product(&mut self) -> RezeResult<()> {
+        self.unary()?;
+        loop {
+            let op = if self.eat('*') {
+                Instr::Mul
+            } else if self.eat('/') {
+                Instr::Div
+            } else {
+                return Ok(());
+            };
+            self.unary()?;
+            self.code.push(op);
+        }
+    }
+
+    // Every recursion goes through here, so this bounds the stack.
+    fn unary(&mut self) -> RezeResult<()> {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(self.fail("nesting too deep"));
+        }
+        if self.eat('-') {
+            self.unary()?;
+            self.code.push(Instr::Neg);
+        } else {
+            self.atom()?;
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+
+    fn close(&mut self) -> RezeResult<()> {
+        if self.eat(')') {
+            Ok(())
+        } else {
+            Err(self.fail("unbalanced parentheses: missing ')'"))
+        }
+    }
+
+    fn atom(&mut self) -> RezeResult<()> {
+        let Some(c) = self.peek() else {
+            return Err(self.fail("unexpected end of formula"));
+        };
+        if self.eat('(') {
+            self.sum()?;
+            return self.close();
+        }
+        if c.is_ascii_digit() || c == '.' {
+            let start = self.at;
+            self.take_while(|c| c.is_ascii_digit() || c == '.');
+            if matches!(self.src[self.at..].chars().next(), Some('e' | 'E')) {
+                self.at += 1;
+                if matches!(self.src[self.at..].chars().next(), Some('+' | '-')) {
+                    self.at += 1;
+                }
+                self.take_while(|c| c.is_ascii_digit());
+            }
+            let text = &self.src[start..self.at];
+            match text.parse::<f64>() {
+                Ok(v) if v.is_finite() => self.code.push(Instr::Const(v)),
+                _ => return Err(self.fail(format!("invalid number '{text}'"))),
+            }
+            return Ok(());
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let name = self
+                .take_while(|c| c.is_ascii_alphanumeric() || c == '_')
+                .to_string();
+            let (op, args) = match name.as_str() {
+                "x" => (Instr::Var(0), 0),
+                "y" => (Instr::Var(1), 0),
+                "z" => (Instr::Var(2), 0),
+                "pi" => (Instr::Const(std::f64::consts::PI), 0),
+                "sin" => (Instr::Sin, 1),
+                "cos" => (Instr::Cos, 1),
+                "sqrt" => (Instr::Sqrt, 1),
+                "abs" => (Instr::Abs, 1),
+                "min" => (Instr::Min, 2),
+                "max" => (Instr::Max, 2),
+                "pow" => (Instr::Pow, 2),
+                _ => return Err(self.fail(format!("unknown name '{name}'"))),
+            };
+            if args > 0 {
+                if !self.eat('(') {
+                    return Err(self.fail(format!("'{name}' needs '('")));
+                }
+                self.sum()?;
+                if args == 2 {
+                    if !self.eat(',') {
+                        return Err(self.fail(format!("'{name}' needs two arguments")));
+                    }
+                    self.sum()?;
+                }
+                self.close()?;
+            }
+            self.code.push(op);
+            return Ok(());
+        }
+        Err(self.fail(format!("unexpected '{c}'")))
+    }
+}
+
+impl Formula {
+    pub fn compile(src: &str) -> RezeResult<Self> {
+        let mut p = Parser {
+            src,
+            at: 0,
+            depth: 0,
+            code: Vec::new(),
+        };
+        if src.len() > MAX_LEN {
+            return Err(RezeError::invalid(format!("formula_warp: formula is {} letters long, the limit is {MAX_LEN}", src.len())));
+        }
+        p.sum()?;
+        match p.peek() {
+            None => {}
+            Some(')') => return Err(p.fail("unbalanced parentheses: extra ')'")),
+            Some(c) => return Err(p.fail(format!("unexpected '{c}'"))),
+        }
+        let code = p.code;
+        // Value stack needed at run time.
+        let (mut n, mut top) = (0usize, 0usize);
+        for op in &code {
+            match op {
+                Instr::Var(_) | Instr::Const(_) => n += 1,
+                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div | Instr::Min | Instr::Max | Instr::Pow => {
+                    n -= 1
+                }
+                _ => {}
+            }
+            top = top.max(n);
+        }
+        if top > MAX_DEPTH {
+            return Err(RezeError::invalid("formula_warp: nesting too deep"));
+        }
+        Ok(Self { code })
+    }
+
+    #[inline]
+    pub fn eval(&self, v: [f64; 3]) -> f64 {
+        let mut s = [0.0f64; MAX_DEPTH];
+        let mut n = 0usize;
+        for op in &self.code {
+            match *op {
+                Instr::Var(i) => {
+                    s[n] = v[i as usize];
+                    n += 1;
+                }
+                Instr::Const(c) => {
+                    s[n] = c;
+                    n += 1;
+                }
+                Instr::Neg => s[n - 1] = -s[n - 1],
+                Instr::Sin => s[n - 1] = s[n - 1].sin(),
+                Instr::Cos => s[n - 1] = s[n - 1].cos(),
+                Instr::Sqrt => s[n - 1] = s[n - 1].sqrt(),
+                Instr::Abs => s[n - 1] = s[n - 1].abs(),
+                two => {
+                    n -= 1;
+                    let (a, b) = (s[n - 1], s[n]);
+                    s[n - 1] = match two {
+                        Instr::Add => a + b,
+                        Instr::Sub => a - b,
+                        Instr::Mul => a * b,
+                        Instr::Div => a / b,
+                        Instr::Pow => a.powf(b),
+                        // f64::min/max would hide a NaN argument.
+                        _ if a.is_nan() || b.is_nan() => f64::NAN,
+                        Instr::Min => a.min(b),
+                        _ => a.max(b),
+                    };
+                }
+            }
+        }
+        s[0]
+    }
+}
+
+/// Compile the three axes; an omitted axis leaves that coordinate unchanged.
+pub fn compile_axes(axes: [Option<&str>; 3]) -> RezeResult<[Option<Formula>; 3]> {
+    let mut out = [None, None, None];
+    for (slot, src) in out.iter_mut().zip(axes) {
+        *slot = src.map(Formula::compile).transpose()?;
+    }
+    Ok(out)
+}
+
+fn warp_point(f: &[Option<Formula>; 3], v: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| f[i].as_ref().map_or(v[i], |f| f.eval(v)))
+}
+
+/// Split every edge longer than `max_edge` until none is left. The choice depends
+/// only on the two end positions, so both sides of an edge split alike.
+pub(crate) fn split_long_edges(m: &mut MeshData, max_edge: f64) -> RezeResult<()> {
+    m.validate_uv1()?;
+    weld_positions(m, 1e5);
+    halve_long_edges(m, max_edge)
+}
+
+fn halve_long_edges(m: &mut MeshData, max_edge: f64) -> RezeResult<()> {
+    let limit = max_edge * max_edge;
+    loop {
+        let long = |p: &[[f32; 3]], a: u32, b: u32| {
+            let d: f64 = (0..3)
+                .map(|k| (p[a as usize][k] as f64 - p[b as usize][k] as f64).powi(2))
+                .sum();
+            d > limit
+        };
+        let marks: Vec<[bool; 3]> = m
+            .indices
+            .iter()
+            .map(|t| [0, 1, 2].map(|e| long(&m.positions, t[e], t[(e + 1) % 3])))
+            .collect();
+        if !marks.iter().flatten().any(|x| *x) {
+            return Ok(());
+        }
+        split_marked_edges(m, &marks);
+        if m.indices.len() > MAX_TRIS {
+            return Err(RezeError::invalid(format!(
+                "formula_warp: max_edge {max_edge} m needs more than {MAX_TRIS} triangles"
+            )));
+        }
+    }
+}
+
+/// Give coincident vertices (uv seams, hard edges) bit-identical positions, on a grid of
+/// `per_meter` steps.
+pub(crate) fn weld_positions(m: &mut MeshData, per_meter: f64) {
+    // Use the same first-in-cell rule as crease normals. A representative
+    // always refers to itself, so each source remains intact during the pass.
+    if m.positions.len() <= u32::MAX as usize {
+        for (i, first) in crate::bulk::weld(&m.positions, per_meter).into_iter().enumerate() {
+            m.positions[i] = m.positions[first as usize];
+        }
+        return;
+    }
+    let mut first: HashMap<[i64; 3], [f32; 3]> = HashMap::new();
+    for p in &mut m.positions {
+        *p = *first
+            .entry(p.map(|v| (v as f64 * per_meter).round() as i64))
+            .or_insert(*p);
+    }
+}
+
+/// Cuts the marked edges in half (`marks` holds edges ab, bc, ca of each triangle). Both triangles
+/// at an edge must mark it alike.
+pub(crate) fn split_marked_edges(m: &mut MeshData, marks: &[[bool; 3]]) {
+    let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut tris = Vec::with_capacity(m.indices.len());
+    let mut slots = Vec::with_capacity(m.indices.len());
+    let old = std::mem::take(&mut m.indices);
+    for (ti, t) in old.iter().enumerate() {
+        let mut mid = [None; 3];
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            if marks[ti][e] {
+                let key = (a.min(b), a.max(b));
+                mid[e] = Some(match mids.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        let i = push_midpoint(m, key.0 as usize, key.1 as usize);
+                        mids.insert(key, i);
+                        i
+                    }
+                });
+            }
+        }
+        let before = tris.len();
+        // Rotate so the pattern starts at a known corner.
+        match mid.iter().filter(|e| e.is_some()).count() {
+            0 => tris.push(*t),
+            3 => {
+                let [ab, bc, ca] = mid.map(Option::unwrap);
+                tris.extend([[t[0], ab, ca], [ab, t[1], bc], [ca, bc, t[2]], [ab, bc, ca]]);
+            }
+            n => {
+                // one split edge: it is ab; two: ab and bc
+                let r = (0..3)
+                    .find(|&r| mid[r].is_some() && (n == 1 || mid[(r + 1) % 3].is_some()))
+                    .unwrap_or(0);
+                let [a, b, c] = [t[r], t[(r + 1) % 3], t[(r + 2) % 3]];
+                let ab = mid[r].unwrap();
+                if let Some(bc) = mid[(r + 1) % 3] {
+                    tris.push([ab, b, bc]);
+                    // cut the remaining quad a-ab-bc-c along its shorter diagonal
+                    let d = |i: u32, j: u32| {
+                        DVec3::from_array(m.positions[i as usize].map(f64::from)).distance(
+                            DVec3::from_array(m.positions[j as usize].map(f64::from)),
+                        )
+                    };
+                    if d(a, bc) <= d(ab, c) {
+                        tris.extend([[a, ab, bc], [a, bc, c]]);
+                    } else {
+                        tris.extend([[a, ab, c], [ab, bc, c]]);
+                    }
+                } else {
+                    tris.extend([[a, ab, c], [ab, b, c]]);
+                }
+            }
+        }
+        let slot = m.mat_slots.get(ti).copied().unwrap_or(0);
+        slots.extend(std::iter::repeat_n(slot, tris.len() - before));
+    }
+    m.indices = tris;
+    m.mat_slots = slots;
+}
+
+fn push_midpoint(m: &mut MeshData, a: usize, b: usize) -> u32 {
+    let i = m.positions.len();
+    let half = |p: f32, q: f32| (p + q) * 0.5;
+    let (p, q) = (m.positions[a], m.positions[b]);
+    m.positions.push(std::array::from_fn(|k| half(p[k], q[k])));
+    if m.uvs.len() == i {
+        let (p, q) = (m.uvs[a], m.uvs[b]);
+        m.uvs.push(std::array::from_fn(|k| half(p[k], q[k])));
+    }
+    if m.normals.len() == i {
+        let half = (DVec3::from_array(m.normals[a].map(f64::from)) + DVec3::from_array(m.normals[b].map(f64::from))).normalize_or_zero();
+        m.normals.push(half.to_array().map(|v| v as f32));
+    }
+    if m.uvs1.len()==i && i>0 {let(p,q)=(m.uvs1[a],m.uvs1[b]);m.uvs1.push(std::array::from_fn(|k|((p[k] as f64+q[k] as f64)*0.5)as f32));}
+    if m.colors.len() == i {
+        let (p, q) = (m.colors[a], m.colors[b]);
+        m.colors.push(std::array::from_fn(|k| half(p[k], q[k])));
+    }
+    if m.joints.len() == i && m.weights.len() == i {
+        // Blend the two skins and keep the four strongest joints.
+        let mut all: Vec<(u16, f32)> = Vec::with_capacity(8);
+        for v in [a, b] {
+            for (&j, &w) in m.joints[v].iter().zip(&m.weights[v]) {
+                match all.iter_mut().find(|e| e.0 == j) {
+                    Some(e) => e.1 += w * 0.5,
+                    None => all.push((j, w * 0.5)),
+                }
+            }
+        }
+        all.sort_by(|a, b| b.1.total_cmp(&a.1));
+        all.resize(4, (0, 0.0));
+        let sum: f32 = all.iter().map(|e| e.1).sum();
+        let scale = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        m.joints.push(std::array::from_fn(|k| all[k].0));
+        m.weights.push(std::array::from_fn(|k| all[k].1 * scale));
+    }
+    i as u32
+}
+
+/// True when the formulas turn space inside out (for example `x = -x`).
+fn mirrors(f: &[Option<Formula>; 3], m: &MeshData) -> bool {
+    let step = (m.indices.len() / 64).max(1);
+    let mut score = 0i32;
+    for t in m.indices.iter().step_by(step) {
+        let c: [f64; 3] = std::array::from_fn(|k| {
+            t.iter().map(|&i| m.positions[i as usize][k] as f64).sum::<f64>() / 3.0
+        });
+        let at = DVec3::from_array(warp_point(f, c));
+        let col = |k: usize| {
+            let mut q = c;
+            q[k] += 1e-6;
+            DVec3::from_array(warp_point(f, q)) - at
+        };
+        let det = col(0).dot(col(1).cross(col(2)));
+        score += i32::from(det < 0.0) - i32::from(det > 0.0);
+    }
+    score > 0
+}
+
+/// Bend `base` by the formulas, then rebuild normals (and tangents, if it had them).
+pub fn formula_warp_mesh(
+    base: &MeshData,
+    axes: [Option<&str>; 3],
+    max_edge: Option<f64>,
+    crease_deg: f64,
+) -> RezeResult<MeshData> {
+    warp_owned(base.clone(), axes, max_edge, None, None, crease_deg, &Default::default())
+}
+
+/// The same; `max_bend` also splits edges that would stray further than that from the bent shape
+/// (0, or neither given: automatic).
+pub fn bend_mesh_by_formulas(
+    base: &MeshData,
+    axes: [Option<&str>; 3],
+    max_edge: Option<f64>,
+    max_bend: Option<f64>,
+    crease_deg: f64,
+) -> RezeResult<MeshData> {
+    warp_owned(base.clone(), axes, max_edge, max_bend, None, crease_deg, &Default::default())
+}
+
+/// `coarse` gets the edge length it would take, if the triangles can't show the waves of the bend.
+pub(crate) fn warp_owned(
+    mut m: MeshData,
+    axes: [Option<&str>; 3],
+    max_edge: Option<f64>,
+    max_bend: Option<f64>,
+    enough: Option<usize>,
+    crease_deg: f64,
+    coarse: &std::cell::Cell<Option<f64>>,
+) -> RezeResult<MeshData> {
+    m.validate_uv1()?;
+    let f = compile_axes(axes)?;
+    if let Some(e) = max_edge {
+        if !e.is_finite() || e <= 0.0 {
+            return Err(RezeError::invalid("formula_warp: max_edge must be positive"));
+        }
+        weld_positions(&mut m, 1e5);
+        crate::flats::even_out(&mut m, e);
+        halve_long_edges(&mut m, e)?;
+    }
+    // without a word about it, faces follow the bend closely enough to look smooth
+    if let Some(e) = max_bend.or(max_edge.is_none().then_some(0.0)) {
+        if !e.is_finite() || e < 0.0 {
+            return Err(RezeError::invalid("formula_warp: max_bend can't be negative"));
+        }
+        crate::bend_split::split_for_bend(&mut m, |v| warp_point(&f, v), e, enough)?;
+    }
+    let flip = mirrors(&f, &m);
+    let bent: Vec<[f32; 3]> = m
+        .positions
+        .par_iter()
+        .with_min_len(4096)
+        .map(|p| warp_point(&f, p.map(f64::from)).map(|c| c as f32))
+        .collect();
+    if let Some(i) = bent.par_iter().position_first(|p| p.iter().any(|c| !c.is_finite())) {
+        let k = bent[i].iter().position(|c| !c.is_finite()).unwrap_or(0);
+        let v = m.positions[i];
+        let powers = f[k].as_ref().is_some_and(|f| f.code.iter().any(|op| matches!(op, Instr::Pow)));
+        let hint = if bent[i][k].is_nan() && powers {
+            "; pow with a power that is not whole needs a base of 0 or more, such as pow(abs(x), 2.4)"
+        } else {
+            ""
+        };
+        return Err(RezeError::invalid(format!(
+            "formula_warp: {} formula gives a non-finite value at point ({}, {}, {}){hint}",
+            ["x", "y", "z"][k], v[0], v[1], v[2]
+        )));
+    }
+    coarse.set(crate::coarse::wanted_edge(&m, &bent, |v| warp_point(&f, v), flip));
+    // an angle of one's own asks for shading by that angle
+    // and so does a warp that moves nothing
+    let carries = (crease_deg - 38.0).abs() < 1e-9 && m.normals.len() == m.positions.len() && bent != m.positions;
+    let rest = carries.then(|| MeshData {
+        positions: m.positions.clone(),
+        indices: m.indices.clone(),
+        normals: std::mem::take(&mut m.normals),
+        ..Default::default()
+    });
+    m.positions = bent;
+    if flip {
+        for t in &mut m.indices {
+            t.swap(1, 2);
+        }
+    }
+    let (mut out, mut source) = crease_normals_with_source(&m, crease_deg)?;
+    if let Some(rest) = &rest {
+        crate::carry::carry(rest, &mut out, &mut source, |v| warp_point(&f, v), flip);
+    }
+    let pick = |i: &u32| *i as usize;
+    if m.colors.len() == m.positions.len() {
+        out.colors = source.iter().map(|i| m.colors[pick(i)]).collect();
+    }
+    if m.joints.len() == m.positions.len() && m.weights.len() == m.positions.len() {
+        out.joints = source.iter().map(|i| m.joints[pick(i)]).collect();
+        out.weights = source.iter().map(|i| m.weights[pick(i)]).collect();
+    }
+    if !m.tangents.is_empty() {
+        out.tangents = crate::uv_adapter::compute_lengyel_tangents(
+            &out.positions,
+            &out.normals,
+            &out.uvs,
+            &out.indices,
+        );
+    }
+    Ok(out)
+}

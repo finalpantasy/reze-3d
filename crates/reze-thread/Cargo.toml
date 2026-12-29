@@ -1,0 +1,13 @@
+[package]
+name = "reze-thread"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room pure-Rust ISO 68-1 / UNC / ACME parametric helical screw-thread geometry kernel and watertight fasteners"
+
+[dependencies]
+reze-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+reze-export.workspace = true

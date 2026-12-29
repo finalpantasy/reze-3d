@@ -1,0 +1,8 @@
+# Claw hammer with a wooden handle and a steel head. tool
+let steel = "#8d9298"
+let handle = lathe(24, 0m,0m, 1.8cm,0m, 1.9cm,2cm, 1.35cm,12cm, 1.5cm,27cm, 1.2cm,29cm, 0m,29cm) |> scale(0.8, 1, 1.15)
+let eye = box(3cm, 4cm, 4cm) |> move(0m, 29cm, 0m) |> bevel(6mm)
+let face = lathe(24, 0m,0m, 1.6cm,0m, 1.7cm,4mm, 1.3cm,8mm, 1.3cm,3.5cm, 0m,3.5cm) |> rotate_x(-90deg) |> move(0m, 29cm, 5.2cm)
+let claw = prism(2.4cm, 3mm, 1.8cm,30.8cm,0m, 4cm,30.8cm,1cm, 7.5cm,28.6cm,0m, 7cm,28.2cm,0m, 4cm,29cm,1cm, 1.8cm,27.4cm,0m) |> rotate_y(90deg)
+let slot = box(6mm, 6cm, 5cm) |> move(0m, 28cm, -7.5cm)
+show (handle |> texture("wood", 20cm, "#c99f66", "#a57c46")) + ((eye + face + (claw - slot)) |> paint(steel, 0.3, 1))

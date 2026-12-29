@@ -1,0 +1,18 @@
+# test machine: small wheeled loader, front at +z
+let roof_up = 0m
+let wheel_dz = 0m
+let win_w = 1.0
+let boom_l = 0m
+fn blk(w,h,d,c) = box(w,h,d) |> bevel(2cm,2) |> paint(c, 0.6, 0.0)
+fn wheel(x,z) = (cylinder(62cm, 42cm, 40) |> bevel(3cm,2) |> paint("#1b1b1c",0.9,0.0) |> move(0m,-21cm,0m)) + (cylinder(30cm, 46cm, 24) |> paint("#d8d2c0",0.5,0.0) |> move(0m,-23cm,0m)) |> rotate_z(-90deg) |> move(x, 62cm, z)
+show blk(1.5m, 70cm, 4.4m, "#d99a1c") |> move(0m, 1.05m, 0m)
+part engine at (0m,1.4m,-1.4m) = blk(1.3m, 80cm, 1.5m, "#d99a1c") |> move(0m, 1.75m, -1.4m)
+part cab at (0m,1.4m,0.2m) = (blk(1.4m, 1.5m, 1.5m, "#e8e4da") - (box(3m, 80cm, 90cm*win_w) |> move(0m, 20cm, 0m)) - (box(1.1m, 80cm, 3m) |> move(0m,20cm,0m))) |> move(0m, 2.15m, 0.35m)
+part cab_roof at (0m,2.9m,0.35m) = blk(1.6m, 14cm, 1.75m, "#33383c") |> move(0m, 2.97m + roof_up, 0.35m)
+part wheel_fl at (0.9m,0.62m,1.45m) = wheel(0.95m, 1.45m)
+part wheel_fr at (-0.9m,0.62m,1.45m) = wheel(-0.95m, 1.45m)
+part wheel_rl at (0.9m,0.62m,-1.45m) = wheel(0.95m, -1.45m + wheel_dz)
+part wheel_rr at (-0.9m,0.62m,-1.45m) = wheel(-0.95m, -1.45m + wheel_dz)
+part bucket at (0m,0.6m,2.9m) = blk(2.2m, 80cm, 60cm, "#5a5f63") |> move(0m, 55cm, 2.95m + boom_l)
+part arm at (0m,1m,2.3m) = (blk(14cm, 20cm, 1.1m + boom_l, "#d99a1c") |> move(45cm, 95cm, 2.45m + boom_l/2)) + (blk(14cm, 20cm, 1.1m + boom_l, "#d99a1c") |> move(-45cm, 95cm, 2.45m + boom_l/2))
+part exhaust at (0.4m,2.1m,-1.2m) = cylinder(6cm, 80cm, 16) |> paint("#2a2a2a",0.5,0.8) |> move(40cm, 2.1m, -1.3m)

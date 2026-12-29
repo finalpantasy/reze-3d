@@ -1,0 +1,6 @@
+# Every passage has an 18 mm land and a 12 mm throat. No 18 mm pin can pass.
+let reducer = lathe(48, 9mm,0mm, 15mm,0mm, 15mm,13mm, 6mm,13mm, 9mm,10mm, 9mm,0mm)
+let waist = lathe(48, 9mm,0mm, 15mm,0mm, 15mm,26mm, 9mm,26mm, 9mm,16mm, 6mm,13mm, 9mm,10mm, 9mm,0mm)
+part forward = reducer
+part reverse = reducer |> rotate_x(180deg) |> move(40mm, 13mm, 0mm)
+part middle = waist |> move(80mm, 0mm, 0mm)

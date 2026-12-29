@@ -1,0 +1,6 @@
+[package]
+name = "reze-kernel-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FFI-safe #[repr(C)] hot-reload ABI contract for REZE geometry kernels"

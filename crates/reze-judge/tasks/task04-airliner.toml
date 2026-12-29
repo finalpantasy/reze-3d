@@ -1,0 +1,73 @@
+task = 4
+name = "airliner"
+size = [34.00, 11.80, 37.60]
+triangles = 60000
+image_sizes = [2048, 2048, 2048, 2048]
+checks = ["C1","C2","C3","C4","C5","C6","C7","C8","C9"]
+parts = ["fuselage","wing_l","wing_r","tail_fin","stab_l","stab_r","engine_l","engine_r","fan_l","fan_r","flap_l","flap_r","aileron_l","aileron_r","elevator_l","elevator_r","rudder","gear_nose","gear_main_l","gear_main_r","gear_door_{1..3}","door_front"]
+
+[[clip]]
+name = "fans"
+duration = 1.0
+loop = true
+# The brief specifies no axis or turn count. Require actual motion of each fan
+# relative to its engine housing, rather than merely a clip with this name.
+rotate_nonstatic = [
+  { node = "fan_l", relative_to = "engine_l" },
+  { node = "fan_r", relative_to = "engine_r" },
+]
+move = []
+[[clip]]
+name = "gear_up"
+duration = 4.0
+turn = [{ node = "gear_nose", angle = 90 }, { node = "gear_main_l", angle = 90 }, { node = "gear_main_r", angle = 90 }]
+[[clip]]
+name = "controls"
+duration = 3.0
+turn = [
+  { node = "flap_l", angle = 35 }, { node = "flap_r", angle = 35 },
+  { node = "aileron_l", angle = 20 }, { node = "aileron_r", angle = 20 }, { node = "rudder", angle = 25 },
+]
+
+[[pivot]]
+node = "fan_l"
+kind = "center"
+axes = "xy"
+[[pivot]]
+node = "fan_r"
+kind = "center"
+axes = "xy"
+
+[[pair]]
+a = "fan_l"
+b = "engine_l"
+[[pair]]
+a = "fan_r"
+b = "engine_r"
+
+[[x]]
+id = "X-fuselage"
+kind = "extent"
+part = "fuselage"
+axis = "x"
+value = 3.95
+tol = 0.05
+[[x]]
+id = "X-wing"
+kind = "wing"
+parts = ["wing_l", "wing_r"]
+dihedral = 5
+dihedral_tol = 1
+sweep = 25
+sweep_tol = 2
+[[x]]
+id = "X-gear-stowed"
+kind = "stowed"
+clip = "gear_up"
+parts = ["gear_nose", "gear_main_l", "gear_main_r"]
+inside = ["fuselage", "wing_l", "wing_r"]
+[[x]]
+id = "X-windows"
+kind = "side_windows"
+part = "fuselage"
+min = 30

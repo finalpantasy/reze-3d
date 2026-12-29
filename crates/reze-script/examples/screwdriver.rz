@@ -1,0 +1,6 @@
+# Flat blade screwdriver with a fluted plastic handle. tool
+let grip = lathe(36, 0m,0m, 1.2cm,0m, 1.6cm,8mm, 1.6cm,8.5cm, 1cm,10cm, 1.1cm,11cm, 0m,11cm)
+let flutes = for i in 0..6: cylinder(3.5mm, 7cm, 12) |> move(1.75cm, 1.5cm, 0m) |> rotate_y(i*60deg)
+let shaft = cylinder(4mm, 11cm, 20) |> move(0m, 10.5cm, 0m)
+let tip = prism(1.4mm, 0m, -4mm,21.4cm,0m, 4mm,21.4cm,0m, 3mm,23cm,0m, -3mm,23cm,0m)
+show ((grip - flutes) |> lacquer("#c8781e")) + ((shaft + tip) |> paint("#b8bcc2", 0.25, 1))
