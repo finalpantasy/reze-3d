@@ -3,10 +3,10 @@
 //! line gives, and a crash in one of them cannot take the session down.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use reze_eyes::image::Img;
 use serde_json::Value;
@@ -17,6 +17,11 @@ use crate::tools::Answer;
 /// Longer than this and the command is ended: the session must keep answering.
 const LIMIT: Duration = Duration::from_secs(900);
 
+/// Keep ownership checks in sync with the files the compare command creates.
+pub(crate) fn publishes_comparison(args: &Value) -> bool {
+    args["compact"] != true || args["out"].is_string()
+}
+
 struct Done {
     code: i32,
     out: String,
@@ -24,21 +29,28 @@ struct Done {
 }
 
 fn command(args: &[String], dir: &Path) -> Result<Done, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("can't find the reze program: {e}"))?;
-    run(Command::new(exe).args(args), dir, LIMIT)
+    command_with_input(args, dir, None)
 }
 
-fn run(program: &mut Command, dir: &Path, limit: Duration) -> Result<Done, String> {
+fn command_with_input(args: &[String], dir: &Path, input: Option<Vec<u8>>) -> Result<Done, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("can't find the reze program: {e}"))?;
+    run(Command::new(exe).args(args), dir, LIMIT, input)
+}
+
+fn run(program: &mut Command, dir: &Path, limit: Duration, input: Option<Vec<u8>>) -> Result<Done, String> {
     if !dir.as_os_str().is_empty() {
         program.current_dir(dir);
     }
     // stdin is ours: the client's next messages wait there
     let mut child = program
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("can't start reze: {e}"))?;
+    let send = child.stdin.take().zip(input).map(|(mut pipe, bytes)| {
+        std::thread::spawn(move || pipe.write_all(&bytes))
+    });
     let read = |pipe: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
@@ -65,6 +77,12 @@ fn run(program: &mut Command, dir: &Path, limit: Duration) -> Result<Done, Strin
         }
         std::thread::sleep(Duration::from_millis(5));
     };
+    if let Some(send) = send {
+        let sent = send.join();
+        if status.success() {
+            sent.map_err(|_| "could not send protected files")?.map_err(|e| e.to_string())?;
+        }
+    }
     Ok(Done {
         code: status.code().unwrap_or(-1),
         out: out.join().unwrap_or_default(),
@@ -111,6 +129,28 @@ fn pass(args: &Value, names: &[&str], into: &mut Vec<String>) -> Result<(), Stri
 /// A file that is gone again when this is dropped.
 struct Brief(PathBuf);
 
+impl Brief {
+    /// Own a path only after creating it exclusively. A stopped job can
+    /// leave files beside a script, and process IDs can be reused.
+    fn create(dir: &Path, prefix: &str, ext: &str) -> std::io::Result<(Self, fs::File)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("{prefix}-{}-{id}.{ext}", std::process::id()));
+            match open.open(&path) {
+                Ok(file) => return Ok((Self(path), file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 impl Drop for Brief {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
@@ -131,13 +171,19 @@ impl Question {
     fn read(out: &Path, options: &[String], outline: &str) -> Result<Self, String> {
         reze_files::new_build();
         let mut inputs = Vec::new();
-        for option in options.chunks_exact(2) {
+        let mut options = options.to_vec();
+        for option in options.chunks_exact_mut(2) {
             if matches!(option[0].as_str(), "--ref" | "--mask" | "--camera") {
                 inputs.push(reze_files::digest(Path::new(&option[1]))
                     .map_err(|e| format!("can't read '{}': {e}", option[1]))?);
             }
+            // The staged outline mask has a fresh path each time. Its bytes
+            // and public destination identify the view across edits.
+            if option[0] == "--mask" && !outline.is_empty() {
+                option[1] = words(&out.join("mask.png"));
+            }
         }
-        Ok(Self { folder: out.into(), options: options.to_vec(), outline: outline.into(), inputs })
+        Ok(Self { folder: out.into(), options, outline: outline.into(), inputs })
     }
 }
 
@@ -165,36 +211,21 @@ impl Comparisons {
     }
 
     fn snapshot(&self, glb: &Path) -> Result<std::sync::Arc<Revision>, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let fail = |e| format!("can't keep a copy of '{}': {e}", glb.display());
         let digest = reze_files::digest(glb).map_err(fail)?;
         if let Some((_, rev)) = self.0.iter().find(|(_, r)| r.digest == digest && r.intact()) {
             return Ok(rev.clone());
         }
         let mut input = fs::File::open(glb).map_err(fail)?;
-        let mut open = fs::OpenOptions::new();
-        open.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!("reze-compare-{}-{id}.glb", std::process::id()));
-            let mut output = match open.open(&path) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(fail(e)),
-            };
-            let file = Brief(path);
-            let copied = std::io::copy(&mut input, &mut output);
-            drop(output);
-            copied.map_err(fail)?;
-            let rev = Revision { file, digest };
-            if !rev.intact() {
-                return Err("the model changed during comparison; try again".into());
-            }
-            return Ok(std::sync::Arc::new(rev));
+        let (file, mut output) = Brief::create(&std::env::temp_dir(), "reze-compare", "glb").map_err(fail)?;
+        let copied = std::io::copy(&mut input, &mut output);
+        drop(output);
+        copied.map_err(fail)?;
+        let rev = Revision { file, digest };
+        if !rev.intact() {
+            return Err("the model changed during comparison; try again".into());
         }
+        Ok(std::sync::Arc::new(rev))
     }
 
     fn record(&mut self, query: Question, revision: std::sync::Arc<Revision>, unsure: bool) {
@@ -211,21 +242,30 @@ impl Comparisons {
     }
 }
 
-/// The files in a folder: written since `start`, and older ones.
-fn files(dir: &Path, start: SystemTime) -> (Vec<String>, Vec<String>) {
-    // file times can be coarser than the clock
-    let start = start - Duration::from_secs(2);
-    let mut all: Vec<(String, bool)> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|f| f.path().is_file())
-        .map(|f| (f.file_name().to_string_lossy().into_owned(), f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t >= start)))
-        .collect();
-    all.sort();
-    let (new, old): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| f.1);
-    let names = |v: Vec<(String, bool)>| v.into_iter().map(|f| f.0).collect();
-    (names(new), names(old))
+/// Other files in the same folder. Keep the same alphabetical sample
+/// regardless of directory order, without listing an entire asset library.
+fn other_files(dir: &Path, shipped: &[String]) -> Vec<String> {
+    const SHOW: usize = 8;
+    let Ok(dir) = dir.canonicalize() else { return Vec::new() };
+    let products: Vec<_> = shipped.iter().map(|name| crate::several::output_key(&dir.join(name))).collect();
+    let mut names = std::collections::BinaryHeap::new();
+    let mut count = 0;
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if products.contains(&path) || !entry.file_type().is_ok_and(|t| t.is_file() || t.is_symlink() && path.is_file()) {
+            continue;
+        }
+        count += 1;
+        names.push(entry.file_name());
+        if names.len() > SHOW {
+            names.pop();
+        }
+    }
+    let mut names: Vec<_> = names.into_sorted_vec().into_iter().map(|n| n.to_string_lossy().into_owned()).collect();
+    if count > SHOW {
+        names.push(format!("and {} more", count - SHOW));
+    }
+    names
 }
 
 /// Points "x,y; x,y; .." around the object, as a white shape on black of the picture's size.
@@ -272,6 +312,78 @@ fn variant_checks(v: &Value) -> String {
     text
 }
 
+pub(crate) struct StagedSmall {
+    out: reze_files::Out,
+    target: PathBuf,
+    note: String,
+}
+
+impl StagedSmall {
+    pub(crate) fn commit(self) -> Result<String, String> {
+        self.out.done().map_err(|e| format!("can't write '{}': {e}", self.target.display()))?;
+        Ok(self.note)
+    }
+}
+
+/// Stage a copy of the built file with its textures packed small, or for a 3D printer, for `make` with `small`.
+pub(crate) fn stage_small(
+    glb_path: &Path,
+    destination_out: &Path,
+    small: &Path,
+    out_file: reze_files::Out,
+) -> Result<StagedSmall, String> {
+    let glb = full(glb_path)?;
+    let dest = full(destination_out)?;
+    if full(small).is_ok_and(|s| s == dest) {
+        return Err("small must be another file than the model itself".into());
+    }
+    let (_tmp_in_guard, actual_glb) = if glb.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb")) {
+        (None, glb)
+    } else {
+        let in_dir = glb.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let (tmp_in, file) = Brief::create(in_dir, ".reze-small-in", "glb")
+            .or_else(|_| Brief::create(&std::env::temp_dir(), "reze-small-in", "glb"))
+            .map_err(|e| format!("can't stage '{}': {e}", small.display()))?;
+        drop(file);
+        fs::copy(&glb, &tmp_in.0).map_err(|e| format!("can't stage '{}': {e}", small.display()))?;
+        let path = tmp_in.0.clone();
+        (Some(tmp_in), path)
+    };
+    let is_device = out_file.path() == small;
+    let stage_dir = if is_device {
+        std::env::temp_dir()
+    } else {
+        out_file.path().parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf()
+    };
+    let ext = small.extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty()).unwrap_or("glb");
+    let (tmp_out, file) = Brief::create(&stage_dir, ".reze-small-out", ext)
+        .map_err(|e| format!("can't write '{}': {e}", small.display()))?;
+    drop(file);
+    let print = small.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl") || e.eq_ignore_ascii_case("3mf"));
+    let note = if print {
+        let done = command(&["convert".into(), words(&actual_glb), "-o".into(), words(&tmp_out.0)], Path::new(""))?;
+        if done.code != 0 {
+            return Err(done.why().replace(&words(&tmp_out.0), &words(small)));
+        }
+        let told: Value = serde_json::from_str(done.out.trim()).unwrap_or_default();
+        let told: Vec<&str> = told["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        format!("for a 3D printer: {}; {}\n", small.display(), told.join("; "))
+    } else {
+        let done = command(&["pack-ktx2".into(), words(&actual_glb), words(&tmp_out.0), "--format".into(), "etc1s".into()], Path::new(""))?;
+        if done.code != 0 {
+            return Err(done.why().replace(&words(&tmp_out.0), &words(small)));
+        }
+        let bytes = fs::metadata(&tmp_out.0).map_err(|e| format!("can't read '{}': {e}", small.display()))?.len();
+        format!("small copy: {} ({} kB), textures packed as KTX2 ETC1S\n", small.display(), bytes.div_ceil(1024))
+    };
+    if is_device {
+        fs::copy(&tmp_out.0, out_file.path()).map_err(|e| format!("can't write '{}': {e}", small.display()))?;
+    } else {
+        fs::rename(&tmp_out.0, out_file.path()).map_err(|e| format!("can't write '{}': {e}", small.display()))?;
+    }
+    Ok(StagedSmall { out: out_file, target: small.to_path_buf(), note })
+}
+
 impl Server {
     /// A folder beside the model, or the one asked for.
     pub(crate) fn folder(&self, args: &Value, ending: &str) -> Result<PathBuf, String> {
@@ -307,9 +419,13 @@ impl Server {
             }
         }
         let out = self.folder(args, "variants")?;
-        let script = Brief(full(&self.dir.join(format!(".reze-vary-{}.rz", std::process::id())))?);
-        fs::write(&script.0, &source).map_err(|e| format!("can't write '{}': {e}", script.0.display()))?;
-        let mut line = vec!["vary".into(), words(&script.0), "--out".into(), words(&out)];
+        // Keep the script beside the original so relative assets resolve.
+        let (script, mut file) = Brief::create(&self.dir, ".reze-vary", "rz")
+            .map_err(|e| format!("can't create a variation script in '{}': {e}", self.dir.display()))?;
+        let written = file.write_all(source.as_bytes());
+        drop(file);
+        written.map_err(|e| format!("can't write '{}': {e}", script.0.display()))?;
+        let mut line = vec!["vary".into(), words(&full(&script.0)?), "--out".into(), words(&out)];
         if let Some(v) = args["view"].as_str() {
             let (yaw, pitch) = crate::picture::View::parse(v)?.angles();
             line.extend(["--yaw".into(), yaw.to_string(), "--pitch".into(), pitch.to_string()]);
@@ -361,6 +477,7 @@ impl Server {
         let picture = args["picture"].as_str().ok_or("compare needs 'picture', the path of a photo or drawing")?;
         let picture = full(Path::new(picture))?;
         let glb = full(self.built_file()?)?;
+        self.protect_refreshed("compare", args)?;
         let out = self.folder(args, "compare")?;
         let mut line = vec!["compare".into(), words(&glb), "--ref".into(), words(&picture)];
         pass(args, &["view", "size", "pairs", "lens"], &mut line)?;
@@ -371,14 +488,33 @@ impl Server {
             line.extend(["--camera".into(), words(&full(Path::new(c))?)]);
         }
         let around = args["outline"].as_str().unwrap_or_default();
+        let mut staged_mask = None;
         if !around.is_empty() {
             if !args["mask"].is_null() {
                 return Err("give mask or outline, not both".into());
             }
+            let path = out.join("mask.png");
+            // The mask is written in this process, before the child can guard
+            // its inputs. Protect both the reference and the fixed camera.
+            if let Some(target) = reze_files::file_identity(&path) {
+                let camera = args["camera"].as_str().map(Path::new);
+                if std::iter::once(picture.as_path()).chain(camera)
+                    .any(|p| reze_files::file_identity(p).is_some_and(|id| id == target))
+                {
+                    return Err(format!("{} is an input to this comparison. Choose another output folder", path.display()));
+                }
+            }
             let mask = outlined(&picture, around)?;
             fs::create_dir_all(&out).map_err(|e| format!("can't make '{}': {e}", out.display()))?;
-            mask.save(&out.join("mask.png"))?;
-            line.extend(["--mask".into(), words(&out.join("mask.png"))]);
+            // A missing calibration or rejected view must not replace the
+            // outline used by the previous successful comparison.
+            if path.is_dir() {
+                return Err(format!("{} is a directory. Choose another output folder", path.display()));
+            }
+            let staged = reze_files::Out::new(&path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            mask.save(staged.path())?;
+            line.extend(["--mask".into(), words(staged.path())]);
+            staged_mask = Some(staged);
         }
         let question = Question::read(&out, &line[2..], around)?;
         let revision = self.compared.snapshot(&glb)?;
@@ -390,13 +526,23 @@ impl Server {
         // Presentation never changes the comparison key. With no explicit
         // output folder, compact calls skip all diagnostic renders and exports.
         let compact = args["compact"] == true;
-        let publish = !compact || args["out"].is_string();
+        let publish = publishes_comparison(args);
         if compact {
             line.push("--compact".into());
         }
-        if publish {
+        // The child publishes diagnostics. Stage the matching public model
+        // first, so a failed copy cannot leave them beside an older model.
+        let last = out.join("compared.glb");
+        let fail = |e| format!("can't keep '{}': {e}", last.display());
+        let staged_model = if publish {
             line.extend(["-o".into(), words(&out)]);
-        }
+            fs::create_dir_all(&out).map_err(fail)?;
+            let public = reze_files::Out::new(&last).map_err(fail)?;
+            fs::copy(&revision.file.0, public.path()).map_err(fail)?;
+            Some(public)
+        } else {
+            None
+        };
         let done = command(&line, Path::new(""))?;
         // no camera, no numbers: an answer too, with what it took for the object
         let unsure = done.code == 1 && done.err.trim().is_empty();
@@ -416,12 +562,11 @@ impl Server {
             let png = fs::read(&shown).map_err(|e| format!("can't read '{}': {e}", shown.display()))?;
             Answer { text: hint(done.out), png: Some(png) }
         };
-        if publish {
-            let last = out.join("compared.glb");
-            let fail = |e| format!("can't keep '{}': {e}", last.display());
-            let public = reze_files::Out::new(&last).map_err(fail)?;
-            fs::copy(&revision.file.0, public.path()).map_err(fail)?;
+        if let Some(public) = staged_model {
             public.done().map_err(fail)?;
+        }
+        if let Some(mask) = staged_mask {
+            mask.done().map_err(|e| format!("cannot publish mask.png: {e}"))?;
         }
         self.compared.record(question, revision, unsure);
         Ok(answer)
@@ -481,52 +626,33 @@ impl Server {
         let source = self.source.as_deref().ok_or("no script to ship")?;
         let measured = crate::expect::report(source, self.scene()?);
         let out = self.folder(args, "game")?;
-        let mut line = vec!["ship".into(), words(&glb), "--for".into(), profile.into(), "-o".into(), words(&out)];
+        let mut line = vec!["ship".into(), "--mcp-files".into(), words(&glb), "--for".into(), profile.into(), "-o".into(), words(&out)];
         pass(args, &["kind", "name"], &mut line)?;
-        for path in protected {
-            line.extend(["--protect".into(), words(&full(path)?)]);
-        }
-        let start = SystemTime::now();
-        let done = command(&line, Path::new(""))?;
+        // A scene with many imported textures can exceed command-line limits.
+        // Include inputs discovered when built_file refreshed the selected model.
+        let paths = protected.iter().chain(self.history.inputs())
+            .map(|p| full(p)).collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        let input = serde_json::to_vec(&paths).map_err(|e| format!("cannot protect build inputs: {e}"))?;
+        line.push("--protect-stdin".into());
+        let done = command_with_input(&line, Path::new(""), Some(input))?;
         // the files are there, but must not be taken for finished
         let head = match done.code {
             0 => "",
             1 => "NOT READY: a rule fails. The files were written.\n",
             _ => return Err(done.why()),
         };
-        let (new, old) = files(&out, start);
+        let (list, report) = done.out.split_once('\n').ok_or("ship did not list its files")?;
+        let mut new: Vec<String> = serde_json::from_str(list).map_err(|e| format!("cannot read ship file list: {e}"))?;
+        new.sort_unstable();
+        let old = other_files(&out, &new);
         let notice = crate::expect::notice(measured.as_ref());
         let bare = format!("{}\n", crate::expect::notice(None));
-        let profile = done.out.strip_prefix(&bare).unwrap_or(&done.out);
+        let profile = report.strip_prefix(&bare).unwrap_or(report);
         let mut text = format!("{head}{notice}\nshipped: {}\n{profile}files in {}: {}\n", self.what(), out.display(), new.join(", "));
         if !old.is_empty() {
             text += &format!("there from before, not part of this: {}\n", old.join(", "));
         }
         Ok(text.into())
-    }
-
-    /// A copy of the built file with its textures packed small, or for a 3D printer, for `make` with `small`.
-    pub(crate) fn pack(&mut self, small: &Path) -> Result<String, String> {
-        let glb = full(self.built_file()?)?;
-        if full(small).is_ok_and(|s| s == glb) {
-            return Err("small must be another file than the model itself".into());
-        }
-        let print = small.extension().is_some_and(|e| e.eq_ignore_ascii_case("stl") || e.eq_ignore_ascii_case("3mf"));
-        if print {
-            let done = command(&["convert".into(), words(&glb), "-o".into(), words(small)], Path::new(""))?;
-            if done.code != 0 {
-                return Err(done.why());
-            }
-            let told: Value = serde_json::from_str(done.out.trim()).unwrap_or_default();
-            let told: Vec<&str> = told["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            return Ok(format!("for a 3D printer: {}; {}\n", small.display(), told.join("; ")));
-        }
-        let done = command(&["pack-ktx2".into(), words(&glb), words(small), "--format".into(), "etc1s".into()], Path::new(""))?;
-        if done.code != 0 {
-            return Err(done.why());
-        }
-        let bytes = fs::metadata(small).map_err(|e| format!("can't read '{}': {e}", small.display()))?.len();
-        Ok(format!("small copy: {} ({} kB), textures packed as KTX2 ETC1S\n", small.display(), bytes.div_ceil(1024)))
     }
 
     /// `check` with `closer`: also what a careful eye finds, with a close-up of the worst.
@@ -541,6 +667,7 @@ impl Server {
     fn check_closer_report(&mut self, all: bool) -> Result<Answer, String> {
         let text = if all { self.check_all()? } else { self.check()? };
         let glb = full(self.built_file()?)?;
+        self.protect_refreshed("check", &serde_json::json!({"closer": true}))?;
         let out = self.folder(&Value::Null, "look")?;
         let done = command(&["look-check".into(), words(&glb), "-o".into(), words(&out)], Path::new(""))?;
         // 3 = something serious was found, which is an answer
@@ -575,7 +702,7 @@ mod tests {
         let start = Instant::now();
         let mut hang = Command::new("ping");
         hang.args(["-n", "30", "127.0.0.1"]);
-        let e = run(&mut hang, Path::new(""), Duration::from_millis(300)).err().expect("it was stopped");
+        let e = run(&mut hang, Path::new(""), Duration::from_millis(300), None).err().expect("it was stopped");
         assert!(e.contains("stopped after"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(10));
     }

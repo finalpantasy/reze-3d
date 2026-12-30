@@ -10,23 +10,38 @@ pub fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+const X_KEY: u64 = 0xD6E8_FEB8_6659_FD93;
+const Y_KEY: u64 = 0xA5A3_564E_27F8_862D;
+
+#[inline]
+fn wrapped(i: i32, period: i32) -> i32 {
+    if i >= 0 && i < period { i } else { i.rem_euclid(period.max(1)) }
+}
+
+#[inline]
+fn value(key: u64) -> f32 {
+    ((splitmix64(key) >> 40) as f32) * (1.0 / 16_777_216.0)
+}
+
 #[inline]
 pub fn hash2_u32(x: i32, y: i32, period_x: i32, period_y: i32, seed: u64) -> f32 {
-    let px = period_x.max(1);
-    let py = period_y.max(1);
-    let wx = if x >= 0 && x < px {
-        x as u64
-    } else {
-        x.rem_euclid(px) as u64
+    let wx = wrapped(x, period_x) as u64;
+    let wy = wrapped(y, period_y) as u64;
+    value(seed ^ wx.wrapping_mul(X_KEY) ^ wy.wrapping_mul(Y_KEY))
+}
+
+/// For a jittered grid, adjacent cells share three wrapped keys per
+/// axis. Only the salt changes between the two offsets and the cell ID.
+#[inline]
+pub(crate) fn neighbor_hashes(
+    x: i32, y: i32, nx: i32, ny: i32, seed: u64,
+) -> impl Fn(usize, usize, u64) -> f32 {
+    let keys = |i: i32, n, key| {
+        [i, i - 1, i + 1].map(|j| (wrapped(j, n) as u64).wrapping_mul(key))
     };
-    let wy = if y >= 0 && y < py {
-        y as u64
-    } else {
-        y.rem_euclid(py) as u64
-    };
-    let k = seed ^ (wx.wrapping_mul(0xD6E8_FEB8_6659_FD93)) ^ (wy.wrapping_mul(0xA5A3_564E_27F8_862D));
-    let h = splitmix64(k);
-    ((h >> 40) as f32) * (1.0 / 16_777_216.0)
+    let cols = keys(x, nx, X_KEY);
+    let rows = keys(y, ny, Y_KEY);
+    move |i, j, salt| value(seed ^ cols[i] ^ rows[j] ^ salt)
 }
 
 #[inline]
@@ -39,90 +54,79 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+#[inline]
+fn unit(t: f32) -> f32 {
+    if (0.0..1.0).contains(&t) { t } else { t.rem_euclid(1.0) }
+}
+
+/// One axis of a noise sample. The two lattice coordinates and weight
+/// are shared by both rows (or columns) and by both directions of a warp.
+#[inline]
+fn axis(t: f32, period: u32, key: u64) -> (u64, u64, f32) {
+    // unit() places t in [0, 1], inclusive because a tiny negative
+    // remainder can round up to 1. At most one wrap is necessary.
+    let period = (period as i32).max(1);
+    let x = t * period as f32;
+    let lo = x as i32;
+    let i = if lo < period { lo } else { lo - period };
+    let j = if i + 1 >= period { 0 } else { i + 1 };
+    ((i as u64).wrapping_mul(key), (j as u64).wrapping_mul(key), smoothstep(x - lo as f32))
+}
+
+#[inline]
+fn sample<const N: usize>(u: f32, v: f32, fx: u32, fy: u32, seeds: [u64; N]) -> [f32; N] {
+    let (x0, x1, tx) = axis(u, fx, X_KEY);
+    let (y0, y1, ty) = axis(v, fy, Y_KEY);
+    seeds.map(|seed| {
+        let top = lerp(value(seed ^ x0 ^ y0), value(seed ^ x1 ^ y0), tx);
+        let bottom = lerp(value(seed ^ x0 ^ y1), value(seed ^ x1 ^ y1), tx);
+        lerp(top, bottom, ty)
+    })
+}
+
 /// Seamless periodic 2D value noise over `[0, 1)^2` with independent X/Y periods.
 pub fn tile_noise_xy(u: f32, v: f32, freq_x: u32, freq_y: u32, seed: u64) -> f32 {
-    let fx = freq_x.max(1) as i32;
-    let fy = freq_y.max(1) as i32;
-    let uu = if (0.0..1.0).contains(&u) {
-        u
-    } else {
-        u.rem_euclid(1.0)
-    };
-    let vv = if (0.0..1.0).contains(&v) {
-        v
-    } else {
-        v.rem_euclid(1.0)
-    };
-    let x = uu * fx as f32;
-    let y = vv * fy as f32;
-    let x0 = x.floor() as i32;
-    let y0 = y.floor() as i32;
-    let tx = smoothstep(x - x0 as f32);
-    let ty = smoothstep(y - y0 as f32);
-
-    let v00 = hash2_u32(x0, y0, fx, fy, seed);
-    let v10 = hash2_u32(x0 + 1, y0, fx, fy, seed);
-    let v01 = hash2_u32(x0, y0 + 1, fx, fy, seed);
-    let v11 = hash2_u32(x0 + 1, y0 + 1, fx, fy, seed);
-
-    lerp(lerp(v00, v10, tx), lerp(v01, v11, tx), ty)
+    sample(unit(u), unit(v), freq_x.max(1), freq_y.max(1), [seed])[0]
 }
 
 const FBM_STEP: u64 = 0x517c_c1b7_2722_0a95;
 const ANISO_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Seamless isotropic periodic fBm in `[0, 1]`.
-pub fn tile_fbm(u: f32, v: f32, base_freq: u32, octaves: u32, seed: u64) -> f32 {
-    let mut sum = 0.0f32;
+/// The coordinates wrap once for all octaves. Keep the per-channel sum
+/// in its original order so the texture bytes do not depend on batching.
+#[inline]
+fn fbm<const N: usize>(u: f32, v: f32, fx: u32, fy: u32, octaves: u32, seeds: [u64; N], step: u64) -> [f32; N] {
+    let (u, v) = (unit(u), unit(v));
+    let (mut fx, mut fy) = (fx.max(1), fy.max(1));
+    let mut sum = [0.0f32; N];
     let mut amp = 0.5f32;
     let mut norm = 0.0f32;
-    let mut freq = base_freq.max(1);
     for oct in 0..octaves.max(1) {
-        let n = tile_noise_xy(
-            u,
-            v,
-            freq,
-            freq,
-            seed.wrapping_add((oct as u64 + 1).wrapping_mul(FBM_STEP)),
-        );
-        sum += n * amp;
+        let offset = (oct as u64 + 1).wrapping_mul(step);
+        let points = sample(u, v, fx, fy, seeds.map(|seed| seed.wrapping_add(offset)));
+        for k in 0..N {
+            sum[k] += points[k] * amp;
+        }
         norm += amp;
         amp *= 0.5;
-        freq = freq.saturating_mul(2);
+        fx = fx.saturating_mul(2);
+        fy = fy.saturating_mul(2);
     }
-    if norm > 0.0 {
-        (sum / norm).clamp(0.0, 1.0)
-    } else {
-        0.5
-    }
+    sum.map(|v| (v / norm).clamp(0.0, 1.0))
+}
+
+/// Seamless isotropic periodic fBm in `[0, 1]`.
+pub fn tile_fbm(u: f32, v: f32, freq: u32, octaves: u32, seed: u64) -> f32 {
+    fbm(u, v, freq, freq, octaves, [seed], FBM_STEP)[0]
 }
 
 /// Seamless anisotropic directional fBm (useful for brushed metal streaks).
 pub fn tile_aniso_fbm(u: f32, v: f32, fx: u32, fy: u32, octaves: u32, seed: u64) -> f32 {
-    let mut sum = 0.0f32;
-    let mut amp = 0.5f32;
-    let mut norm = 0.0f32;
-    let mut cur_fx = fx.max(1);
-    let mut cur_fy = fy.max(1);
-    for oct in 0..octaves.max(1) {
-        let n = tile_noise_xy(
-            u,
-            v,
-            cur_fx,
-            cur_fy,
-            seed.wrapping_add((oct as u64 + 1).wrapping_mul(ANISO_STEP)),
-        );
-        sum += n * amp;
-        norm += amp;
-        amp *= 0.5;
-        cur_fx = cur_fx.saturating_mul(2);
-        cur_fy = cur_fy.saturating_mul(2);
-    }
-    if norm > 0.0 {
-        (sum / norm).clamp(0.0, 1.0)
-    } else {
-        0.5
-    }
+    fbm(u, v, fx, fy, octaves, [seed], ANISO_STEP)[0]
+}
+
+pub(crate) fn warp_noise(u: f32, v: f32, freq: u32, seed: u64) -> [f32; 2] {
+    fbm(u, v, freq, freq, 3, [seed, seed.wrapping_add(1)], FBM_STEP)
 }
 
 /// Fixed-frequency noise sampled on an entire square image. Adjacent texels
@@ -194,6 +198,46 @@ impl<const N: usize> Fbm<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Scalar reference using a separate wrap and hash for every corner.
+    fn scalar(u: f32, v: f32, fx: u32, fy: u32, seed: u64) -> f32 {
+        let (fx, fy) = (fx.max(1) as i32, fy.max(1) as i32);
+        let (x, y) = (u.rem_euclid(1.0) * fx as f32, v.rem_euclid(1.0) * fy as f32);
+        let (i, j) = (x.floor() as i32, y.floor() as i32);
+        let (tx, ty) = (smoothstep(x - i as f32), smoothstep(y - j as f32));
+        let row = |j| lerp(hash2_u32(i, j, fx, fy, seed), hash2_u32(i.wrapping_add(1), j, fx, fy, seed), tx);
+        lerp(row(j), row(j.wrapping_add(1)), ty)
+    }
+
+    #[test]
+    fn paired_warps_and_periodic_noise_match_scalar_at_both_edges() {
+        let coords = [
+            -5.1, -1.0, -0.0125, -f32::EPSILON / 16.0, 0.0, 0.236,
+            0.5, 1.0 - f32::EPSILON, 1.0, 1.017, 9.37,
+        ];
+        for seed in [0, 17, u64::MAX] {
+            for f in [0, 1, 2, 13, 71, 512, 2000, u32::MAX] {
+                for u in coords {
+                    for v in coords {
+                        assert_eq!(tile_noise_xy(u, v, f, 31, seed), scalar(u, v, f, 31, seed));
+                        let warp = warp_noise(u, v, f, seed);
+                        for (channel, actual) in warp.into_iter().enumerate() {
+                            let seed = seed.wrapping_add(channel as u64);
+                            let mut freq = f.max(1);
+                            let mut sum = 0.0;
+                            for (oct, amp) in [0.5, 0.25, 0.125].into_iter().enumerate() {
+                                let s = seed.wrapping_add(FBM_STEP.wrapping_mul(oct as u64 + 1));
+                                sum += scalar(u, v, freq, freq, s) * amp;
+                                freq = freq.saturating_mul(2);
+                            }
+                            assert_eq!(actual, sum / 0.875, "channel {channel} at {u}, {v}, frequency {f}");
+                            assert_eq!(actual, tile_fbm(u, v, f, 3, seed));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn lattice_matches_scalar_noise_at_every_texel() {

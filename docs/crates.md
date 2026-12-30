@@ -42,7 +42,7 @@ protocol       -> ops types
 qa             -> types
 render         -> files tex types
 scene          -> creature export expr files geom kernel-abi ops protocol render tex types
-script         -> arch creature expr files geom io scene sim svg tex text thread types
+script         -> arch creature expr files geom io mocap scene sim svg tex text thread types
 ship           -> eyes files ktx tex types
 sim            -> -
 svg            -> types

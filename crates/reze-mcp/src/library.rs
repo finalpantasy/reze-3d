@@ -61,7 +61,7 @@ const PAGES: &[(&[&str], &str)] = &[
     (&["scene file", "scenefile", "finished model", "many model", "whole model"], include_str!("../../../docs/scenefile.md")),
     (&["ship", "profile", "lod", "collision shape", "game", "game file", "detail level"], include_str!("../../../docs/gameready.md")),
     (&["expect", "expectation", "acceptance", "requirement"], include_str!("../../../docs/expect.md")),
-    (&["paint", "painting", "coat", "mask", "streak", "stencil"], include_str!("../../../docs/paint.md")),
+    (&["paint", "painting", "coat", "mask", "streak", "stencil", "worn"], include_str!("../../../docs/paint.md")),
     (&["headlamp", "headlight", "head lamp", "head light", "car lamp", "fog lamp", "taillight", "tail lamp"], include_str!("../../../docs/headlamp.md")),
     (&["word", "words", "all word", "every word", "vocabulary", "index"], include_str!("../../../docs/words.md")),
     (&["look", "looks", "real", "realistic", "realism"], include_str!("../../../docs/looks.md")),

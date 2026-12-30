@@ -11,6 +11,9 @@ use super::cube;
 #[path = "repack.rs"]
 mod repack;
 
+#[path = "source_basis.rs"]
+mod source_basis;
+
 #[derive(Default)]
 struct Pages {
     inner: Mutex<PageState>,
@@ -114,6 +117,126 @@ fn plan() -> Plan {
 
 fn high_material(model: &mut Model) -> &mut MaterialDef {
     &mut model.materials.iter_mut().find(|(_, material)| material.id == "high-look").unwrap().1
+}
+
+#[test]
+fn another_atlas_keeps_existing_material_and_texture_names() {
+    use super::shapes::pair;
+    for (slot_taken, map_taken) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut m, mut p) = pair(true, 4, 32.);
+        let blue = m.meshes.pop().unwrap();
+        let node = m.nodes.pop().unwrap();
+        finish(&mut m, &p).unwrap();
+        // No renaming in the ordinary two-pass case. The other cases
+        // isolate conflicts in just one namespace and an unrelated prefix.
+        if !slot_taken {
+            m.materials[0].1.id = "atlas0_custom".into();
+            m.meshes[0].material = Some("atlas0_custom".into());
+        }
+        if !map_taken {
+            let red = m.textures.remove("atlas0").unwrap();
+            m.textures.insert("red".into(), red);
+            m.materials[0].1.texture_id = Some("red".into());
+        }
+        let kept = m.materials[0].1.clone();
+        let old_id = kept.texture_id.as_ref().unwrap();
+        let red = m.textures[old_id].clone();
+        let original = m.meshes[0].data.clone();
+        p.moving.insert("face0".into());
+        m.nodes[0].translation[2] = 0.1;
+        m.nodes.push(node);
+        m.meshes.push(blue);
+        m.materials.push((MatId(10), MaterialDef {
+            id: "face1".into(), base_color: [0., 0., 1., 1.], ..Default::default()
+        }));
+        finish(&mut m, &p).unwrap();
+        assert_eq!(m.meshes[0].data, original);
+        assert_eq!(m.meshes[0].material.as_deref(), Some(kept.id.as_str()));
+        assert!(m.textures[old_id] == red);
+        let fresh = m.material(m.meshes[1].material.as_deref()).unwrap();
+        assert_ne!(fresh.id, kept.id);
+        assert_eq!(fresh.id == "atlas0", !slot_taken);
+        let new_id = fresh.texture_id.as_ref().unwrap();
+        assert_ne!(new_id, old_id);
+        assert_eq!(new_id == "atlas0", !map_taken);
+        assert!(m.textures[new_id].albedo_png != red.albedo_png);
+        assert_eq!(m.textures[new_id].content_hash, *new_id);
+        if slot_taken && map_taken {
+            // Both generated sheets survive a third edit.
+            let (blue_id, blue) = (new_id.clone(), m.textures[new_id].clone());
+            p.moving.insert("face1".into());
+            m.meshes.push(Mesh { id: "third".into(), handle: MeshId(3), material: None, data: original });
+            m.nodes.push(NodeDef {
+                id: "third".into(), handle: PartId(3), mesh_id: Some("third".into()),
+                translation: [0., 0., 0.2], ..m.nodes[1].clone()
+            });
+            finish(&mut m, &p).unwrap();
+            assert_eq!(m.textures.len(), 3);
+            assert_eq!(m.materials.len(), 3);
+            assert!(m.textures[old_id] == red && m.textures[&blue_id] == blue);
+            assert_ne!(m.meshes[2].material, m.meshes[0].material);
+            assert_ne!(m.meshes[2].material, m.meshes[1].material);
+        }
+    }
+}
+
+#[test]
+fn projection_keeps_low_mesh_emission_and_opacity_on_shared_maps() {
+    use reze_types::AlphaMode::{Blend, Mask, Opaque};
+    use std::sync::Arc;
+
+    let mut scene = model();
+    let mut options = plan();
+    options.atlas.as_mut().unwrap().density = 10.;
+    let looks = [
+        (Opaque, 1., [2., 1., 0.]),
+        (Opaque, 1., [1., 2., 0.]),
+        (Blend, 0.6, [0.; 3]),
+        (Blend, 0.7, [0.; 3]),
+        (Mask { cutoff: 0.3 }, 0.6, [0.; 3]),
+        (Mask { cutoff: 0.5 }, 0.6, [0.; 3]),
+        (Blend, 0.6, [-0., 0., -0.]),
+    ];
+    // Leave the first box as an ordinary, non-projecting neighbor.
+    options.bakes[0].low.clear();
+    for (i, (alpha_mode, alpha, emissive)) in looks.into_iter().enumerate() {
+        let name = format!("target{i}");
+        let h = i as u64 + 3;
+        let look = MaterialDef {
+            id: name.clone(), base_color: [1., 1., 1., alpha], alpha_mode, emissive, ..Default::default()
+        };
+        scene.materials.push((MatId(h), look));
+        scene.meshes.push(Mesh {
+            id: name.clone(), handle: MeshId(h), material: Some(name.clone()), data: cube(0.5, 0.5),
+        });
+        scene.nodes.push(NodeDef {
+            id: name.clone(), handle: PartId(h), mesh_id: Some(name.clone()),
+            translation: [h as f64, 0., 0.], ..scene.nodes[0].clone()
+        });
+        options.bakes[0].low.push(name);
+    }
+    let mut edit = Model::new(&scene.view());
+    let pages = Arc::new(Pages::default());
+    options.patch_cache = Some(Box::new(move || Some(pages.clone())));
+    finish(&mut scene, &options).unwrap();
+    assert_eq!(scene.textures.len(), 1);
+    assert_eq!(scene.materials.len(), 7, "identical blend factors must share one slot");
+    let ordinary = scene.material(scene.meshes[0].material.as_deref()).unwrap();
+    assert_eq!((ordinary.id.as_str(), ordinary.alpha_mode, ordinary.emissive), ("atlas0", Opaque, [0.; 3]));
+    for (i, expected) in looks.into_iter().enumerate() {
+        let m = scene.material(scene.meshes[i + 1].material.as_deref()).unwrap();
+        assert_eq!(m.texture_id, ordinary.texture_id);
+        assert_eq!((m.alpha_mode, m.base_color[3], m.emissive), expected);
+    }
+
+    // Editing the material alone must keep the chart pixels and update the binding.
+    edit.materials[2].1.emissive = [0.5, 0.25, 0.];
+    let report = finish(&mut edit, &options).unwrap();
+    let counts = &report["painted_patches"];
+    assert!(counts["eligible"].as_u64().unwrap() > 0);
+    assert_eq!(counts["reused"], counts["eligible"]);
+    assert_eq!(scene.textures, edit.textures);
+    assert_eq!(edit.material(edit.meshes[1].material.as_deref()).unwrap().emissive, [0.5, 0.25, 0.]);
 }
 
 fn assert_same_finish(actual: &Model, expected: &Model) {

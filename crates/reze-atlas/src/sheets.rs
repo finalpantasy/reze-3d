@@ -149,7 +149,7 @@ struct High {
 struct Source {
     mesh: usize,
     look: Option<MaterialDef>,
-    /// Tangents for the uvs the mesh came with.
+    /// Fallback tangents for the original UVs, empty when borrowing the mesh's frame.
     old: Vec<[f32; 4]>,
     bake: Option<usize>,
     charts: Vec<Chart>,
@@ -198,11 +198,22 @@ pub(super) fn eligible(m: Option<&MaterialDef>, maps: Option<&GeneratedTextureMa
         }))
 }
 
+// A normal map is relative to the frame it was baked in. Reconstructing
+// from UVs can change both the tangent direction and the bitangent sign.
+fn fallback_tangents(d: &MeshData) -> Vec<[f32; 4]> {
+    if crate::mesh::has_tangent_frame(d) { Vec::new() } else { tangents(d) }
+}
+
+fn source_frame<'a>(d: &'a MeshData, fallback: &'a [[f32; 4]]) -> &'a [[f32; 4]] {
+    if fallback.is_empty() { &d.tangents } else { fallback }
+}
+
 fn build_high(model: &Model, meshes: &[&Mesh], cage: f64, low: &[&MeshData]) -> Result<High, String> {
     let (mut geo, mut tris, mut looks) = (Vec::new(), Vec::new(), Vec::new());
     for m in meshes {
         let d = &m.data;
-        let tg = tangents(d);
+        let fallback = fallback_tangents(d);
+        let tg = source_frame(d, &fallback);
         let look = model.material(m.material.as_deref()).cloned();
         for t in &d.indices {
             let i = t.map(|x| x as usize);
@@ -414,6 +425,18 @@ fn byte(v: DVec3) -> [u8; 3] {
     [v.x, v.y, v.z].map(|c| (if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 } * 255.0).round() as u8)
 }
 
+// A moving part can still address an earlier atlas. Keep those bindings
+// intact. The suffix is distinct from every generated surface suffix.
+fn free_id(id: String, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(&id) { return id; }
+    let mut n = 2;
+    loop {
+        let name = format!("{id}_v{n}");
+        if !taken(&name) { return name; }
+        n += 1;
+    }
+}
+
 pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, plan: &Plan, o: &AtlasOptions, cache: Option<&dyn BakePages>) -> Result<Value, String> {
     let trial = crate::visibility_trial(plan);
     let cache = if trial { None } else { cache };
@@ -445,7 +468,7 @@ pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, pla
         decoded.insert(id.clone(), Maps { albedo: Image::decode(&t.albedo_png)?, normal: Image::decode(&t.normal_png)?, orm: Image::decode(&t.orm_png)?, plain: says(t, "flat"), scaled: says(t, "tint") });
     }
     sources.par_iter_mut().filter(|s| s.bake.is_none() && s.look.as_ref().is_some_and(|m| m.texture_id.is_some()))
-        .for_each(|s| s.old = tangents(&model.meshes[s.mesh].data));
+        .for_each(|s| s.old = fallback_tangents(&model.meshes[s.mesh].data));
     // detailed shapes to bake from
     let mut highs = Vec::new();
     let mut cards = Vec::new();
@@ -561,7 +584,7 @@ pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, pla
                 .collect(),
         );
         for (sheet, (data, _)) in per_sheet {
-            new_meshes.push((s.mesh, sheet, data));
+            new_meshes.push((si, sheet, data));
         }
     }
 
@@ -578,6 +601,7 @@ pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, pla
             let s = &sources[item.source];
             let c = &s.charts[item.chart];
             let d = &model.meshes[s.mesh].data;
+            let old = source_frame(d, &s.old);
             let [mut w, mut h] = px[n].map(|x| x as usize);
             if spots[n].turned {
                 (w, h) = (h, w);
@@ -668,13 +692,13 @@ pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, pla
                     let uv1 = uv_at(d, vi[1]);
                     let uv2 = uv_at(d, vi[2]);
                     let uv = uv0 * b[0] + uv1 * b[1] + uv2 * b[2];
-                    let t = mix3(&|k| DVec3::new(s.old[k][0] as f64, s.old[k][1] as f64, s.old[k][2] as f64));
+                    let t = mix3(&|k| DVec3::new(old[k][0] as f64, old[k][1] as f64, old[k][2] as f64));
                     // source pixels under one atlas pixel
                     let spread = 1.0 / (density * s.want * rep).max(1e-6);
                     // The inverse of the source density can round slightly
                     // above one. Avoid a second blur at native resolution.
                     let steps = (spread * maps.albedo.size as f64 - 1e-9).ceil().clamp(1.0, 4.0) as u32;
-                    on_look(maps, s.look.as_ref(), sample(maps, uv, nr, t, s.old[vi[0]][3] as f64, DVec2::splat(spread), steps))
+                    on_look(maps, s.look.as_ref(), sample(maps, uv, nr, t, old[vi[0]][3] as f64, DVec2::splat(spread), steps))
                 } else {
                     flat(s.look.as_ref(), nr)
                 };
@@ -791,13 +815,21 @@ pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, pla
     }
 
     // materials: one per sheet and surface kind
+    let reserved: std::collections::HashSet<_> = model.materials.iter().map(|(_, m)| m.id.as_str())
+        .filter(|id| id.starts_with("atlas")).collect();
+    let texture_ids: Vec<_> = (0..sheets)
+        .map(|k| free_id(format!("atlas{k}"), |id| model.textures.contains_key(id)))
+        .collect();
     let mut made: BTreeMap<String, MaterialDef> = BTreeMap::new();
     let mut coats = Vec::new();
+    let mut surfaces = HashMap::new();
     let mut first_of: HashMap<usize, usize> = HashMap::new();
     let mut extra: Vec<(usize, Mesh)> = Vec::new();
     let mut next_handle = model.meshes.iter().map(|m| m.handle.0).max().unwrap_or(0) + 1;
-    for (i, sheet, data) in new_meshes {
-        let look = sources.iter().find(|s| s.mesh == i).and_then(|s| s.look.clone()).unwrap_or_default();
+    let default_look = MaterialDef::default();
+    for (si, sheet, data) in new_meshes {
+        let i = sources[si].mesh;
+        let look = sources[si].look.as_ref().unwrap_or(&default_look);
         let mut id = format!("atlas{sheet}");
         if let Some(c) = &look.clearcoat {
             // two lacquers of different depth or gloss stay two materials
@@ -813,18 +845,35 @@ pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, pla
         if look.double_sided {
             id += "_2side";
         }
-        made.entry(id.clone()).or_insert_with(|| MaterialDef {
-            id: id.clone(),
-            base_color: [1.0; 4],
+        // A bake_from target can glow or blend even though ordinary charts
+        // cannot. These properties belong to the low mesh, not the RGB maps.
+        let opaque = matches!(look.alpha_mode, AlphaMode::Opaque);
+        let alpha = if opaque { 1.0 } else { look.base_color[3] };
+        if !opaque || look.emissive != [0.0; 3] {
+            // First occurrence fixes the slot name. Equal zeros share a key.
+            let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+            let mode = match look.alpha_mode {
+                AlphaMode::Opaque => (0, 0),
+                AlphaMode::Blend => (1, 0),
+                AlphaMode::Mask { cutoff } => (2, bits(cutoff)),
+            };
+            let factors = (mode, bits(alpha), look.emissive.map(bits));
+            let next = surfaces.len() + 1;
+            let slot = surfaces.entry(factors).or_insert(next);
+            id += &format!("_surface{slot}");
+        }
+        let id = made.entry(id).or_insert_with_key(|key| MaterialDef {
+            id: free_id(key.clone(), |id| reserved.contains(id)),
+            base_color: [1.0, 1.0, 1.0, alpha],
             metallic: 1.0,
             roughness: 1.0,
             emissive: look.emissive,
             alpha_mode: look.alpha_mode,
             clearcoat: look.clearcoat,
             double_sided: look.double_sided,
-            texture_id: Some(format!("atlas{sheet}")),
+            texture_id: Some(texture_ids[sheet as usize].clone()),
             imported: None,
-        });
+        }).id.clone();
         if first_of.contains_key(&i) {
             let mut m = model.meshes[i].clone();
             m.id = format!("{}_s{sheet}", model.meshes[i].id);
@@ -868,8 +917,8 @@ pub(crate) fn build(model: &mut Model, high_meshes: &BTreeMap<String, Mesh>, pla
         let ((a, n), orm) = rayon::join(|| rayon::join(|| png(&a), || png(&n)), || png(&orm));
         let stats = TextureStats { roughness_mean: 0.0, roughness_std: 0.0, metallic_mid_share: 0.0, metal_linear_luminance: 0.0, ao_mean: 1.0, ao_std: 0.0, normal_b_mean: 1.0 };
         model.textures.insert(
-            format!("atlas{k}"),
-            GeneratedTextureMaps { size, albedo_png: a?, normal_png: n?, orm_png: orm?, content_hash: format!("atlas{k}"), stats },
+            texture_ids[k].clone(),
+            GeneratedTextureMaps { size, albedo_png: a?, normal_png: n?, orm_png: orm?, content_hash: texture_ids[k].clone(), stats },
         );
     }
     lap("encoded");

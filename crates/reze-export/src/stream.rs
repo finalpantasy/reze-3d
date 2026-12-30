@@ -16,6 +16,8 @@ const STEP: usize = 1 << 16;
 /// One stretch of the binary part of the file.
 pub(crate) enum Seg<'a> {
     Bytes(Vec<u8>),
+    /// Immutable encoded texture bytes borrowed from the scene without copying into `BinBuilder`.
+    BorrowedBytes(&'a [u8]),
     /// Immutable encoded imported image kept alive without copying it into the layout.
     SharedBytes(Arc<[u8]>),
     Floats(&'a [f32]),
@@ -28,6 +30,7 @@ impl Seg<'_> {
     pub(crate) fn len(&self) -> usize {
         match self {
             Seg::Bytes(b) => b.len(),
+            Seg::BorrowedBytes(b) => b.len(),
             Seg::SharedBytes(b) => b.len(),
             Seg::Floats(f) => f.len() * 4,
             Seg::Ints(i) => i.len() * 4,
@@ -133,6 +136,7 @@ fn windows<E>(segs: &[Seg<'_>], mut put: impl FnMut(&[Piece<'_>], usize) -> Resu
         };
         let cuts = match seg {
             Seg::Bytes(b) => b.len().div_ceil(STEP * 4),
+            Seg::BorrowedBytes(b) => b.len().div_ceil(STEP * 4),
             Seg::SharedBytes(b) => b.len().div_ceil(STEP * 4),
             _ => count.div_ceil(STEP),
         };
@@ -140,6 +144,7 @@ fn windows<E>(segs: &[Seg<'_>], mut put: impl FnMut(&[Piece<'_>], usize) -> Resu
             let (a, b) = (k * STEP, ((k + 1) * STEP).min(count));
             window.push(match seg {
                 Seg::Bytes(v) => Piece::Bytes(&v[a * 4..((k + 1) * STEP * 4).min(v.len())]),
+                Seg::BorrowedBytes(v) => Piece::Bytes(&v[a * 4..((k + 1) * STEP * 4).min(v.len())]),
                 Seg::SharedBytes(v) => Piece::Bytes(&v[a * 4..((k + 1) * STEP * 4).min(v.len())]),
                 Seg::Floats(f) => Piece::Floats(&f[a..b]),
                 Seg::Ints(i) => Piece::Ints(&i[a..b]),
@@ -172,6 +177,19 @@ impl Glb<'_> {
     /// Size of the finished file in bytes.
     pub fn size(&self) -> usize {
         20 + self.json.len() + if self.bin > 0 { 8 + self.bin } else { 0 }
+    }
+
+    /// Rewrites only the JSON chunk in place without copying or touching the binary payload.
+    pub fn patch_json<E>(
+        &mut self,
+        patch: impl FnOnce(&[u8]) -> Result<Vec<u8>, E>,
+    ) -> Result<(), E> {
+        let mut next = patch(&self.json)?;
+        while next.len() % 4 != 0 {
+            next.push(b' ');
+        }
+        self.json = next;
+        Ok(())
     }
 
     fn header(&self, head: &mut Vec<u8>) {
@@ -282,6 +300,48 @@ mod imported_shared_image_tests {
             bytes
         };
         assert_eq!(finish(old),finish(new));
+    }
+
+    #[test]
+    fn borrowed_bytes_and_patch_json_are_byte_exact() {
+        let raw: Vec<u8> = (0..STEP * 4 + 5).map(|i| (i % 251) as u8).collect();
+        let mut old = BinBuilder::new();
+        old.push_bytes(&[1, 2, 3], None);
+        let old_view = old.push_bytes(&raw, None);
+        old.push_bytes(&[4, 5], None);
+        let mut new = BinBuilder::new();
+        new.push_bytes(&[1, 2, 3], None);
+        let new_view = new.push_borrowed_bytes(&raw, None);
+        new.push_bytes(&[4, 5], None);
+        assert_eq!(old_view, new_view);
+        assert_eq!(old.buffer_views, new.buffer_views);
+        assert!(new.segs.iter().any(|s| matches!(s, Seg::BorrowedBytes(b) if b.as_ptr() == raw.as_ptr())));
+        let finish = |mut b: BinBuilder<'_>| {
+            b.align4();
+            if !b.tail.is_empty() {
+                b.segs.push(Seg::Bytes(b.tail));
+            }
+            let mut bytes = Vec::new();
+            send(&b.segs, &mut |chunk| {
+                bytes.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+            bytes
+        };
+        assert_eq!(finish(old), finish(new));
+
+        let mut glb = Glb {
+            json: b"{\"a\":1} ".to_vec(),
+            segs: vec![Seg::BorrowedBytes(&raw)],
+            bin: raw.len(),
+        };
+        glb.patch_json(|j| {
+            assert_eq!(j, b"{\"a\":1} ");
+            Ok::<_, std::convert::Infallible>(b"{\"a\":2}".to_vec())
+        })
+        .unwrap();
+        assert_eq!(glb.json, b"{\"a\":2} ");
     }
 }
 

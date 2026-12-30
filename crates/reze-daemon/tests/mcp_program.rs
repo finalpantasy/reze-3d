@@ -113,6 +113,26 @@ fn png(b: &Option<Vec<u8>>) -> bool {
 }
 
 #[test]
+fn saving_a_look_keeps_hard_linked_snapshots() {
+    use std::fs;
+    let mut s = Session::new("look_snapshot");
+    s.good("make", json!({"script":POST,"out":"post.glb","picture":false}));
+    let preview = s.dir.join("preview.png");
+    let options = |view: &str| json!({"views":view,"size":192,"out":"preview.png"});
+    let mut previous = s.good("look", options("front")).picture.unwrap();
+    // First draw another angle, then revisit a view that may be cached.
+    for (old, view) in [("first.png", "iso"), ("second.png", "front")] {
+        let archive = s.dir.join(old);
+        fs::hard_link(&preview, &archive).unwrap();
+        let next = s.good("look", options(view)).picture.unwrap();
+        assert!(next != previous);
+        assert!(fs::read(&preview).unwrap() == next);
+        assert!(fs::read(archive).unwrap() == previous, "saving a look changed {old}");
+        previous = next;
+    }
+}
+
+#[test]
 fn inline_preview_matches_look_after_make_edit_and_undo() {
     let mut s = Session::new("inline_views");
     let script = include_str!("../../reze-script/examples/car_wheel.rz");
@@ -165,6 +185,31 @@ fn inline_preview_validates_before_edit_and_reports_missing_parts_afterward() {
     let back = s.good("edit", json!({"undo":1,"picture":false}));
     assert!(back.text.contains("went back 1"));
     assert_eq!(std::fs::read(&file).unwrap(), original);
+}
+
+#[test]
+fn vary_never_truncates_or_removes_an_older_scratch_file() {
+    let mut s = Session::new("vary_scratch");
+    let pid = s.child.id();
+    let save = s.dir.join(format!(".reze-vary-{pid}.rz"));
+    let source = "let width = 1m\nshow box(width,20cm,10cm)";
+    s.good("make", json!({"script":source, "out":"first.glb", "save":save, "picture":false}));
+    let other = s.dir.join("artist.rz");
+    std::fs::write(&other, b"a different script").unwrap();
+    let stale = s.dir.join(format!(".reze-vary-{pid}-0.rz"));
+    std::fs::hard_link(&other, &stale).unwrap();
+    let kept = || {
+        assert_eq!(std::fs::read_to_string(&save).unwrap(), source);
+        assert_eq!(std::fs::read(&other).unwrap(), b"a different script");
+        assert_eq!(std::fs::read(&stale).unwrap(), b"a different script");
+    };
+    s.bad("vary", json!({"set":{"width":["1m"]}, "view":"not_a_view", "out":"sheet"}), "no view");
+    kept();
+    s.good("vary", json!({"set":{"width":["1m"]}, "out":"sheet"}));
+    kept();
+    assert!(s.dir.join("sheet/A1.glb").is_file());
+    assert_eq!(std::fs::read_dir(&s.dir).unwrap().flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".reze-vary-")).count(), 2);
 }
 
 #[test]
@@ -232,6 +277,39 @@ fn vary_reports_a_failed_brief_even_when_geometry_is_clean() {
 }
 
 #[test]
+fn blocked_ship_and_vary_destinations_preserve_every_other_output() {
+    let mut s = Session::new("blocked_delivery");
+    let script = "let w = 1m\nshow box(w, 1m, 1m)";
+    s.good("make", json!({"script":script, "out":"case.glb", "picture":false}));
+    let ship = ["case_lod0.glb", "case_col.glb", "case.ship.json"];
+    let vary = ["A1.glb", "A2.glb", "contact_sheet.png", "variants.json"];
+    for (tool, blocked, files) in [
+        ("ship", "case.ship.json", ship.as_slice()),
+        ("vary", "variants.json", vary.as_slice()),
+        ("vary", "contact_sheet.png", vary.as_slice()),
+        ("vary", "A2.glb", vary.as_slice()),
+    ] {
+        let out = s.dir.join(format!("folder-{blocked}"));
+        std::fs::create_dir_all(out.join(blocked)).unwrap();
+        let prior = || files.iter().filter(|name| **name != blocked).map(|name| out.join(name));
+        for path in prior() {
+            std::fs::write(path, b"previous export").unwrap();
+        }
+        let args = if tool == "ship" {
+            json!({"for":"engine-a", "out":out})
+        } else {
+            json!({"out":out, "set":{"w":["3m","4m"]}})
+        };
+        s.bad(tool, args, "directory");
+        for path in prior() {
+            assert!(std::fs::read(&path).unwrap() == b"previous export", "replaced {}", path.display());
+        }
+        assert!(out.join(blocked).is_dir());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), files.len());
+    }
+}
+
+#[test]
 fn vary_checks_and_measures_as_make_does() {
     let mut s = Session::new("vary_joint");
     // the pin sits in the post, which the script allows, and the arm hangs on a moved part
@@ -250,6 +328,101 @@ fn vary_checks_and_measures_as_make_does() {
     assert!(v.text.contains("arm and body") || v.text.contains("body and arm"), "{}", v.text);
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_outputs_preserve_the_previous_comparison_and_variant_sheet() {
+    let mut s = Session::new("linked_products");
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    drawing(&s.dir.join("reference.png"));
+    let png = std::fs::read(s.dir.join("reference.png")).unwrap();
+    let glb = std::fs::read(s.dir.join("post.glb")).unwrap();
+    let comparison = ["object.png", "side.png", "compared.glb", "report.json"];
+    let variants = ["A1.glb", "A2.glb", "contact_sheet.png", "variants.json"];
+    for (tool, link, target) in [
+        ("compare", "side.png", "object.png"),
+        ("compare", "compared.glb", "object.png"),
+        ("compare", "report.json", "archive/report.json"),
+        ("vary", "A2.glb", "A1.glb"),
+        ("vary", "variants.json", "A1.glb"),
+        ("vary", "A2.glb", "archive/A2.glb"),
+    ] {
+        let out = s.dir.join(format!("folder-{link}-{}", target.contains('/')));
+        std::fs::create_dir(&out).unwrap();
+        let (files, args) = if tool == "compare" {
+            (comparison, json!({"picture":"reference.png", "view":"front", "out":out}))
+        } else {
+            (variants, json!({"set":{"w":["30cm","50cm"]}, "out":out}))
+        };
+        let previous = |file: &str| -> &[u8] {
+            if file.ends_with(".glb") { &glb } else if file.ends_with(".png") { &png } else { br#"{"prior":true}"# }
+        };
+        for file in files.into_iter().filter(|f| *f != link) {
+            std::fs::write(out.join(file), previous(file)).unwrap();
+        }
+        std::os::unix::fs::symlink(target, out.join(link)).unwrap();
+        s.bad(tool, args, "another output folder");
+        assert_eq!(std::fs::read_link(out.join(link)).unwrap(), std::path::Path::new(target));
+        for file in files.into_iter().filter(|f| *f != link) {
+            assert!(std::fs::read(out.join(file)).unwrap() == previous(file), "changed {file} through {link}");
+        }
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), files.len());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_variant_write_preserves_the_previous_sheet_and_every_cell() {
+    use std::fs;
+    let mut s = Session::new("vary_stage");
+    s.good("make", json!({"script":POST,"out":"post.glb","picture":false}));
+    let files = ["A1.glb", "A2.glb", "contact_sheet.png", "variants.json"];
+    for target in ["A2.glb", "contact_sheet.png", "variants.json"] {
+        let out = s.dir.join(format!("sheet-{target}"));
+        s.good("vary", json!({"set":{"w":["20cm","30cm"]}, "out":out}));
+        // The previous file fits a 255-byte name limit. Its staged sibling
+        // does not, so writing fails even when all paths passed preflight.
+        let archive = out.join("x".repeat(250));
+        fs::rename(out.join(target), &archive).unwrap();
+        std::os::unix::fs::symlink(&archive, out.join(target)).unwrap();
+        let read = || files.map(|f| fs::read(out.join(f)).unwrap());
+        let previous = read();
+        // A failed build in the first cell would normally remove A1.glb.
+        let width = if target == "variants.json" { "unknown_width" } else { "40cm" };
+        s.bad("vary", json!({"set":{"w":[width,"50cm"]}, "out":out}), target);
+        assert_eq!(fs::read_link(out.join(target)).unwrap(), archive);
+        assert!(read() == previous, "changed an earlier file while writing {target}");
+        assert_eq!(fs::read_dir(out).unwrap().count(), files.len() + 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_comparison_write_preserves_the_last_model_and_diagnostics() {
+    use std::fs;
+    let mut s = Session::new("compare_stage");
+    drawing(&s.dir.join("ref.png"));
+    s.good("make", json!({"script":POST,"out":"post.glb","picture":false}));
+    let files = ["object.png", "side.png", "overlay.png", "difference.png", "report.txt", "report.json", "compared.glb"];
+    for target in ["report.json", "compared.glb"] {
+        let out = s.dir.join(format!("comparison-{target}"));
+        fs::create_dir(&out).unwrap();
+        for file in files {
+            fs::write(out.join(file), format!("previous {file}")).unwrap();
+        }
+        // The target is valid, but its staged sibling exceeds the 255-byte
+        // component limit. No previous image or report should change.
+        let archive = out.join("x".repeat(250));
+        fs::rename(out.join(target), &archive).unwrap();
+        std::os::unix::fs::symlink(&archive, out.join(target)).unwrap();
+        s.bad("compare", json!({"picture":"ref.png","view":"front","compact":true,"out":out}), target);
+        assert_eq!(fs::read_link(out.join(target)).unwrap(), archive);
+        for file in files {
+            assert!(fs::read(out.join(file)).unwrap() == format!("previous {file}").as_bytes(), "changed {file} before {target}");
+        }
+        assert_eq!(fs::read_dir(out).unwrap().count(), files.len() + 1);
+    }
+}
+
 /// A front drawing, 300 pixels a meter: a post 30 cm x 2 m with an arm to the right, 70 cm wide in all.
 fn drawing(to: &std::path::Path) {
     let mut i = Img::new(600, 760, [255; 4]);
@@ -259,6 +432,32 @@ fn drawing(to: &std::path::Path) {
         }
     }
     i.save(to).unwrap();
+}
+
+#[test]
+fn comparison_outline_cannot_replace_its_reference_picture_or_camera() {
+    let mut s = Session::new("compare_outline_input");
+    s.good("make", json!({"script":POST,"out":"post.glb","picture":false}));
+    let folder = s.dir.join("post-compare");
+    std::fs::create_dir_all(&folder).unwrap();
+    let source = folder.join("mask.png");
+    drawing(&source);
+    let before = std::fs::read(&source).unwrap();
+    let mut ask = json!({"picture":source, "view":"front", "outline":"200,80;290,80;290,680;200,680", "compact":true});
+    s.bad("compare", ask.clone(), "mask.png");
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+    let alias = s.dir.join("drawing.png");
+    std::fs::hard_link(&source, &alias).unwrap();
+    ask["picture"] = json!(alias);
+    s.bad("compare", ask.clone(), "mask.png");
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+    drawing(&s.dir.join("ref.png"));
+    ask["picture"] = json!("ref.png");
+    ask["camera"] = json!(source);
+    ask["compact"] = json!(false);
+    s.bad("compare", ask, "mask.png");
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
 }
 
 #[test]
@@ -300,6 +499,91 @@ fn compare_compact_shares_history_without_sending_pictures() {
     for file in ["report.json", "side.png", "compared.glb"] {
         assert!(s.dir.join("requested").join(file).is_file());
     }
+}
+
+#[test]
+fn comparison_outputs_cannot_replace_the_reference_or_its_calibration() {
+    let mut s = Session::new("compare_inputs");
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    let out = s.dir.join("post-compare");
+    std::fs::create_dir_all(&out).unwrap();
+    let last = out.join("compared.glb");
+    drawing(&last);
+    let before = std::fs::read(&last).unwrap();
+    let ask = json!({"picture":last, "view":"front", "compact":true, "out":out});
+    s.bad("compare", ask.clone(), "compared.glb");
+    assert_eq!(std::fs::read(&last).unwrap(), before);
+    let alias = s.dir.join("reference.png");
+    std::fs::hard_link(&last, &alias).unwrap();
+    drawing(&s.dir.join("ref.png"));
+    for field in ["picture", "mask", "camera"] {
+        let mut input = ask.clone();
+        input["picture"] = json!("ref.png");
+        input[field] = json!(alias);
+        s.bad("compare", input, "compared.glb");
+        assert_eq!(std::fs::read(&last).unwrap(), before);
+    }
+    // A compact call without out never publishes compared.glb.
+    s.good("compare", json!({"picture":last, "view":"front", "compact":true}));
+    assert_eq!(std::fs::read(&last).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+}
+
+#[test]
+fn reusing_a_diagnostic_as_reference_leaves_the_folder_untouched() {
+    let mut s = Session::new("compare_reuse");
+    let arm = r##"show box(40cm, 12cm, 12cm) |> move(35cm, 1.4m, 0m) |> paint("#806040")"##;
+    s.good("make", json!({"script":format!("{POST}{arm}"), "set":{"h":"1.9m"}, "out":"post.glb", "picture":false}));
+    let out = s.dir.join("inspection");
+    std::fs::create_dir_all(&out).unwrap();
+    let side = out.join("side.png");
+    drawing(&side);
+    let before = std::fs::read(&side).unwrap();
+    s.bad("compare", json!({"picture":side, "view":"front", "size":"width 70cm", "out":out}), "side.png");
+    assert_eq!(std::fs::read(&side).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+}
+
+#[test]
+fn a_blocked_comparison_output_preserves_the_previous_diagnostics() {
+    let mut s = Session::new("compare_blocked");
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    drawing(&s.dir.join("reference.png"));
+    for name in ["compared.glb", "report.txt", "report.json"] {
+        let out = s.dir.join(format!("folder-{name}"));
+        std::fs::create_dir_all(out.join(name)).unwrap();
+        let prior = out.join("object.png");
+        drawing(&prior);
+        let original = std::fs::read(&prior).unwrap();
+        let ask = json!({"picture":"reference.png", "view":"front", "compact":true, "out":out});
+        s.bad("compare", ask, name);
+        assert!(std::fs::read(&prior).unwrap() == original, "replaced object.png with {name} blocked");
+        assert_eq!(std::fs::read_dir(out).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn compact_comparison_does_not_reserve_files_it_will_not_write() {
+    let mut s = Session::new("compare_compact_owned");
+    drawing(&s.dir.join("ref.png"));
+    let kept = s.dir.join("post-compare/compared.glb");
+    s.good("make", json!({"model":"keep", "script":POST, "out":kept, "picture":false}));
+    let before = std::fs::read(&kept).unwrap();
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    let mut ask = json!({"picture":"ref.png", "view":"front", "size":"width 70cm", "compact":true});
+    let answer = s.good("compare", ask.clone());
+    assert!(answer.picture.is_none() && answer.data.is_object(), "{}", answer.text);
+    assert_eq!(std::fs::read_dir(s.dir.join("post-compare")).unwrap().count(), 1);
+    // An outline still creates an input mask, including in compact mode.
+    let mask = s.dir.join("post-compare/mask.png");
+    std::fs::hard_link(&kept, &mask).unwrap();
+    ask["outline"] = json!("200,80;290,80;290,680;200,680");
+    s.bad("compare", ask.clone(), "another output folder");
+    assert_eq!(std::fs::read(&mask).unwrap(), before);
+    ask["outline"] = Value::Null;
+    ask["out"] = json!("post-compare");
+    s.bad("compare", ask, "another output folder");
+    assert_eq!(std::fs::read(&kept).unwrap(), before);
 }
 
 #[test]
@@ -351,14 +635,147 @@ fn compare_names_the_wrong_size_and_what_got_better() {
     s.good("make", json!({"set": {"h": "1.9m"}}));
     s.bad("compare", json!({"picture": "busy.png", "view": "front"}), "points around the object");
     let around = "200,80; 290,80; 290,242; 410,242; 410,278; 290,278; 290,680; 200,680";
-    let v = s.good("compare", json!({"picture": "busy.png", "view": "front", "size": "width 70cm", "outline": around}));
+    let outlined = json!({"picture": "busy.png", "view": "front", "size": "width 70cm", "outline": around});
+    let v = s.good("compare", outlined.clone());
     assert!(v.text.contains("too low by up to 1"), "{}", v.text);
+    let out = s.dir.join("post-compare");
+    let mask = out.join("mask.png");
+    let original = std::fs::read(&mask).unwrap();
+    let count = std::fs::read_dir(&out).unwrap().count();
+    for (field, value) in [("camera", "gone.json"), ("view", "sideways"), ("lens", "wrong")] {
+        let mut retry = outlined.clone();
+        retry["outline"] = json!("200,80; 290,80; 290,680; 200,680");
+        retry[field] = json!(value);
+        s.bad("compare", retry, value);
+        assert!(std::fs::read(&mask).unwrap() == original, "changed the old mask for {field}");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), count);
+    }
+    s.good("make", json!({"set":{"h":"2.2m"}, "picture":false}));
+    let retry = s.good("compare", outlined);
+    assert!(retry.text.contains("The change"), "{}", retry.text);
     s.bad("compare", json!({"picture": "busy.png", "outline": "1,2; 3"}), "3 or more");
     s.bad("compare", json!({"picture": "busy.png", "outline": around, "mask": "ref.png"}), "not both");
 
     s.bad("compare", json!({"picture": "none.png"}), "none.png");
     s.bad("compare", json!({}), "needs 'picture'");
     s.bad("compare", json!({"picture": "ref.png", "view": "sideways"}), "sideways");
+}
+
+#[test]
+fn measuring_a_picture_protects_scripts_even_before_a_model_is_selected() {
+    let mut s = Session::new("measure_protected");
+    drawing(&s.dir.join("ref.png"));
+    let report = s.dir.join("cam/report.json");
+    s.good("make", json!({"model":"kept", "script":POST, "save":report, "out":"kept.glb", "picture":false}));
+    let mut ask = json!({"picture":"ref.png", "view":"front", "known":"200,680 290,680 = 30cm", "out":"cam"});
+    s.bad("measure", ask.clone(), "another output folder");
+    assert!(!s.dir.join("cam/overlay.png").exists());
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), POST);
+    // An unknown model name is allowed for a reference drawing. It must
+    // protect the same files, including paths temporarily missing from disk.
+    std::fs::remove_file(&report).unwrap();
+    ask["model"] = json!("not built yet");
+    s.bad("measure", ask.clone(), "another output folder");
+    assert!(!report.exists() && !s.dir.join("cam/overlay.png").exists());
+    ask["out"] = json!("safe");
+    s.good("measure", ask);
+    assert!(s.dir.join("safe/report.json").is_file());
+    let kept = s.dir.join("kept.glb");
+    let before = std::fs::read(&kept).unwrap();
+    std::fs::create_dir_all(s.dir.join("linked")).unwrap();
+    std::fs::hard_link(&kept, s.dir.join("linked/overlay.png")).unwrap();
+    s.bad("measure", json!({"picture":"ref.png","model":"kept","view":"front","known":"200,680 290,680 = 30cm","out":"linked"}), "another output folder");
+    assert_eq!(std::fs::read(s.dir.join("linked/overlay.png")).unwrap(), before);
+    // Measuring in the picture plane writes no evidence files.
+    s.good("measure", json!({"picture":"ref.png","known":"200,680 290,680 = 30cm","points":"height: 200,80 200,680","out":"cam"}));
+}
+
+#[test]
+fn blocked_inspection_reports_leave_previous_images_and_text_unchanged() {
+    let mut s = Session::new("blocked_reports");
+    drawing(&s.dir.join("ref.png"));
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    let camera = json!({"picture":"ref.png", "view":"front", "known":"290,80 290,680 = 190cm", "out":"cam"});
+    for (tool, args, folder, old, report) in [
+        ("measure", camera, "cam", "overlay.png", "report.json"),
+        ("check", json!({"closer":true}), "post-look", "look.txt", "look.json"),
+    ] {
+        let out = s.dir.join(folder);
+        std::fs::create_dir_all(out.join(report)).unwrap();
+        std::fs::write(out.join(old), b"previous inspection").unwrap();
+        s.bad(tool, args.clone(), "directory");
+        assert!(std::fs::read(out.join(old)).unwrap() == b"previous inspection");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(out.join(report)).unwrap();
+            std::os::unix::fs::symlink(old, out.join(report)).unwrap();
+            s.bad(tool, args, "another output folder");
+            assert!(std::fs::read(out.join(old)).unwrap() == b"previous inspection");
+            assert_eq!(std::fs::read_link(out.join(report)).unwrap(), std::path::Path::new(old));
+        }
+    }
+}
+
+#[test]
+fn closer_check_protects_the_report_and_generated_pictures() {
+    let mut s = Session::new("closer_protected");
+    let report = s.dir.join("post-look/look.json");
+    s.good("make", json!({"model":"keep", "script":POST, "save":report, "out":"kept.glb", "picture":false}));
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    s.good("check", json!({}));
+    s.bad("check", json!({"closer":true}), "followed script");
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), POST);
+    assert_eq!(std::fs::read_dir(s.dir.join("post-look")).unwrap().count(), 1);
+
+    let image = s.dir.join("two-look/01-floating.png");
+    let two = "show box(1m, 10cm, 1m) |> paint(\"#806040\")\nshow box(20cm, 20cm, 20cm) |> move(0m, 1m, 0m) |> paint(\"#336699\")\n";
+    s.good("make", json!({"model":"two", "script":two, "out":"two.glb", "save":image, "picture":false}));
+    s.bad("check", json!({"model":"two","closer":true,"offset":0}), "followed script");
+    assert_eq!(std::fs::read_to_string(&image).unwrap(), two);
+    assert_eq!(std::fs::read_dir(s.dir.join("two-look")).unwrap().count(), 1);
+}
+
+#[test]
+fn a_failed_camera_report_keeps_the_previous_overlay() {
+    use std::fs;
+    let mut s = Session::new("camera_stage");
+    drawing(&s.dir.join("ref.png"));
+    let dir = s.dir.join("camera");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("overlay.png"), b"previous overlay").unwrap();
+    // A drawing stored under both names is detected when staging the report.
+    let source = s.dir.join("ref.png");
+    let original = fs::read(&source).unwrap();
+    fs::hard_link(&source, dir.join("report.json")).unwrap();
+    let args = json!({"picture":"ref.png", "view":"front", "known":"290,80 290,680 = 190cm", "out":dir});
+    s.bad("measure", args, "report.json");
+    assert!(fs::read(dir.join("overlay.png")).unwrap() == b"previous overlay");
+    assert!(fs::read(dir.join("report.json")).unwrap() == original);
+    assert!(fs::read(source).unwrap() == original);
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_closer_report_keeps_previous_closeups_and_text() {
+    use std::fs;
+    let mut s = Session::new("look_stage");
+    let script = "show box(1m,10cm,1m)\nshow box(20cm,20cm,20cm) |> move(0m,1m,0m)";
+    s.good("make", json!({"script":script, "out":"post.glb", "picture":false}));
+    let dir = s.dir.join("post-look");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("look.txt"), b"previous findings").unwrap();
+    fs::write(dir.join("01-floating.png"), b"previous image").unwrap();
+    let archive = dir.join("x".repeat(250));
+    fs::write(&archive, b"previous report").unwrap();
+    std::os::unix::fs::symlink(&archive, dir.join("look.json")).unwrap();
+    s.bad("check", json!({"closer":true}), "look.json");
+    assert!(fs::read(dir.join("01-floating.png")).unwrap() == b"previous image");
+    assert!(fs::read(dir.join("look.txt")).unwrap() == b"previous findings");
+    assert_eq!(fs::read_link(dir.join("look.json")).unwrap(), archive);
+    assert_eq!(fs::read(&archive).unwrap(), b"previous report");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 4);
 }
 
 #[test]
@@ -380,6 +797,24 @@ fn measure_takes_real_sizes_from_a_picture() {
 }
 
 #[test]
+fn adding_joint_notes_leaves_older_sibling_files_alone() {
+    let mut s = Session::new("joint_scratch");
+    let pid = s.child.id();
+    let artist = s.dir.join("other.rz");
+    let stale = s.dir.join(format!("..first.glb.{pid}.0.tmp.tmp-{pid}-1"));
+    std::fs::write(&artist, b"another script").unwrap();
+    std::fs::hard_link(&artist, &stale).unwrap();
+    let script = "show box(1m,1m,1m)\npart slider at (0m,0m,0m) on body slide x -1m..1m = box(20cm,20cm,20cm) |> move(1m,0m,0m)";
+    s.good("make", json!({"script":script,"out":"first.glb","picture":false}));
+    assert_eq!(std::fs::read(&artist).unwrap(), b"another script");
+    assert_eq!(std::fs::read(&stale).unwrap(), b"another script");
+    let bytes = std::fs::read(s.dir.join("first.glb")).unwrap();
+    let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&bytes[20..20 + size]).unwrap();
+    assert!(header["extras"]["reze_motion"].is_object());
+}
+
+#[test]
 fn ship_reports_the_current_scripts_brief_even_when_the_profile_passes() {
     let mut s = Session::new("ship_expect");
     let script = "# expect all: size x 1m\nlet w = 2m\nshow box(w, 20cm, 20cm) |> move(y: 10cm)\n";
@@ -395,6 +830,148 @@ fn ship_reports_the_current_scripts_brief_even_when_the_profile_passes() {
     s.good("make", json!({"set":{"w":"1m"}, "picture":false}));
     let pass = s.good("ship", json!({"for":"engine-a"}));
     assert!(pass.text.contains("brief: 1/1 expect pass") && !pass.text.contains("NOT READY"), "{}", pass.text);
+}
+
+#[test]
+fn failed_drafts_keep_imports_until_their_replacement_builds() {
+    let mut s = Session::new("draft_import");
+    let input = s.dir.join("game/wheel_lod0.glb");
+    let mut seed = Session::new("draft_input_seed");
+    seed.good("make", json!({"script":POST, "out":input, "picture":false}));
+    drop(seed);
+    let before = std::fs::read(&input).unwrap();
+    s.good("make", json!({"model":"other", "script":"show box(3m,1m,1m)", "out":"other.glb", "picture":false}));
+    let ship = json!({"model":"other", "for":"engine-a", "name":"wheel", "out":"game"});
+    let draft = "show import(\"game/wheel_lod0.glb\")\nshow import(\"missing.glb\")";
+    // Both an initial draft and a broken replacement remain editable.
+    for _ in 0..2 {
+        s.bad("make", json!({"model":"wheel", "script":draft, "out":"case.glb", "picture":false}), "missing.glb");
+        s.bad("ship", ship.clone(), "another output folder");
+        assert!(std::fs::read(&input).unwrap() == before);
+        assert_eq!(std::fs::read_dir(s.dir.join("game")).unwrap().count(), 1);
+        s.good("make", json!({"model":"wheel", "script":POST, "out":"case.glb", "picture":false}));
+    }
+    // A successful replacement, even one reusing a warm build, releases the import.
+    s.good("ship", ship);
+    assert!(std::fs::read(input).unwrap() != before);
+}
+
+#[test]
+fn retrying_a_broken_draft_with_a_setting_keeps_newly_loaded_parts() {
+    let mut s = Session::new("draft_setting");
+    let draft = "let w = 1m\nshow box(w,10cm,10cm)\nshow import(\"game/wheel_lod0.glb\")\nshow import(\"missing.glb\")";
+    s.bad("make", json!({"model":"car","script":draft,"out":"case.glb","picture":false}), "wheel_lod0.glb");
+    s.good("make", json!({"model":"other","script":POST,"out":"other.glb","picture":false}));
+    let game = s.dir.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let input = game.join("wheel_lod0.glb");
+    let old = std::fs::read(s.dir.join("other.glb")).unwrap();
+    std::fs::write(&input, &old).unwrap();
+    // The new setting is rolled back. The same draft still uses this part.
+    s.bad("make", json!({"model":"car","set":{"w":"2m"},"picture":false}), "missing.glb");
+    s.bad("ship", json!({"model":"other","name":"wheel","for":"engine-a","out":"game"}), "another output folder");
+    assert!(std::fs::read(input).unwrap() == old);
+    assert_eq!(std::fs::read_dir(game).unwrap().count(), 1);
+}
+
+#[test]
+fn a_compile_error_does_not_leave_a_used_script_writable_by_previews() {
+    let mut s = Session::new("draft_use");
+    let file = s.dir.join("rim.rz");
+    let rim = "fn rim(w) = box(w,10cm,20cm)\n";
+    std::fs::write(&file, rim).unwrap();
+    let draft = "use \"rim.rz\"\nshow rim(50cm)\nshow wrong_shape(3m)";
+    s.bad("make", json!({"script":draft, "out":"case.glb", "picture":false}), "wrong_shape");
+    s.good("make", json!({"model":"other", "script":POST, "out":"other.glb", "picture":false}));
+    s.bad("look", json!({"model":"other", "out":"rim.rz", "size":128}), "another PNG");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), rim);
+}
+
+#[test]
+fn retrying_a_draft_can_discover_more_inputs_before_an_error() {
+    let mut s = Session::new("draft_retry");
+    let rim = "fn rim(w) = box(w,10cm,20cm)\n";
+    let draft = "use \"rim.rz\"\nlet w = missing\nshow rim(w)";
+    s.bad("make", json!({"model":"wheel","script":draft,"out":"case.glb","picture":false}), "rim.rz");
+    let file = s.dir.join("rim.rz");
+    std::fs::write(&file, rim).unwrap();
+    s.bad("make", json!({"model":"wheel","picture":false}), "missing");
+    s.good("make", json!({"model":"other","script":POST,"out":"other.glb","picture":false}));
+    let look = json!({"model":"other","out":"rim.rz","size":128});
+    s.bad("look", look.clone(), "another PNG");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), rim);
+
+    // The edit fixes the script but the export cannot be installed. The
+    // editable source still relies on every file used to build that export.
+    std::fs::create_dir(s.dir.join("case.glb")).unwrap();
+    s.bad("edit", json!({"model":"wheel","name":"w","code":"1m","picture":false}), "edit was kept");
+    s.bad("look", look, "another PNG");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), rim);
+}
+
+#[test]
+fn shipping_and_previews_keep_imports_even_after_the_scene_cools() {
+    let mut s = Session::new("ship_inputs");
+    let input = s.dir.join("game/wheel_lod0.glb");
+    let mut seed = Session::new("ship_inputs_seed");
+    seed.good("make", json!({"script":POST, "out":input,"picture":false}));
+    drop(seed);
+    let before = std::fs::read(&input).unwrap();
+    let script = "show import(\"game/wheel_lod0.glb\")\nshow box(10cm,10cm,10cm) |> move(y:1.05m)\n";
+    s.good("make", json!({"model":"wheel", "script":script,"out":"wheel.glb","picture":false}));
+    let ship = json!({"model":"wheel","for":"engine-a","out":"game"});
+    s.bad("ship", ship.clone(), "another output folder");
+    assert_eq!(std::fs::read(&input).unwrap(), before);
+    assert_eq!(std::fs::read_dir(s.dir.join("game")).unwrap().count(), 1);
+
+    for i in 0..6 {
+        s.good("make", json!({"model":format!("post{i}"),"script":POST,"picture":false}));
+    }
+    let preview = s.dir.join("preview.png");
+    std::fs::hard_link(&input, &preview).unwrap();
+    s.bad("look", json!({"model":"post0","out":preview,"size":128}), "another PNG");
+    s.bad("ship", json!({"model":"post5","for":"engine-a","name":"wheel","out":"game"}), "another output folder");
+    s.bad("ship", ship, "another output folder");
+    assert_eq!(std::fs::read(&input).unwrap(), before);
+    assert_eq!(std::fs::read(&preview).unwrap(), before);
+    assert_eq!(std::fs::read_dir(s.dir.join("game")).unwrap().count(), 1);
+    s.good("ship", json!({"model":"wheel","for":"engine-a","out":"safe"}));
+    assert!(s.dir.join("safe/wheel_lod0.glb").is_file());
+}
+
+#[test]
+fn inspections_keep_the_source_even_without_a_followed_script() {
+    let mut s = Session::new("inspection_template");
+    let file = s.dir.join("post.rz");
+    std::fs::write(&file, POST).unwrap();
+    s.good("make", json!({"file":"post.rz","picture":false}));
+    std::fs::create_dir_all(s.dir.join("sheet")).unwrap();
+    std::fs::hard_link(&file, s.dir.join("sheet/A1.glb")).unwrap();
+    s.bad("look", json!({"out":"post.rz","size":128}), "another PNG");
+    s.bad("vary", json!({"out":"sheet","set":{"h":["1m","2m"]}}), "another output folder");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), POST);
+    assert_eq!(std::fs::read_dir(s.dir.join("sheet")).unwrap().count(), 1);
+    s.good("look", json!({"out":"post.png","size":128}));
+    assert!(s.dir.join("post.png").is_file());
+}
+
+#[test]
+fn shipping_protects_new_imports_discovered_during_a_refresh() {
+    let mut s = Session::new("refresh_ship_input");
+    let input = s.dir.join("game/wheel_lod0.glb");
+    let mut seed = Session::new("refresh_ship_seed");
+    seed.good("make", json!({"script":POST, "out":input,"picture":false}));
+    drop(seed);
+    let before = std::fs::read(&input).unwrap();
+    let helper = s.dir.join("parts.rz");
+    std::fs::write(&helper, "fn wheel() = box(1m,1m,1m) |> move(y:50cm)\n").unwrap();
+    let script = "use \"parts.rz\"\nshow wheel()\nshow box(10cm,10cm,10cm) |> move(y:1.05m)\n";
+    s.good("make", json!({"script":script, "out":"wheel.glb","picture":false}));
+    // The dependency did not exist in the session's initial list.
+    std::fs::write(helper, "fn wheel() = import(\"game/wheel_lod0.glb\")\n").unwrap();
+    s.bad("ship", json!({"for":"engine-a","out":"game"}), "build input");
+    assert_eq!(std::fs::read(&input).unwrap(), before);
+    assert_eq!(std::fs::read_dir(s.dir.join("game")).unwrap().count(), 1);
 }
 
 #[test]
@@ -439,6 +1016,32 @@ fn ship_checks_every_file_before_replacing_the_first() {
 }
 
 #[test]
+fn ship_rejects_a_collider_named_like_the_model_or_manifest() {
+    let mut s = Session::new("ship_same_file");
+    let script = "let w = 1m\nshow box(w, 1m, 1m)";
+    s.good("make", json!({"script":script, "out":"wheel.glb", "picture":false}));
+    s.good("ship", json!({"for":"engine-a", "out":"game"}));
+    let game = s.dir.join("game");
+    let snapshot = || std::fs::read_dir(&game).unwrap().map(|e| {
+        let file = e.unwrap();
+        (file.file_name(), std::fs::read(file.path()).unwrap())
+    }).collect::<std::collections::BTreeMap<_, _>>();
+    let before = snapshot();
+    s.good("edit", json!({"name":"w", "code":"2m", "picture":false}));
+    for (template, name) in [
+        ("{name}_lod0.glb", "wheel_lod0.glb"),
+        ("./{name}_lod0.glb", "wheel_lod0.glb"),
+        ("{name}.ship.json", "wheel.ship.json"),
+        ("{name}_LOD0.glb", "wheel_LOD0.glb"),
+    ] {
+        let profile = include_str!("../../reze-ship/profiles/engine-a.toml").replace("{name}_col.glb", template);
+        std::fs::write(s.dir.join("collision.toml"), profile).unwrap();
+        s.bad("ship", json!({"for":"collision.toml", "out":"game"}), name);
+        assert!(snapshot() == before, "the old delivery changed for {template}");
+    }
+}
+
+#[test]
 fn ship_keeps_a_retained_models_followed_script_out_of_the_manifest() {
     let mut s = Session::new("ship_retained");
     // save may use any name. Switching outputs automatically retains this model.
@@ -452,6 +1055,39 @@ fn ship_keeps_a_retained_models_followed_script_out_of_the_manifest() {
 }
 
 #[test]
+fn ship_stages_nested_files_beside_their_actual_destinations() {
+    let mut s = Session::new("ship_subfolder");
+    let game = s.dir.join("game");
+    let meshes = game.join("meshes");
+    std::fs::create_dir_all(&meshes).unwrap();
+    let lod = game.join("post_lod0.glb");
+    std::fs::write(&lod, b"previous LOD").unwrap();
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    let profile = s.dir.join("engine.toml");
+    let collider = |name| {
+        let custom = include_str!("../../reze-ship/profiles/engine-a.toml").replace("{name}_col.glb", name);
+        std::fs::write(&profile, custom).unwrap();
+    };
+    let ship = json!({"for":"engine.toml", "out":"game"});
+    for (file, reason) in [
+        ("missing/shape.glb", "missing"),
+        ("meshes/../{name}_lod0.glb", "post_lod0.glb"),
+        ("meshes/shape.glb/.", "file name"),
+    ] {
+        collider(file);
+        s.bad("ship", ship.clone(), reason);
+        assert!(std::fs::read(&lod).unwrap() == b"previous LOD", "replaced an older LOD for {file}");
+        assert_eq!(std::fs::read_dir(&game).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&meshes).unwrap().count(), 0);
+    }
+    collider("meshes/shape.glb");
+    let sent = s.good("ship", ship);
+    assert!(sent.text.contains("meshes/shape.glb"), "{}", sent.text);
+    assert!(meshes.join("shape.glb").is_file());
+    assert_eq!(std::fs::read_dir(&meshes).unwrap().count(), 1);
+}
+
+#[test]
 fn ship_writes_files_and_the_closer_look_answers() {
     let mut s = Session::new("ship");
     s.good("make", json!({"script": POST, "out": "post.glb"}));
@@ -459,10 +1095,17 @@ fn ship_writes_files_and_the_closer_look_answers() {
     std::fs::create_dir_all(s.dir.join("post-game")).unwrap();
     let old = std::fs::File::create(s.dir.join("post-game/chair_lod0.glb")).unwrap();
     old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
+    // A neighboring shipment may be recent or come from a clock ahead of ours.
+    for i in 0..10 {
+        let other = std::fs::File::create(s.dir.join(format!("post-game/desk_{i}.glb"))).unwrap();
+        other.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    }
     let done = s.good("ship", json!({"for": "engine-a", "kind": "prop"}));
     assert!(done.text.contains("post.glb") && done.text.contains("parts: body"), "{}", done.text);
     let (now, before) = done.text.split_once("there from before").unwrap();
     assert!(now.contains("post_lod0.glb") && !now.contains("chair") && before.contains("chair_lod0.glb"), "{}", done.text);
+    assert!(!now.contains("desk_") && before.contains("desk_0.glb"), "{}", done.text);
+    assert!(!before.contains("desk_9.glb") && before.contains("and 3 more"), "{}", done.text);
 
     let seen = s.good("look", json!({"views": "front", "out": "front.png"}));
     assert_eq!(std::fs::read(s.dir.join("front.png")).ok(), seen.picture);
@@ -532,6 +1175,43 @@ fn a_drawing_gives_its_camera_before_there_is_a_model() {
 }
 
 #[test]
+fn later_copies_preserve_the_template_through_edit_and_undo() {
+    let mut s = Session::new("make_template_history");
+    let src = s.dir.join("input.rz");
+    std::fs::write(&src, POST).unwrap();
+    s.good("make", json!({"file":"input.rz","picture":false}));
+    s.good("edit", json!({"name":"h","code":"2m","picture":false}));
+    s.bad("make", json!({"small":"input.rz","picture":false}), "would overwrite an input");
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), POST);
+    s.good("edit", json!({"undo":1,"picture":false}));
+    std::fs::hard_link(&src, s.dir.join("alias.glb")).unwrap();
+    s.bad("make", json!({"out":"alias.glb","picture":false}), "would overwrite an input");
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), POST);
+    assert_eq!(std::fs::read_to_string(s.dir.join("alias.glb")).unwrap(), POST);
+    // Explicitly following this source is still supported.
+    s.good("make", json!({"save":"input.rz","picture":false}));
+    s.good("edit", json!({"name":"h","code":"2m","picture":false}));
+    assert!(std::fs::read_to_string(&src).unwrap().contains("let h = 2m"));
+}
+
+#[test]
+fn undo_restores_the_original_input_even_if_the_text_matches() {
+    let mut s = Session::new("template_undo");
+    for file in ["first.rz", "second.rz"] {
+        std::fs::write(s.dir.join(file), POST).unwrap();
+        s.good("make", json!({"file":file,"out":"post.glb","picture":false}));
+    }
+    // An invalid replacement should preserve the current input.
+    s.bad("make", json!({"file":"first.rz","out":"post.glb","save":".","picture":false}), "save");
+    s.bad("make", json!({"small":"second.rz","picture":false}), "would overwrite an input");
+    s.good("edit", json!({"undo":1,"picture":false}));
+    s.bad("make", json!({"small":"first.rz","picture":false}), "would overwrite an input");
+    for file in ["first.rz", "second.rz"] {
+        assert_eq!(std::fs::read_to_string(s.dir.join(file)).unwrap(), POST);
+    }
+}
+
+#[test]
 fn make_protects_imports_before_publishing_any_output() {
     let mut s = Session::new("protect_imports");
     let input = s.dir.join("chair.glb");
@@ -596,6 +1276,9 @@ fn a_later_make_cannot_write_a_model_over_the_followed_script() {
 
     s.good("make", json!({"script":source, "out":"seat.glb", "save":"seat.rz", "picture":false}));
     s.bad("make", json!({"small":"seat.rz", "picture":false}), "small");
+    // the followed save file under another name is the same file
+    std::fs::hard_link(s.dir.join("seat.rz"), s.dir.join("other.glb")).unwrap();
+    s.bad("make", json!({"small":"other.glb", "picture":false}), "small");
     assert_eq!(std::fs::read_to_string(s.dir.join("seat.rz")).unwrap(), source);
 }
 
@@ -612,4 +1295,366 @@ fn edit_cannot_turn_the_followed_model_into_an_import() {
     assert!(s.good("make", json!({"picture":false})).text.starts_with("unchanged"));
     s.good("edit", json!({"name":"seat", "code":"box(2m, 1m, 1m)", "picture":false}));
     assert!(std::fs::read(s.dir.join("seat.glb")).unwrap() != original);
+}
+
+/// Each target in turn is made read-only: the call must fail and leave every
+/// earlier file byte for byte the same.
+#[cfg(windows)]
+fn read_only_targets_keep_the_set(s: &mut Session, dir: &std::path::Path, targets: &[&str], tool: &str, args: serde_json::Value) {
+    let read = || std::fs::read_dir(dir).unwrap().map(|e| {
+        let file = e.unwrap();
+        (file.file_name(), std::fs::read(file.path()).unwrap())
+    }).collect::<std::collections::BTreeMap<_, _>>();
+    let lock = |name: &str, on: bool| {
+        let mut p = std::fs::metadata(dir.join(name)).unwrap().permissions();
+        p.set_readonly(on);
+        std::fs::set_permissions(dir.join(name), p).unwrap();
+    };
+    for target in targets {
+        let before = read();
+        lock(target, true);
+        s.bad(tool, args.clone(), target);
+        lock(target, false);
+        assert!(read() == before, "an earlier file changed although {target} is read-only");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_read_only_comparison_target_keeps_the_previous_comparison() {
+    let mut s = Session::new("compare_read_only");
+    drawing(&s.dir.join("ref.png"));
+    s.good("make", json!({"script":POST, "out":"post.glb", "picture":false}));
+    let args = json!({"picture":"ref.png", "view":"front", "out":"cmp"});
+    s.good("compare", args.clone());
+    s.good("make", json!({"script":"show box(1m, 1m, 1m)", "out":"post.glb", "picture":false}));
+    let dir = s.dir.join("cmp");
+    read_only_targets_keep_the_set(&mut s, &dir, &["compared.glb", "report.json"], "compare", args);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_read_only_closer_report_keeps_previous_closeups_and_text() {
+    let mut s = Session::new("closer_read_only");
+    let script = "show box(1m,10cm,1m)\nshow box(20cm,20cm,20cm) |> move(0m,1m,0m)";
+    s.good("make", json!({"script":script, "out":"post.glb", "picture":false}));
+    s.good("check", json!({"closer":true}));
+    s.good("make", json!({"script":script.replace("20cm", "40cm"), "out":"post.glb", "picture":false}));
+    let dir = s.dir.join("post-look");
+    read_only_targets_keep_the_set(&mut s, &dir, &["look.json"], "check", json!({"closer":true}));
+}
+
+/// Issue 5: a model's measure, check and ship never answer from another model's file.
+#[test]
+fn two_models_never_share_one_output_file() {
+    let one = "show box(1m,1m,1m) |> move(y: 50cm)";
+    let two = "show box(2m,1m,1m) |> move(y: 50cm)";
+    let mut s = Session::new("shared_output");
+    s.good("make", json!({"script":one, "out":"same.glb", "picture":false}));
+    let before = std::fs::read(s.dir.join("same.glb")).unwrap();
+    s.bad("make", json!({"model":"other", "script":two, "out":"same.glb", "picture":false}), "unnamed model");
+    s.bad("make", json!({"model":"other", "script":two, "out":"./same.glb", "picture":false}), "unnamed model");
+    assert_eq!(std::fs::read(s.dir.join("same.glb")).unwrap(), before);
+    // the reverse order
+    s.good("make", json!({"model":"other", "script":two, "out":"named.glb", "picture":false}));
+    s.bad("make", json!({"script":one, "out":"named.glb", "picture":false}), "model 'other'");
+    // another program puts a different model of the same length where ours was
+    std::fs::copy(s.dir.join("named.glb"), s.dir.join("same.glb")).unwrap();
+    let measured = s.call("measure", json!({}));
+    assert!(measured.failed || measured.text.contains("size 1 1 1"), "{}", measured.text);
+    let checked = s.call("check", json!({}));
+    assert!(checked.failed || !checked.text.contains("size 2 1 1"), "{}", checked.text);
+    let shipped = s.call("ship", json!({"for":"engine-a", "out":"game"}));
+    if !shipped.failed {
+        let lod = reze_eyes::scene::load(&s.dir.join("game/same_lod0.glb")).unwrap();
+        assert!((lod.hi.x - lod.lo.x - 1.0).abs() < 1e-3, "shipped {} m: {}", lod.hi.x - lod.lo.x, shipped.text);
+    }
+}
+
+/// The server writes no scene with placed models, and refusing one leaves what they are made from.
+#[test]
+fn a_refused_scene_leaves_its_placed_models_files_untouched() {
+    let mut s = Session::new("placed_guard");
+    drawing(&s.dir.join("skin.png"));
+    s.good("make", json!({"model":"seat", "script":"show box(20cm,20cm,20cm)", "out":"seat.glb", "picture":false}));
+    std::fs::write(s.dir.join("bench.rz"), "part a = import(\"seat.glb\")\npart b = box(1m,1m,1m) |> move(2m, 0m, 0m) |> paint(\"#808080\") |> decal(\"skin.png\", 12cm, \"front\")\nshow a\nshow b\n").unwrap();
+    s.good("make", json!({"model":"bench", "file":"bench.rz", "out":"bench.glb", "picture":false}));
+    std::fs::write(s.dir.join("glb.rz"), "part a = model(\"bench.glb\")\n").unwrap();
+    std::fs::write(s.dir.join("rz.rz"), "part a = model(\"bench.rz\")\n").unwrap();
+    let files = ["seat.glb", "bench.rz", "bench.glb", "skin.png", "glb.rz", "rz.rz"];
+    let dir = s.dir.clone();
+    let read = || files.map(|f| std::fs::read(dir.join(f)).unwrap());
+    let before = read();
+    for scene in ["glb.rz", "rz.rz"] {
+        for (field, target) in [
+            ("out", "bench.glb"), ("out", "seat.glb"), ("small", "bench.glb"), ("small", "seat.glb"),
+            ("save", "bench.rz"), ("save", "skin.png"),
+        ] {
+            let mut args = json!({"model":"scene", "file":scene, "picture":false});
+            args[field] = json!(target);
+            let said = s.call("make", args);
+            assert!(said.failed, "{scene} {field}={target}: {}", said.text);
+            assert!(read() == before, "{scene} {field}={target} changed an input: {}", said.text);
+        }
+    }
+}
+
+#[test]
+fn peer_inputs_stay_protected_across_direct_linked_retry_and_repair_paths() {
+    use std::fs;
+    let mut s = Session::new("peer_inputs_343");
+    let dir = s.dir.clone();
+
+    // Direct issue #343 reproduction: second model using small -> first's input.rz.
+    let base_script = "let width = 1m\nshow box(width,20cm,10cm)\n";
+    fs::write(dir.join("input.rz"), base_script).unwrap();
+    s.good("make", json!({"model":"first", "file":"input.rz", "out":"first.glb", "save":"live.rz", "picture":false}));
+    s.good("make", json!({"model":"second", "script":base_script, "out":"second.glb", "save":"second.rz", "picture":false}));
+    s.bad("make", json!({"model":"second", "set":{"width":"2m"}, "small":"input.rz", "picture":false}), "small");
+    assert_eq!(fs::read_to_string(dir.join("input.rz")).unwrap(), base_script);
+
+    // Full 6 direct + 6 hard-link + (on Unix) 6 symlink cases against a model's file, used script, and imported GLB.
+    fs::copy(dir.join("first.glb"), dir.join("wheel.glb")).unwrap();
+    fs::write(dir.join("blocks.rz"), "fn part(w) = box(w,20cm,10cm)\n").unwrap();
+    let cart_src = "use \"blocks.rz\"\nshow part(1m)\nshow import(\"wheel.glb\") |> move(3m,0m,0m)\n";
+    fs::write(dir.join("cart.rz"), cart_src).unwrap();
+    s.good("make", json!({"model":"cart", "file":"cart.rz", "out":"cart.glb", "picture":false}));
+
+    fs::hard_link(dir.join("cart.rz"), dir.join("hl_cart.rz")).unwrap();
+    fs::hard_link(dir.join("blocks.rz"), dir.join("hl_blocks.rz")).unwrap();
+    fs::hard_link(dir.join("wheel.glb"), dir.join("hl_wheel.glb")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("cart.rz"), dir.join("sl_cart.rz")).unwrap();
+        std::os::unix::fs::symlink(dir.join("blocks.rz"), dir.join("sl_blocks.rz")).unwrap();
+        std::os::unix::fs::symlink(dir.join("wheel.glb"), dir.join("sl_wheel.glb")).unwrap();
+    }
+
+    let tracked = [
+        "cart.rz", "blocks.rz", "wheel.glb", "first.glb", "second.glb", "second.rz", "cart.glb",
+        "hl_cart.rz", "hl_blocks.rz", "hl_wheel.glb",
+    ];
+    let snapshot = || tracked.iter().map(|p| fs::read(dir.join(p)).unwrap()).collect::<Vec<_>>();
+    let before = snapshot();
+
+    #[allow(unused_mut)]
+    let mut cases = vec![
+        ("small", "cart.rz"), ("small", "blocks.rz"), ("small", "wheel.glb"),
+        ("save", "cart.rz"), ("save", "blocks.rz"), ("out", "wheel.glb"),
+        ("small", "hl_cart.rz"), ("small", "hl_blocks.rz"), ("small", "hl_wheel.glb"),
+        ("save", "hl_cart.rz"), ("save", "hl_blocks.rz"), ("out", "hl_wheel.glb"),
+    ];
+    #[cfg(unix)]
+    cases.extend([
+        ("small", "sl_cart.rz"), ("small", "sl_blocks.rz"), ("small", "sl_wheel.glb"),
+        ("save", "sl_cart.rz"), ("save", "sl_blocks.rz"), ("out", "sl_wheel.glb"),
+    ]);
+
+    for (field, dest) in cases {
+        let mut update = json!({"model":"second", "set":{"width":"2m"}, "picture":false});
+        update[field] = json!(dest);
+        let reply = s.call("make", update);
+        assert!(reply.failed, "expected failure for {field}={dest}: {}", reply.text);
+        assert_eq!(snapshot(), before, "{field}={dest} modified a file");
+
+        // Rejected script retry targeting a peer's input must also leave files and second untouched.
+        let mut bad_retry = json!({"model":"second", "script":"let width = missing\nshow box(width,1m,1m)", "picture":false});
+        bad_retry[field] = json!(dest);
+        let reply = s.call("make", bad_retry);
+        assert!(reply.failed, "expected rejected retry failure for {field}={dest}: {}", reply.text);
+        assert_eq!(snapshot(), before, "rejected retry {field}={dest} modified a file");
+    }
+
+    // Repairing a broken draft via edit must not overwrite an imported file at the draft's target.
+    fs::copy(dir.join("first.glb"), dir.join("draft_part.glb")).unwrap();
+    let draft_before = fs::read(dir.join("draft_part.glb")).unwrap();
+    s.bad("make", json!({"model":"second", "script":"let width = missing\nshow box(width,1m,1m)", "out":"draft_part.glb", "picture":false}), "missing");
+    s.good("make", json!({"model":"consumer", "script":"show import(\"draft_part.glb\")", "out":"consumer.glb", "picture":false}));
+    s.bad("edit", json!({"model":"second", "name":"width", "code":"2m", "picture":false}), "input to another model");
+    assert_eq!(fs::read(dir.join("draft_part.glb")).unwrap(), draft_before);
+    s.good("edit", json!({"model":"second", "undo":1, "picture":false}));
+
+    // Owning model can still update its own published files while another model imports/uses them.
+    s.good("make", json!({"model":"first", "out":"./first.glb", "save":"./live.rz", "set":{"width":"3m"}, "picture":false}));
+    assert!(fs::read_to_string(dir.join("live.rz")).unwrap().contains("3m"));
+}
+
+#[test]
+fn new_destinations_keep_other_models_templates_and_imports() {
+    use std::fs;
+    let mut s = Session::new("model_inputs");
+    let dir = s.dir.clone();
+    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","save":"post.rz","picture":false}));
+    fs::copy(dir.join("post.glb"), dir.join("wheel.glb")).unwrap();
+    fs::write(dir.join("blocks.rz"), "fn part(w) = box(w,20cm,10cm)\n").unwrap();
+    fs::write(dir.join("input.rz"), "use \"blocks.rz\"\nshow part(1m)\nshow import(\"wheel.glb\") |> move(3m,0m,0m)").unwrap();
+    s.good("make", json!({"model":"cart","file":"input.rz","out":"cart.glb","picture":false}));
+    fs::hard_link(dir.join("wheel.glb"), dir.join("alias.stl")).unwrap();
+    let snapshot = || ["input.rz", "blocks.rz", "wheel.glb", "post.glb", "post.rz", "cart.glb", "alias.stl"]
+        .map(|p| fs::read(dir.join(p)).unwrap());
+    let before = snapshot();
+    for (field, dest) in [
+        ("small", "input.rz"), ("small", "blocks.rz"), ("small", "alias.stl"),
+        ("save", "input.rz"), ("save", "blocks.rz"), ("out", "wheel.glb"),
+    ] {
+        let mut update = json!({"model":"post","set":{"h":"2m"},"picture":false});
+        update[field] = json!(dest);
+        s.bad("make", update, "would overwrite an input");
+        assert!(snapshot() == before, "{field} changed a file");
+    }
+    s.good("make", json!({"model":"post","set":{"h":"2m"},"small":"print.stl","picture":false}));
+    assert!(fs::read_to_string(dir.join("post.rz")).unwrap().contains("2m"));
+}
+
+#[test]
+fn an_imported_part_can_still_publish_its_own_files() {
+    let mut s = Session::new("model_producer");
+    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","save":"post.rz","picture":false}));
+    s.good("make", json!({"model":"assembly","script":"show import(\"post.glb\")","out":"assembly.glb","picture":false}));
+    s.good("make", json!({"model":"copy","file":"post.rz","out":"copy.glb","picture":false}));
+    let before = std::fs::read(s.dir.join("post.glb")).unwrap();
+    s.good("make", json!({"model":"post","out":"./post.glb","save":"./post.rz","set":{"h":"2m"},"picture":false}));
+    assert!(std::fs::read(s.dir.join("post.glb")).unwrap() != before);
+    assert!(std::fs::read_to_string(s.dir.join("post.rz")).unwrap().contains("2m"));
+}
+
+#[test]
+fn a_secondary_export_cannot_replace_the_model_being_retained() {
+    let mut s = Session::new("previous_input");
+    let dir = s.dir.clone();
+    std::fs::write(dir.join("input.rz"), POST).unwrap();
+    s.good("make", json!({"file":"input.rz","out":"first.glb","save":"live.rz","picture":false}));
+    let snapshot = || ["input.rz", "live.rz", "first.glb"].map(|p| std::fs::read(dir.join(p)).unwrap());
+    let before = snapshot();
+    let new = json!({"script":"show box(1m,1m,1m)","out":"second.glb","picture":false});
+    for path in ["input.rz", "live.rz", "first.glb"] {
+        let mut replacement = new.clone();
+        replacement["small"] = json!(path);
+        s.bad("make", replacement, "small");
+        assert!(snapshot() == before);
+        assert!(!dir.join("second.glb").exists());
+    }
+    s.good("make", new);
+    s.bad("make", json!({"small":"first.glb","picture":false}), "small");
+    assert!(snapshot() == before);
+}
+
+#[test]
+fn undo_keeps_a_new_dependency_at_the_old_destination() {
+    let mut s = Session::new("undo_import");
+    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","picture":false}));
+    s.good("make", json!({"model":"post","script":"show box(1m,1m,1m)","out":"new.glb","picture":false}));
+    let part = s.dir.join("post.glb");
+    std::fs::copy(s.dir.join("new.glb"), &part).unwrap();
+    s.good("make", json!({"model":"assembly","script":"show import(\"post.glb\")","out":"assembly.glb","picture":false}));
+    let before = std::fs::read(&part).unwrap();
+    let undo = json!({"model":"post","undo":1,"picture":false});
+    s.bad("edit", undo.clone(), "input to another model");
+    assert!(std::fs::read(&part).unwrap() == before);
+    s.good("make", json!({"model":"assembly","script":POST,"out":"assembly.glb","picture":false}));
+    s.good("edit", undo);
+    assert!(std::fs::read(&part).unwrap() != before);
+}
+
+#[test]
+fn a_failed_small_delivery_keeps_the_model_saved_script_and_prior_files_in_sync() {
+    use std::fs;
+    let mut s = Session::new("small_sync");
+    let dir = s.dir.clone();
+    let script = "let width = 1m\nshow box(width,20cm,10cm)\n";
+    s.good("make", json!({"model":"post", "script":script, "out":"post.glb", "save":"live.rz", "picture":false}));
+    let post = dir.join("post.glb");
+    let live = dir.join("live.rz");
+    let before_glb = fs::read(&post).unwrap();
+    let before_rz = fs::read(&live).unwrap();
+    let unchanged = |s: &mut Session| {
+        assert_eq!(fs::read(&post).unwrap(), before_glb, "post.glb changed after failed small delivery");
+        assert_eq!(fs::read(&live).unwrap(), before_rz, "live.rz changed after failed small delivery");
+        let measured = s.good("measure", json!({"model":"post"}));
+        assert!(measured.text.contains("size 1 0.2 0.1"), "model state changed: {}", measured.text);
+        let excerpt = s.good("excerpt", json!({"model":"post"}));
+        assert!(excerpt.text.contains("let width = 1m"), "script state changed: {}", excerpt.text);
+    };
+
+    for blocked in ["small.stl", "small.3mf", "small.glb"] {
+        fs::create_dir(dir.join(blocked)).unwrap();
+        let reply = s.call("make", json!({"model":"post", "set":{"width":"2m"}, "small":blocked, "picture":false}));
+        assert!(reply.failed, "expected failure for directory {blocked}: {}", reply.text);
+        assert!(dir.join(blocked).is_dir());
+        unchanged(&mut s);
+    }
+
+    // Replacing with a new script while small fails must also preserve everything.
+    let replaced = s.call("make", json!({
+        "model":"post", "script":"let width = 2m\nshow box(width,20cm,10cm)\n",
+        "out":"post.glb", "save":"live.rz", "small":"small.stl", "picture":false
+    }));
+    assert!(replaced.failed, "expected failure for directory small.stl with new script: {}", replaced.text);
+    unchanged(&mut s);
+
+    #[cfg(windows)]
+    {
+        for name in ["locked.glb", "locked.stl"] {
+            let path = dir.join(name);
+            fs::write(&path, b"prior small").unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&path, perms.clone()).unwrap();
+            let reply = s.call("make", json!({"model":"post", "set":{"width":"2m"}, "small":name, "picture":false}));
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&path, perms);
+            assert!(reply.failed, "expected failure for read-only {name}: {}", reply.text);
+            assert_eq!(fs::read(&path).unwrap(), b"prior small");
+            unchanged(&mut s);
+        }
+
+        // If out is read-only, staging small must not publish small before out fails.
+        let staged_small = dir.join("staged_small.stl");
+        fs::write(&staged_small, b"prior stl").unwrap();
+        let mut perms = fs::metadata(&post).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&post, perms.clone()).unwrap();
+        let reply = s.call("make", json!({"model":"post", "set":{"width":"2m"}, "small":"staged_small.stl", "picture":false}));
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&post, perms);
+        assert!(reply.failed, "expected failure for read-only post.glb: {}", reply.text);
+        assert_eq!(fs::read(&staged_small).unwrap(), b"prior stl");
+        unchanged(&mut s);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        symlink(dir.join("missing/target.glb"), dir.join("dangling.glb")).unwrap();
+        let reply = s.call("make", json!({"model":"post", "set":{"width":"2m"}, "small":"dangling.glb", "picture":false}));
+        assert!(reply.failed, "expected failure for dangling symlink: {}", reply.text);
+        assert!(!dir.join("missing").exists());
+        unchanged(&mut s);
+
+        let ro_dir = dir.join("ro_dir");
+        fs::create_dir(&ro_dir).unwrap();
+        let ro_target = ro_dir.join("target.glb");
+        fs::write(&ro_target, b"prior target").unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        symlink(&ro_target, dir.join("ro_link.glb")).unwrap();
+        let reply = s.call("make", json!({"model":"post", "set":{"width":"2m"}, "small":"ro_link.glb", "picture":false}));
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(reply.failed, "expected failure for symlink into read-only dir: {}", reply.text);
+        assert_eq!(fs::read(&ro_target).unwrap(), b"prior target");
+        unchanged(&mut s);
+    }
+
+    // A subsequent valid retry in the same session succeeds and keeps all outputs in sync.
+    let ok = s.good("make", json!({"model":"post", "set":{"width":"2m"}, "small":"ok.stl", "picture":false}));
+    assert!(ok.text.contains("for a 3D printer"), "{}", ok.text);
+    assert_ne!(fs::read(&post).unwrap(), before_glb);
+    assert!(fs::read_to_string(&live).unwrap().contains("let width = 2m"));
+    assert!(fs::metadata(dir.join("ok.stl")).unwrap().len() > 84);
+    let measured = s.good("measure", json!({"model":"post"}));
+    assert!(measured.text.contains("size 2 0.2 0.1"), "{}", measured.text);
+
+    let ok_glb = s.good("make", json!({"model":"post", "set":{"width":"3m"}, "small":"ok.glb", "picture":false}));
+    assert!(ok_glb.text.contains("small copy"), "{}", ok_glb.text);
+    assert!(fs::read_to_string(&live).unwrap().contains("let width = 3m"));
+    assert!(fs::metadata(dir.join("ok.glb")).unwrap().len() > 12);
 }

@@ -122,7 +122,7 @@ fn unwrap_then_reproject_invalidates_the_generated_frame() {
         inner: Box::new(GeomOp::RawMesh { mesh: src }),
         angle_threshold_deg: 45.,
         tex_size: 256,
-        padding_px: 2,
+        padding_px: 2,hidden:false,marked:false,
     };
     let (first, _) = eval_geom_op(&unwrap, false).unwrap();
     assert_eq!(first.tangents.len(), 3);

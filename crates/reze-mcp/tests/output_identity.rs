@@ -17,6 +17,9 @@ fn call(s: &mut Server, tool: &str, mut args: Value, fails: bool) -> String {
     text.to_string()
 }
 
+// Decode the bytes directly. Loading a path records a global build input,
+// so inspecting one fixture during another server's build can wrongly mark
+// that server stale when this test removes its directory.
 #[test]
 fn changed_bytes_at_the_same_length_and_time_are_not_checked_drawn_or_shipped() {
     let dir = std::env::temp_dir().join(format!("reze-byte-{}", std::process::id()));
@@ -55,7 +58,7 @@ fn changed_bytes_at_the_same_length_and_time_are_not_checked_drawn_or_shipped() 
     let rebuilt = call(&mut s, "make", json!({"picture":false}), false);
     assert!(!rebuilt.starts_with("unchanged"), "{rebuilt}");
     assert_eq!(fs::read_to_string(&save).unwrap(), script);
-    let model = reze_eyes::scene::load(&out).unwrap();
+    let model = reze_eyes::scene::from_bytes(&fs::read(&out).unwrap()).unwrap();
     assert!((model.hi.x - model.lo.x - 1.6).abs() < 1e-5);
     assert!(call(&mut s, "make", json!({"picture":false}), false).starts_with("unchanged"));
     fs::remove_dir_all(dir).unwrap();
@@ -87,7 +90,7 @@ fn missing_or_truncated_plain_output_is_rebuilt() {
         }
         let next = call(&mut s, "make", json!({"picture":false}), false);
         assert!(!next.starts_with("unchanged"), "{next}");
-        assert!(reze_eyes::scene::load(&out).is_ok());
+        assert!(reze_eyes::scene::from_bytes(&fs::read(&out).unwrap()).is_ok());
     }
     fs::remove_file(&out).unwrap();
     fs::create_dir(&out).unwrap();
@@ -112,7 +115,7 @@ fn a_cold_read_cannot_rebuild_over_an_external_replacement() {
     assert_eq!(fs::read(&out).unwrap(), b"replacement");
     let next = call(&mut s, "make", json!({"picture":false}), false);
     assert!(!next.starts_with("unchanged"), "{next}");
-    assert!(reze_eyes::scene::load(&out).is_ok());
+    assert!(reze_eyes::scene::from_bytes(&fs::read(&out).unwrap()).is_ok());
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -129,7 +132,7 @@ fn an_automatically_retained_model_keeps_its_export_identity() {
     let error = call(&mut s, "measure", json!({"model":"first"}), true);
     assert!(error.contains("changed outside Reze"), "{error}");
     assert_eq!(fs::read(&first).unwrap(), b"replacement");
-    assert!(reze_eyes::scene::load(&dir.join("second.glb")).is_ok());
+    assert!(reze_eyes::scene::from_bytes(&fs::read(dir.join("second.glb")).unwrap()).is_ok());
     fs::remove_dir_all(dir).unwrap();
 }
 

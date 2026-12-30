@@ -57,6 +57,8 @@ impl Default for MaterialDef {
     }
 }
 
+/// On the JSON wire, missing or null leaves either nullable field unchanged.
+/// Set it with the existing value format, or send `{"$op":"clear"}` to remove it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MaterialPatch {
     pub base_color: Option<[f32; 4]>,
@@ -64,10 +66,62 @@ pub struct MaterialPatch {
     pub roughness: Option<f32>,
     pub emissive: Option<[f32; 3]>,
     pub alpha_mode: Option<AlphaMode>,
+    #[serde(default, with = "nullable_patch")]
     pub clearcoat: Option<Option<ClearcoatDef>>,
     pub double_sided: Option<bool>,
-    #[serde(default)]
+    #[serde(default, with = "nullable_patch")]
     pub texture_id: Option<Option<String>>,
+}
+
+// JSON null was already written for untouched fields in saved operation logs.
+// It must never acquire a destructive meaning. Preserve non-text formats too.
+mod nullable_patch {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum Marker {
+        #[serde(rename = "$op")]
+        Op(Action),
+    }
+
+    #[derive(Serialize, Deserialize)]
+    enum Action {
+        #[serde(rename = "clear")]
+        Clear,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Present<T> {
+        // Try the old payload first, including clearcoats with unknown metadata.
+        Set(T),
+        Clear(Marker),
+    }
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        field: &Option<Option<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() && matches!(field, Some(None)) {
+            Marker::Op(Action::Clear).serialize(serializer)
+        } else {
+            field.serialize(serializer)
+        }
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<T>>, D::Error> {
+        if !deserializer.is_human_readable() {
+            return Option::<Option<T>>::deserialize(deserializer);
+        }
+        Ok(
+            Option::<Present<T>>::deserialize(deserializer)?.map(|value| match value {
+                Present::Set(value) => Some(value),
+                Present::Clear(Marker::Op(Action::Clear)) => None,
+            }),
+        )
+    }
 }
 
 fn default_tex_size() -> u32 {

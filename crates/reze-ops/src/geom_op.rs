@@ -393,6 +393,12 @@ pub enum GeomOp {
         tex_size: u32,
         #[serde(default = "default_uv_padding")]
         padding_px: u32,
+        /// Islands no eye can reach get half the texels. Only for opaque, closed, unmoving surfaces.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hidden: bool,
+        /// Islands of faces marked unseen get half the texels.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        marked: bool,
     },
     Bevel {
         inner: Box<GeomOp>,
@@ -775,6 +781,12 @@ enum GeomOpWire {
         tex_size: u32,
         #[serde(default = "default_uv_padding")]
         padding_px: u32,
+        /// Islands no eye can reach get half the texels. Only for opaque, closed, unmoving surfaces.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        hidden: bool,
+        /// Islands of faces marked unseen get half the texels.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        marked: bool,
     },
     Bevel {
         inner: Box<GeomOp>,
@@ -1195,11 +1207,15 @@ impl From<GeomOpWire> for GeomOp {
                 angle_threshold_deg,
                 tex_size,
                 padding_px,
+                hidden,
+                marked,
             } => GeomOp::UnwrapUv {
                 inner,
                 angle_threshold_deg,
                 tex_size,
                 padding_px,
+                hidden,
+                marked,
             },
             GeomOpWire::Bevel {
                 inner,

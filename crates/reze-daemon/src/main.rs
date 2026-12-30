@@ -10,6 +10,7 @@ mod help;
 mod make;
 mod making;
 mod mask;
+mod one_sheet;
 mod photo_cmd;
 mod picture;
 mod scene_models;
@@ -76,6 +77,7 @@ const USAGE: &str = "reze CLI / headless JSONL daemon\n\
            reze replay <op_log.jsonl> [--export <out.glb>] [--save-scene <out.json>]\n\
            reze export <scene.json> <out.glb> [--non-deterministic] [--format png|uastc|etc1s|bc7|rgba8]\n\
            reze pack-ktx2 <in.glb> <out.glb> [--format uastc|etc1s|bc7|rgba8] [--zstd]  (default or --zstd alone: only what gets smaller)\n\
+           reze one-sheet <in.glb> <out.glb> [--size 2048] [--density 256]  (pack imported textured materials onto 1 sheet)\n\
            reze info <scene.json | model.glb>\n\
            reze schema [--json]\n\
            reze ship <script.rz | model.glb> --for <profile> -o <dir>   (game files with collision and detail levels)\n\
@@ -1464,6 +1466,7 @@ fn main() {
             cmd_export(&forwarded)
         }
         "pack-ktx2" => cmd_pack_ktx2(&args[1..]),
+        "one-sheet" => one_sheet::cmd_one_sheet(&args[1..]),
         "convert" => io_cmd::cmd_convert(&args[1..]),
         "info" if args.get(1).is_some_and(|p| io_cmd::is_model(p)) => io_cmd::cmd_info(&args[1..]),
         "info" => cmd_info(&args[1..]),

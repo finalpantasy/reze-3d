@@ -6,7 +6,7 @@ use sha2::{Digest,Sha256};
 fn recipe()->TextureRecipe { TextureRecipe::WeatheredPaint {base_color:[0.85,0.60,0.12],panel_grid:[4,4],rivet_spacing:16,edge_wear:0.15,seed:10} }
 fn fixture()->SceneStore {
  let mut s=SceneStore::new();let r=s.apply(Request::CreateTexture{id:"base".into(),size:64,recipe:recipe()});assert!(r.ok,"{:?}",r.message);
- let r=s.apply(Request::CreateMesh{id:"source".into(),closed:true,recipe:GeomOp::UnwrapUv{inner:Box::new(GeomOp::Box{w:ScalarInput::Number(0.8),h:ScalarInput::Number(0.6),d:ScalarInput::Number(0.5),segs:[1,1,1]}),angle_threshold_deg:45.0,tex_size:128,padding_px:8},material_id:None});assert!(r.ok,"{:?}",r.message);
+ let r=s.apply(Request::CreateMesh{id:"source".into(),closed:true,recipe:GeomOp::UnwrapUv{inner:Box::new(GeomOp::Box{w:ScalarInput::Number(0.8),h:ScalarInput::Number(0.6),d:ScalarInput::Number(0.5),segs:[1,1,1]}),angle_threshold_deg:45.0,tex_size:128,padding_px:8,hidden:false,marked:false},material_id:None});assert!(r.ok,"{:?}",r.message);
  let r=s.apply(Request::BakeMeshTextures{mesh_id:"source".into(),out_texture_id:"baked".into(),out_material_id:Some("baked_mat".into()),base_texture_id:Some("base".into()),size:Some(64),edge_wear:0.65,cavity_ao:0.55,height_weathering:0.45,ground_y:Some(-0.3),decals:vec![],seed:42});assert!(r.ok,"{:?}",r.message);
  let r=s.apply(Request::CreateNode{id:"part".into(),parent:None,pivot:[ScalarInput::Number(0.0),ScalarInput::Number(0.0),ScalarInput::Number(0.0)],translation:[ScalarInput::Number(0.0),ScalarInput::Number(0.0),ScalarInput::Number(0.0)],rotation:None,scale:[1.0;3],mesh_id:Some("source".into()),material_override:Some("baked_mat".into())});assert!(r.ok,"{:?}",r.message);s
 }
@@ -51,3 +51,29 @@ fn material_extensions_survive_procedural_and_baked_snapshots() {
 }
 #[test] fn older_snapshot_without_baked_payload_regenerates_normal_procedural_textures(){let mut s=SceneStore::new();assert!(s.apply(Request::CreateTexture{id:"base".into(),size:64,recipe:recipe()}).ok);let mut legacy=serde_json::to_value(s.state.to_snapshot()).unwrap();legacy.as_object_mut().unwrap().remove("baked_texture_maps");let loaded=SceneData::from_snapshot(serde_json::from_value(legacy).unwrap()).unwrap();assert_eq!(map_hashes(&loaded.textures["base"].2),map_hashes(&s.state.textures["base"].2));}
 #[test] fn invalid_baked_payload_is_rejected_rather_than_regenerated(){let s=fixture();let pristine=serde_json::to_value(s.state.to_snapshot()).unwrap();for damage in ["size","png","unknown_id"]{let mut v=pristine.clone();let mut payload=pristine["baked_texture_maps"]["baked"].clone();if payload.is_null(){payload=serde_json::to_value(&*s.state.textures["baked"].2).unwrap();}match damage{"size"=>{payload["size"]=serde_json::json!(128);},"png"=>{payload["albedo_png"]=serde_json::json!([1,2,3]);},_=>{}}let id=if damage=="unknown_id"{"unknown"}else{"baked"};v["baked_texture_maps"]=serde_json::json!({(id):payload});assert!(SceneData::from_snapshot(serde_json::from_value(v).unwrap()).is_err(),"damage {damage}");}}
+
+#[test]
+fn tintable_grain_round_trips_with_and_without_embedded_maps() {
+    let mut store = SceneStore::new();
+    let recipe = serde_json::from_value(serde_json::json!({
+        "kind": "mat", "name": "tint_leather", "repeat": 0.4
+    })).unwrap();
+    assert!(store.apply(Request::CreateTexture { id: "grain".into(), size: 64, recipe }).ok);
+    let maps = &store.state.textures["grain"].2;
+    let mut snapshot = store.state.to_snapshot();
+    assert!(!snapshot.baked_texture_maps.contains_key("grain"));
+    let restored = SceneData::from_snapshot(snapshot.clone()).unwrap();
+    assert_eq!(maps, &restored.textures["grain"].2);
+
+    // Older writers embedded procedural maps carrying an extension.
+    snapshot.baked_texture_maps.insert("grain".into(), (**maps).clone());
+    let loaded = SceneData::from_snapshot(snapshot.clone()).unwrap();
+    assert_eq!(maps, &loaded.textures["grain"].2);
+    for normal in [true, false] {
+        let mut invalid = snapshot.clone();
+        let set = invalid.baked_texture_maps.get_mut("grain").unwrap();
+        let data = if normal { &mut set.normal_png } else { &mut set.orm_png };
+        data.clone_from(&set.albedo_png);
+        assert!(SceneData::from_snapshot(invalid).is_err());
+    }
+}

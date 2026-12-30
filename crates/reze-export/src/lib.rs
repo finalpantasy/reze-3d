@@ -179,6 +179,18 @@ impl<'a> BinBuilder<'a> {
         self.push_buffer_view(offset, len, None)
     }
 
+    /// Stream immutable borrowed texture bytes without copying them into `tail`.
+    pub(crate) fn push_borrowed_bytes(&mut self, bytes: &'a [u8], target: Option<u32>) -> usize {
+        let (offset, len) = self.push_seg(stream::Seg::BorrowedBytes(bytes));
+        self.push_buffer_view(offset, len, target)
+    }
+
+    /// Stream an owned byte buffer without copying it into `tail`.
+    pub(crate) fn push_owned_bytes(&mut self, bytes: Vec<u8>, target: Option<u32>) -> usize {
+        let (offset, len) = self.push_seg(stream::Seg::Bytes(bytes));
+        self.push_buffer_view(offset, len, target)
+    }
+
     pub(crate) fn push_bytes(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
         self.align4();
         let offset = self.len();

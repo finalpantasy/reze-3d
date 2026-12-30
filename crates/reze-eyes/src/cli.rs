@@ -555,31 +555,35 @@ pub fn compare_run(a: &[String]) -> Result<Output, String> {
     if let Some(o) = get("out") {
         let dir = Path::new(o);
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot make folder {o}: {e}"))?;
-        let seen = || compare::object_seen(&r).save(&dir.join("object.png"));
+        // Keep the previous comparison intact while preparing every image
+        // and both reports. An uncertain match has only the object image.
+        let mut files = Vec::new();
+        let seen = || compare::object_seen(&r).stage(&dir.join("object.png"));
         t += &format!("What was taken for the object: {} (everything else is tinted pink)\n", dir.join("object.png").display());
         if let Some(rep) = &rep {
             let (over, diff, side) = (dir.join("overlay.png"), dir.join("difference.png"), dir.join("side.png"));
             let (x, (y, z)) = rayon::join(
                 || {
                     let o = compare::overlay(&r, rep, shown(&r));
-                    o.save(&over)?;
-                    compare::side(&m, &r, &s.cam, &o).save(&side)
+                    Ok::<_, String>((o.stage(&over)?, compare::side(&m, &r, &s.cam, &o).stage(&side)?))
                 },
-                || rayon::join(|| compare::difference(&m, &r, &s.cam, rep, shown(&r)).save(&diff), seen),
+                || rayon::join(|| compare::difference(&m, &r, &s.cam, rep, shown(&r)).stage(&diff), seen),
             );
-            x?;
-            y?;
-            z?;
+            let (overlay, side_by_side) = x?;
+            files.extend([overlay, side_by_side, y?, z?]);
             clock.tell("pictures");
             t += &format!("Pictures: {} (the reference, the model from the same camera, and the overlay)\n", side.display());
             t += &format!("          {} (green = edge found, red = not where it should be, blue = where it should be)\n", over.display());
             t += &format!("          {} (blue = only the reference, orange = only the model)\n", diff.display());
         } else {
-            seen()?;
+            files.push(seen()?);
         }
-        let save = |n: &str, s: &str| reze_files::write(dir.join(n), s).map_err(|e| format!("cannot write {n}: {e}"));
-        save("report.txt", &t)?;
-        save("report.json", &serde_json::to_string_pretty(&v).unwrap_or_default())?;
+        let stage = |n: &str, s: &str| reze_files::staged(dir.join(n), s).map_err(|e| format!("cannot write {n}: {e}"));
+        files.push(stage("report.txt", &t)?);
+        files.push(stage("report.json", &serde_json::to_string_pretty(&v).unwrap_or_default())?);
+        for file in files {
+            file.done().map_err(|e| format!("cannot publish comparison in {o}: {e}"))?;
+        }
     }
     if get("compact").is_some() {
         return Ok(Output { code: if rep.is_some() { 0 } else { 1 }, json: compact(&m, &r, rep.as_ref(), &v), text: None });
@@ -637,8 +641,11 @@ fn axes_run(a: &Args, im: &crate::image::Img, known: &str) -> Result<Output, Str
         let dir = Path::new(o);
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot make folder {o}: {e}"))?;
         let (over, rep) = (dir.join("overlay.png"), dir.join("report.json"));
-        f.overlay(im).save(&over)?;
-        reze_files::write(&rep, serde_json::to_string_pretty(&v).unwrap_or_default()).map_err(|e| format!("cannot write report.json: {e}"))?;
+        let overlay = f.overlay(im).stage(&over)?;
+        let report = reze_files::staged(&rep, serde_json::to_string_pretty(&v).unwrap_or_default())
+            .map_err(|e| format!("cannot write report.json: {e}"))?;
+        overlay.done().map_err(|e| format!("cannot write overlay.png: {e}"))?;
+        report.done().map_err(|e| format!("cannot write report.json: {e}"))?;
         t += &format!("Picture with the axes: {}\nFor compare: --camera {}{}\n", over.display(), rep.display(), if f.placed { "" } else { " and one --pairs, since no --origin was given" });
     }
     Ok(Output { code: 0, json: v, text: (!a.map.contains_key("json")).then_some(t) })

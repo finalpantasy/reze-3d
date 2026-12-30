@@ -120,7 +120,7 @@ pub const PRIMITIVES: &[&str] = &[
 
 pub const MATERIAL_FNS: &[&str] = &[
     "paint", "lacquer", "glow", "glass", "dark_glass", "neon", "texture", "scan",
-    "grain", "weathered", "wear", "dirt", "grime", "rust", "wet", "dust", "shade", "coat", "res",
+    "grain", "weathered", "wear", "worn", "dirt", "grime", "rust", "wet", "dust", "shade", "coat", "res",
     "seamless", "text", "decal", "bake_from", "dye", "tint", "tint_region", "tint_height",
     "tint_hollow", "powder_coat", "enamel_paint", "paint_sel", "lacquer_sel", "glow_sel",
     "glass_sel", "texture_sel", "lake", "river", "puddle",

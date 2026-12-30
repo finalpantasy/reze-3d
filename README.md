@@ -623,7 +623,7 @@ We have not run any of these exact jobs in Reze, so there is no Reze number besi
 - **A clean check does not mean it looks right.** It means no faults were found. Always look at the pictures.
 
 **Speed and hardware**
-- **Processor use while rendering.** One whole picture took 35 s of processor time in Reze and 8.7 s in Blender.
+- **Processor use while rendering.** One whole picture took 35 s of processor time in Reze and 8.7 s in Blender. The usual sky now comes with Reze. On another model that cut the first picture from 45 s of processor time to 2.5 s, in one run each. We have not timed the gas pump again yet.
 - **The very first picture is slow.** The graphics driver has to prepare once. That took 12 s in one run here and 22 s in another.
 - **Memory when smoothing.** 385 MB against 317 MB in Blender.
 - **Small jobs.** Sculta is faster at starting and at simple cuts.
@@ -678,6 +678,10 @@ No promised dates. The order can change.
 
 December 2026. The full list is in the [changelog](CHANGELOG.md).
 
+- **Used paint in one word.** `worn(0.5)` adds rust from the edges, chips, leaks and scratches. It is newer than the blind tests on this page, so they do not show it.
+- **Recorded motion.** `mocap("walk.bvh")` puts a recorded walk on your own skeleton. [How it works](docs/creatures.md).
+- **One set of pictures.** `reze one-sheet` packs a model with many materials onto one sheet.
+- **Files are safer.** New files are finished and checked before they replace old ones.
 - **Whole scenes from one script.** `model("lamp.glb")` places a finished model, `scatter` spreads copies, and `film` lines set the camera and light. [How it works](docs/scenefile.md).
 - **`fuse`** turns pieces that meet into one closed solid.
 - **`reze fit`** tries values for the sizes you name and keeps the ones that fit best. [How it works](docs/fit.md).

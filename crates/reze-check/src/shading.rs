@@ -81,11 +81,6 @@ struct File<'a> {
     bin: &'a [u8],
 }
 impl<'a> File<'a> {
-    fn read(glb: &'a [u8]) -> Option<File<'a>> {
-        let n = u32::from_le_bytes(glb.get(12..16)?.try_into().ok()?) as usize;
-        let root = serde_json::from_slice(glb.get(20..)?.get(..n)?).ok()?;
-        Some(File { root, bin: glb.get(28 + n..).unwrap_or(&[]) })
-    }
     /// None for what does not lie open inside the file: compressed, sparse or kept elsewhere.
     fn slice(&self, accessor: usize, kind: &str, types: &[u32]) -> Option<(&'a [u8], usize, usize, u32)> {
         let a = self.root.accessors.get(accessor)?;
@@ -204,9 +199,9 @@ fn texture_sets(m: Option<&GltfMaterial>) -> Vec<usize> {
 }
 
 /// One line for each kind of fault, with the count and the worst parts. A mesh shown many times counts once.
-pub fn check(glb: &[u8], model: &Model) -> Vec<Finding> {
+pub fn check(root: GltfRoot, bin: &[u8], model: &Model) -> Vec<Finding> {
     const NAMED: usize = 4;
-    let Some(file) = File::read(glb) else { return Vec::new() };
+    let file = File { root, bin };
     let mut first = std::collections::HashSet::new();
     let shown: Vec<_> = model.shown.iter().filter(|s| first.insert(s.mesh)).collect();
     let jobs: Vec<_> = shown.iter().flat_map(|s| file.root.meshes[s.mesh].primitives.iter().map(move |p| (*s, p))).collect();
@@ -302,6 +297,28 @@ mod tests {
     }
     const FLAT: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
     const LINE: [[f32; 2]; 3] = [[0.0, 0.0], [0.25, 0.0], [0.125, 0.0]];
+
+    #[test]
+    fn shade_the_same_corners_as_the_geometry_loader() {
+        let findings = |bytes: &[u8]| shading(bytes).iter().map(Finding::json).collect::<Vec<_>>();
+        let behind = [0.978, 0.0, -0.206];
+        for normals in [[UP; 3], [UP, UP, behind]] {
+            let bytes = glb(&tri(normals, FLAT), textured());
+            let expected = findings(&bytes);
+            assert_eq!(expected.len(), usize::from(normals[2] == behind));
+            let n = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+            // GLB places private chunks after BIN. The shared reader also
+            // accepts them before BIN with a review finding. In either case
+            // shading should read the same declared geometry as contact checks.
+            for at in [bytes.len(), 20 + n] {
+                let mut annotated = bytes.clone();
+                annotated.splice(at..at, *b"\x0c\0\0\0NOTEartist: Reze");
+                let size = annotated.len() as u32;
+                annotated[8..12].copy_from_slice(&size.to_le_bytes());
+                assert_eq!(findings(&annotated), expected, "metadata at byte {at}");
+            }
+        }
+    }
 
     #[test]
     fn a_normal_against_its_face_is_named() {

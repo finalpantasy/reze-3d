@@ -169,6 +169,19 @@ pub fn file_identity(path: &Path) -> Option<impl PartialEq> {
     Handle::from_path(path).ok()
 }
 
+// On Unix, opening an output for reading can block on a FIFO or fail on
+// a write-only file. Metadata follows symlinks and identifies hard links.
+fn checked_identity(path: &Path) -> Result<impl PartialEq> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    Handle::from_path(path)
+}
+
 /// An error when `out` is one of the files read so far.
 pub fn check(out: impl AsRef<Path>) -> Result<()> {
     // An editing server tracks its inputs separately. Opening an output
@@ -178,12 +191,12 @@ pub fn check(out: impl AsRef<Path>) -> Result<()> {
     }
     let out = out.as_ref();
     // a file that is not there yet cannot be one of them
-    let (Ok(full), Ok(this)) = (out.canonicalize(), Handle::from_path(out)) else { return Ok(()) };
+    let (Ok(full), Ok(this)) = (out.canonicalize(), checked_identity(out)) else { return Ok(()) };
     let hit = seen(|s| {
         if s.made.contains(&full) {
             return None;
         }
-        s.read.iter().find(|p| Handle::from_path(p).is_ok_and(|h| h == this)).cloned()
+        s.read.iter().find(|p| checked_identity(p).is_ok_and(|h| h == this)).cloned()
     });
     match hit.flatten() {
         Some(_) => Err(Error::new(
@@ -196,15 +209,32 @@ pub fn check(out: impl AsRef<Path>) -> Result<()> {
 
 /// An output on its way: write to [`Out::path`], then [`Out::done`]. Dropped before that, it leaves
 /// the old file as it was.
+#[derive(Debug)]
 pub struct Out {
     temp: PathBuf,
     to: PathBuf,
 }
 
 impl Out {
+    /// Reserve a sibling before giving its path to a streaming writer.
+    /// Open the existing path for writing.
     pub fn new(to: impl AsRef<Path>) -> Result<Out> {
-        static COUNT: AtomicU32 = AtomicU32::new(0);
         let to = to.as_ref();
+        let (out, _) = Self::reserve(to).or_else(|e| {
+            // Some exporters create the destination folder on first write.
+            // Reserving the file now means we must do that a little earlier.
+            let Some(dir) = to.parent().filter(|p| !p.as_os_str().is_empty()) else { return Err(e) };
+            if e.kind() != ErrorKind::NotFound {
+                return Err(e);
+            }
+            std::fs::create_dir_all(dir)?;
+            Self::reserve(to)
+        })?;
+        Ok(out)
+    }
+
+    fn reserve(to: &Path) -> Result<(Out, Option<File>)> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
         check(to)?;
         // a linked file is replaced where it really is
         let link = to.symlink_metadata().is_ok_and(|m| m.is_symlink());
@@ -212,12 +242,30 @@ impl Out {
         let device = to.metadata().is_ok_and(|m| !m.is_file() && !m.is_dir())
             || cfg!(windows) && to.as_os_str().eq_ignore_ascii_case("nul");
         if device {
-            return Ok(Out { temp: to.clone(), to });
+            return Ok((Out { temp: to.clone(), to }, None));
         }
-        let mut name = OsString::from(".");
-        name.push(to.file_name().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "not a file name"))?);
-        name.push(format!(".{}.{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
-        Ok(Out { temp: to.with_file_name(name), to })
+        if to.metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("'{}' is a directory", to.display())));
+        }
+        // Windows cannot rename over a read-only file. Refuse while staging, before
+        // any other file of the same set has been replaced.
+        if cfg!(windows) && to.metadata().is_ok_and(|m| m.is_file() && m.permissions().readonly()) {
+            return Err(Error::new(ErrorKind::PermissionDenied, format!("'{}' is read-only", to.display())));
+        }
+        let file_name = to.file_name().ok_or_else(|| Error::new(ErrorKind::InvalidInput, "not a file name"))?;
+        loop {
+            let mut name = OsString::from(".");
+            name.push(file_name);
+            name.push(format!(".{}.{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+            let temp = to.with_file_name(name);
+            // A previous process with this PID can have left files or links.
+            // Never truncate them or let Drop remove a path we did not create.
+            match File::create_new(&temp) {
+                Ok(file) => return Ok((Out { temp, to }, Some(file))),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Where to write until it is done.
@@ -258,19 +306,28 @@ impl Drop for Out {
 
 /// Writes a whole file: the old one stays until the new one is complete and on the disk.
 pub fn write(to: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
+    staged(to, bytes)?.done()
+}
+
+/// Write and sync a regular file without replacing the previous version
+/// until [`Out::done`]. A device receives its bytes immediately.
+pub fn staged(to: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<Out> {
     fill(to.as_ref(), |f| f.write_all(bytes.as_ref()))
 }
 
-fn fill(to: &Path, put: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
-    let out = Out::new(to)?;
-    let mut f = File::create(out.path())?;
+fn fill(to: &Path, put: impl FnOnce(&mut File) -> Result<()>) -> Result<Out> {
+    let (out, file) = Out::reserve(to)?;
+    let mut f = match file {
+        Some(file) => file,
+        None => File::create(out.path())?, // device
+    };
     put(&mut f)?;
     // else a power cut after the swap can leave an empty file under the good name
     if out.temp != out.to {
         f.sync_all()?;
     }
     drop(f);
-    out.done()
+    Ok(out)
 }
 
 /// Where things made once are kept: REZE_CACHE_DIR, or the cache folder of this user.
@@ -303,6 +360,24 @@ mod tests {
         assert_eq!(std::fs::read(&to).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "a temporary file was left");
         write(&to, "new").unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"new");
+        std::fs::remove_file(&to).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_staged_file_waits_until_publication() {
+        let dir = std::env::temp_dir().join(format!("reze-files-stage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let to = dir.join("scene.json");
+        write(&to, "old").unwrap();
+        let pending = staged(&to, "discard").unwrap();
+        assert_eq!(std::fs::read(pending.path()).unwrap(), b"discard");
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        drop(pending);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read(&to).unwrap(), b"old");
+        staged(&to, "new").unwrap().done().unwrap();
         assert_eq!(std::fs::read(&to).unwrap(), b"new");
         std::fs::remove_file(&to).unwrap();
         std::fs::remove_dir(&dir).unwrap();

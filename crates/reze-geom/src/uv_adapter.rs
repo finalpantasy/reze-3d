@@ -1,5 +1,5 @@
 use reze_types::{MeshData, RezeResult};
-use reze_uv::{unwrap_and_pack_mesh, UvUnwrapConfig};
+use reze_uv::{unwrap_and_pack_halving, Halve, UvUnwrapConfig};
 
 #[inline]
 fn norm_f32(v: f32) -> f32 {
@@ -120,7 +120,9 @@ pub(crate) fn compute_lengyel_tangents(
         let cy = nz * tx - nx * tz;
         let cz = nx * ty - ny * tx;
         let t2 = tan2[i];
-        let w = if cx * t2[0] + cy * t2[1] + cz * t2[2] < 0.0 {
+        // glTF V increases downwards. Match reze-export and MikkTSpace by
+        // pointing the green-up bitangent against the direction of +V.
+        let w = if cx * t2[0] + cy * t2[1] + cz * t2[2] > 0.0 {
             -1.0f32
         } else {
             1.0f32
@@ -136,11 +138,41 @@ pub(crate) fn compute_lengyel_tangents(
     out
 }
 
+/// Gives the two sides of a cut the same tangent, where they lie the same way in the picture.
+fn shade_alike(tangents: &mut [[f32; 4]], normals: &[[f32; 3]], seams: &[Vec<u32>]) {
+    for group in seams {
+        let was: Vec<(usize, [f32; 4])> = group.iter().map(|&i| (i as usize, tangents[i as usize])).collect();
+        for &(i, t) in &was {
+            let mut sum = [0.0f32; 3];
+            for &(j, u) in &was {
+                if normals[i] == normals[j] && t[3] == u[3] && t[0] * u[0] + t[1] * u[1] + t[2] * u[2] > 0.9 {
+                    sum = [sum[0] + u[0], sum[1] + u[1], sum[2] + u[2]];
+                }
+            }
+            let long = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt();
+            if long > 0.0 {
+                tangents[i] = [sum[0] / long, sum[1] / long, sum[2] / long, t[3]].map(norm_f32);
+            }
+        }
+    }
+}
+
 pub fn apply_unwrap_uv(
     mesh: &MeshData,
     angle_threshold_deg: f32,
     tex_size: u32,
     padding_px: u32,
+) -> RezeResult<MeshData> {
+    apply_unwrap_uv_halving(mesh, angle_threshold_deg, tex_size, padding_px, Halve::default())
+}
+
+/// [`apply_unwrap_uv`] with half the texels for the islands `halve` names; see [`unwrap_and_pack_halving`].
+pub fn apply_unwrap_uv_halving(
+    mesh: &MeshData,
+    angle_threshold_deg: f32,
+    tex_size: u32,
+    padding_px: u32,
+    mut halve: Halve,
 ) -> RezeResult<MeshData> {
     mesh.refuse_uv1("unwrap_uv")?;
     if !mesh.colors.is_empty() {
@@ -165,8 +197,12 @@ pub fn apply_unwrap_uv(
         padding_px,
         target_texels_per_m: None,
     };
-    let (positions, normals, indices, uvs, mat_slots, joints, weights, _stats) =
-        unwrap_and_pack_mesh(
+    // a skin can open what is shut in the bind pose
+    halve.hidden &= mesh.joints.is_empty();
+    // new points would have no vertex color, and no weights
+    let may_cut = mesh.colors.is_empty() && mesh.joints.is_empty();
+    let reze_uv::Unwrapped { positions, normals, indices, uvs, mat_slots, joints, weights, seams, .. } =
+        unwrap_and_pack_halving(
             &mesh.positions,
             &mesh.normals,
             &mesh.indices,
@@ -174,6 +210,8 @@ pub fn apply_unwrap_uv(
             &mesh.joints,
             &mesh.weights,
             &cfg,
+            halve,
+            may_cut,
         )?;
     // Packing preserves triangle and corner order, even when a chart seam
     // duplicates a vertex. Coincident points can have different paint.
@@ -187,7 +225,8 @@ pub fn apply_unwrap_uv(
         }
         colors
     };
-    let tangents = compute_lengyel_tangents(&positions, &normals, &uvs, &indices);
+    let mut tangents = compute_lengyel_tangents(&positions, &normals, &uvs, &indices);
+    shade_alike(&mut tangents, &normals, &seams);
     Ok(MeshData {
         uvs1: Vec::new(),
         positions,
@@ -219,6 +258,8 @@ mod tests {
                 angle_threshold_deg: 45.0,
                 tex_size: 1024,
                 padding_px: 4,
+                hidden: false,
+                marked: false,
             },
             true,
         )

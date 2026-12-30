@@ -620,11 +620,19 @@ pub(super) fn run_vary(args: &[String]) -> Result<String, String> {
     }
 
     let (rows, cols, specs) = expand_grid(&axes)?;
+    // A blocked sheet or manifest must not leave new cells in an old grid.
+    for path in specs.iter().map(|s| out_dir.join(format!("{}.glb", s.id)))
+        .chain([out_dir.join("contact_sheet.png"), out_dir.join("variants.json")])
+    {
+        if path.is_dir() {
+            return Err(format!("'{}' is a directory. Choose another output folder", path.display()));
+        }
+    }
     fs::create_dir_all(&out_dir)
         .map_err(|e| format!("cannot create '{}': {e}", out_dir.display()))?;
 
     type Made = (VariantRecord, Option<(SceneStore, Vec<u8>)>, Option<([f32; 3], [f32; 3])>);
-    let results: Vec<Result<Made, String>> = specs
+    let mut results: Vec<Result<Made, String>> = specs
         .par_iter()
         .map(|spec| -> Result<Made, String> {
             let t0 = Instant::now();
@@ -634,18 +642,16 @@ pub(super) fn run_vary(args: &[String]) -> Result<String, String> {
 
             let laid = store.state.laid();
             let view = store.state.laid_view(&laid);
-            let mut glb_bytes = reze_export::export_glb_bytes(&view, false)
+            let mut glb = reze_export::layout_glb(&view, false, Default::default(), None, &Default::default())
                 .map_err(|e| format!("export: {}", e.message))?;
             // the script's joint notes: what may touch is not an error
             if let Some(notes) = &made.motion {
-                glb_bytes = reze_check::attach(&glb_bytes, notes).map_err(|e| e.to_string())?;
+                glb.patch_json(|json| reze_check::attach_json(json, notes))?;
             }
+            let glb_bytes = glb.to_vec();
             let check_rep = reze_check::check(&glb_bytes, &Default::default())
                 .map_err(|e| format!("check: {e}"))?;
             let glb_name = format!("{}.glb", spec.id);
-            let glb_path = out_dir.join(&glb_name);
-            fs::write(&glb_path, &glb_bytes)
-                .map_err(|e| format!("write '{}': {e}", glb_path.display()))?;
 
             let tris = view.meshes.iter().map(|m| m.data.indices.len()).sum();
             let ends = corners(&store);
@@ -673,13 +679,27 @@ pub(super) fn run_vary(args: &[String]) -> Result<String, String> {
             Ok((rec, Some((store, glb_bytes)), ends))
         })
         .collect();
+    // A later variant can import an earlier cell's output. Finish discovering
+    // inputs before publishing any cell or deleting an old, failed one.
+    let sheet_path = out_dir.join("contact_sheet.png");
+    let manifest_path = out_dir.join("variants.json");
+    for path in specs.iter().map(|spec| out_dir.join(format!("{}.glb", spec.id)))
+        .chain([sheet_path.clone(), manifest_path.clone()])
+    {
+        reze_files::check(path).map_err(|e| e.to_string())?;
+    }
     // one that can't be built leaves its place empty and says why; none at all is a failure
     if let Some(Err(e)) = results.iter().find(|r| r.is_err()).filter(|_| results.iter().all(|r| r.is_err())) {
         return Err(format!("variant {}: {e}", specs[0].id));
     }
+    // A failed model can leave an empty cell. A failed write aborts the
+    // sheet, keeping every previous cell and its manifest together.
+    let cells: Vec<_> = results.par_iter_mut().map(|result| {
+        let Ok((record, Some((_, bytes)), _)) = result else { return Ok(None) };
+        let path = out_dir.join(&record.glb);
+        reze_files::staged(&path, bytes).map(Some).map_err(|e| format!("write '{}': {e}", path.display()))
+    }).collect::<Result<_, String>>()?;
     let empty = |spec: &VariantSpec, why: String| {
-        // a model of an earlier sheet must not pass for this one
-        let _ = fs::remove_file(out_dir.join(format!("{}.glb", spec.id)));
         VariantRecord {
             id: spec.id.clone(),
             row: spec.row,
@@ -711,8 +731,7 @@ pub(super) fn run_vary(args: &[String]) -> Result<String, String> {
 
     let (sheet_w, sheet_h, png_bytes) =
         compose_contact_sheet_png(rows, cols, tile_w, tile_h, &built)?;
-    let sheet_path = out_dir.join("contact_sheet.png");
-    fs::write(&sheet_path, &png_bytes)
+    let sheet = reze_files::staged(&sheet_path, &png_bytes)
         .map_err(|e| format!("write '{}': {e}", sheet_path.display()))?;
 
     let manifest = VariationManifest {
@@ -723,11 +742,30 @@ pub(super) fn run_vary(args: &[String]) -> Result<String, String> {
         contact_sheet_sha256: Some(format!("{:x}", Sha256::digest(&png_bytes))),
         variants: built.iter().map(|(r, _)| r.clone()).collect(),
     };
-    let manifest_path = out_dir.join("variants.json");
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("serialize manifest: {e}"))?;
-    fs::write(&manifest_path, &manifest_json)
+    let report = reze_files::staged(&manifest_path, &manifest_json)
         .map_err(|e| format!("write '{}': {e}", manifest_path.display()))?;
+
+    // No rendering or serialization can fail after the first replacement.
+    let mut stale = Vec::new();
+    for (spec, cell) in specs.iter().zip(cells) {
+        let path = out_dir.join(format!("{}.glb", spec.id));
+        match cell {
+            Some(file) => file.done().map_err(|e| format!("replace '{}': {e}", path.display()))?,
+            None => stale.push(path),
+        }
+    }
+    sheet.done().map_err(|e| format!("replace '{}': {e}", sheet_path.display()))?;
+    report.done().map_err(|e| format!("replace '{}': {e}", manifest_path.display()))?;
+    // An older model must not pass for a failed cell. It goes only once the
+    // sheet and manifest that name it have been replaced.
+    for path in stale {
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("remove '{}': {e}", path.display())),
+            _ => {}
+        }
+    }
 
     let mut saved_rz = None;
     if let Some(pick) = &pick_id {

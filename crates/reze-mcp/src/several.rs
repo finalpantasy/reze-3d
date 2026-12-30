@@ -2,6 +2,7 @@
 //! model and nobody changes another's. Without a name there is one current model, as ever.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 
@@ -26,6 +27,8 @@ pub(crate) struct Several {
     aside: bool,
     /// The named ones, last used at the end.
     others: Vec<Server>,
+    /// Shared by this server's models so ownership checks and writes agree.
+    outputs: Arc<OnceLock<PathBuf>>,
 }
 
 fn stem(p: &Path) -> String {
@@ -66,19 +69,59 @@ pub fn check_ship_outputs(protected: &[String], outputs: impl Iterator<Item = Pa
     if protected.is_empty() {
         return Ok(());
     }
-    let keys: Vec<_> = protected.iter().map(|p| output_key(Path::new(p))).collect();
-    let existing: Vec<_> = protected.iter().filter_map(|p| reze_files::file_identity(Path::new(p))).collect();
-    for path in outputs {
-        if keys.contains(&output_key(&path))
-            || reze_files::file_identity(&path).is_some_and(|id| existing.contains(&id))
-        {
-            return Err(format!("{} is a model or a followed script. Choose another output folder", path.display()));
-        }
+    if let Some(path) = conflict(protected.iter().map(Path::new), outputs) {
+        return Err(format!("{} is a model, a followed script or a build input. Choose another output folder", path.display()));
     }
     Ok(())
 }
 
+// Hold handles to the outputs, not to every texture or imported part in the session.
+fn conflict<'a>(inputs: impl Iterator<Item = &'a Path>, outputs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    let files: Vec<_> = outputs.map(|p| (output_key(&p), reze_files::file_identity(&p), p)).collect();
+    if files.is_empty() {
+        return None;
+    }
+    let linked = files.iter().any(|(_, id, _)| id.is_some());
+    for input in inputs {
+        let key = output_key(input);
+        let handle = if linked { reze_files::file_identity(input) } else { None };
+        if let Some((_, _, path)) = files.iter().find(|(k, id, _)| *k == key || (id.is_some() && *id == handle)) {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
 impl Server {
+    /// Warming the selected scene can discover different dependencies after
+    /// the session-wide check, for example if a used script has changed.
+    pub(crate) fn protect_refreshed(&self, tool: &str, args: &Value) -> Result<(), String> {
+        if self.history.reads.is_empty() {
+            return Ok(());
+        }
+        let files = self.side_files(tool, args)?;
+        if let Some(path) = conflict(self.history.reads.keys().map(PathBuf::as_path), files.into_iter()) {
+            return Err(format!("{} is a build input. Choose a different output", path.display()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn default_out(&self, name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // A host can embed several independent MCP servers in one process.
+        // Include the time to keep a recycled PID away from previous exports.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = self.several.outputs.get_or_init(|| {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+            std::env::temp_dir().join(format!("reze-mcp-{}-{stamp}-{id}", std::process::id()))
+        });
+        let name = if name.is_empty() { "model" } else { name };
+        dir.join(format!("{name}.glb"))
+    }
+
     fn say(&self) -> String {
         let all: Vec<&str> = self.several.others.iter().map(|s| s.several.name.as_str()).collect();
         if all.is_empty() { "none yet".into() } else { all.join(", ") }
@@ -119,6 +162,7 @@ impl Server {
             None if starts => {
                 let mut new = Server::default();
                 new.several.name = name.into();
+                new.several.outputs = self.several.outputs.clone();
                 new
             }
             None if tool != "measure" || !args["picture"].is_string() => {
@@ -190,11 +234,38 @@ impl Server {
             "look" => Ok(args["out"].as_str().map(|p| output_key(Path::new(p))).into_iter().collect()),
             "compare" => {
                 let out = self.folder(args, "compare")?;
-                let mut names = vec!["compared.glb", "side.png", "object.png", "overlay.png", "difference.png", "report.json", "report.txt"];
-                if args["outline"].as_str().is_some_and(|s| !s.is_empty()) {
-                    names.push("mask.png");
+                let mut files = Vec::new();
+                if crate::program::publishes_comparison(args) {
+                    // The parent writes compared.glb after the child returns.
+                    // Reserve all outputs before the first diagnostic is drawn.
+                    let inputs: Vec<_> = ["picture", "mask", "camera"].into_iter()
+                        .filter_map(|key| args[key].as_str()).map(Path::new)
+                        .map(|p| (output_key(p), reze_files::file_identity(p))).collect();
+                    for name in ["compared.glb", "side.png", "object.png", "overlay.png", "difference.png", "report.json", "report.txt"] {
+                        let path = out.join(name);
+                        if path.is_dir() {
+                            return Err(format!("{} is a directory. Choose another output folder", path.display()));
+                        }
+                        let key = output_key(&path);
+                        let handle = reze_files::file_identity(&path);
+                        if inputs.iter().any(|(p, id)| *p == key || (id.is_some() && *id == handle)) {
+                            return Err(format!("{} is an input to this comparison. Choose another output folder", path.display()));
+                        }
+                        files.push(key);
+                    }
                 }
-                Ok(names.into_iter().map(|p| output_key(&out.join(p))).collect())
+                if args["outline"].as_str().is_some_and(|s| !s.is_empty()) {
+                    files.push(output_key(&out.join("mask.png")));
+                }
+                Ok(files)
+            }
+            "measure" if args["picture"].is_string() && (args["axes"].is_string() || args["view"].is_string()) => {
+                let out = self.folder(args, "camera")?;
+                Ok(["overlay.png", "report.json"].map(|p| output_key(&out.join(p))).into())
+            }
+            "check" if args["closer"] == true => {
+                let out = self.folder(args, "look")?;
+                Ok(reze_eyes::look::output_names().map(|p| output_key(&out.join(p))).collect())
             }
             "vary" => {
                 // Match vary::expand_grid. A failed cell deletes its old GLB
@@ -229,12 +300,16 @@ impl Server {
 
     /// A failed build can suspend both the last good export and its script.
     /// Inspections protect these too, while explicit model changes may reuse them.
-    fn reserved(&self, inspect: bool) -> impl Iterator<Item = (PathBuf, bool)> {
+    fn reserved(&self, inspect: bool) -> impl Iterator<Item = PathBuf> {
         let active = std::iter::once(self.out_path()).chain(self.history.live.clone());
-        let prior = if inspect { self.prior_output() } else { None };
+        let prior = if inspect {
+            self.prior_output().into_iter().chain(self.history.inputs().cloned()).collect()
+        } else {
+            Vec::new()
+        };
         let suspended = self.history.kept_live.as_ref().filter(|_| inspect && self.history.live.is_none());
         let inactive = prior.into_iter().chain(suspended.cloned());
-        active.map(|p| (p, true)).chain(inactive.map(|p| (p, false)))
+        active.chain(inactive)
     }
 
     /// The ship child learns the exact output names only after applying the
@@ -242,8 +317,44 @@ impl Server {
     pub(crate) fn ship_paths(&self) -> Vec<PathBuf> {
         std::iter::once(self).chain(&self.several.others)
             .filter(|s| s.source.is_some())
-            .flat_map(|s| s.reserved(true).map(|(path, _)| path))
+            .flat_map(|s| s.reserved(true))
             .collect()
+    }
+
+    fn protect_inspection(&self, tool: &str, files: &[PathBuf]) -> Result<(), String> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        // Out follows links. Reject a shared or missing target before any
+        // earlier image or cell changes, or vary removes the failed cell.
+        let mut existing = Vec::new();
+        for (i, path) in files.iter().enumerate() {
+            if files[..i].contains(path) {
+                return Err(format!("two {tool} outputs use '{}'. Choose another output folder", path.display()));
+            }
+            if let Some(id) = reze_files::file_identity(path) {
+                existing.push(id);
+            } else if let Ok(meta) = path.symlink_metadata() {
+                if meta.is_symlink() {
+                    return Err(format!("cannot follow output link '{}'. Choose another output folder", path.display()));
+                }
+                if meta.is_dir() {
+                    return Err(format!("{} is a directory. Choose another output folder", path.display()));
+                }
+            }
+        }
+        for reserved in self.ship_paths() {
+            let alias = !existing.is_empty() && reze_files::file_identity(&reserved).is_some_and(|id| existing.contains(&id));
+            if files.contains(&output_key(&reserved)) || alias {
+                let hint = match tool {
+                    "look" => "Save the preview to another PNG file",
+                    "check" => "Use another model output or save path before checking closer",
+                    _ => "Choose another output folder",
+                };
+                return Err(format!("{} is a model, a followed script or a build input. {hint}", reserved.display()));
+            }
+        }
+        Ok(())
     }
 
     /// The unnamed model lives on the root server, outside the named model list.
@@ -257,12 +368,18 @@ impl Server {
         } else {
             self.several.others.iter().find(|s| s.several.name == name)
         };
+        // Picture measurements work without a model. Like of(), use the
+        // unnamed server for their default folder if the name is new.
+        if tool == "measure" && args["picture"].is_string() {
+            let files = current.unwrap_or(self).side_files(tool, args)?;
+            return self.protect_inspection(tool, &files);
+        }
         // Even a read can rebuild a cold scene, so check before switching models.
         let mut followed = current.and_then(|s| s.history.live.as_deref());
         let to = match (tool, args["undo"].as_u64(), current) {
             ("make", _, _) => args["out"].as_str().map(PathBuf::from)
                 .or_else(|| args["file"].as_str().map(|f| PathBuf::from(f).with_extension("glb")))
-                .or_else(|| args["script"].as_str().map(|_| Self::default_out(name))),
+                .or_else(|| args["script"].as_str().map(|_| self.default_out(name))),
             ("edit", Some(steps), Some(s)) => {
                 let (out, live) = s.undo_paths(steps as usize)?;
                 followed = live;
@@ -297,28 +414,48 @@ impl Server {
             outputs.push((field, path, key));
         }
         let side_files = current.map(|s| s.side_files(tool, args)).transpose()?.unwrap_or_default();
-        let existing: Vec<_> = side_files.iter().filter_map(|p| reze_files::file_identity(p)).collect();
+        self.protect_inspection(tool, &side_files)?;
         for s in std::iter::once(self).chain(&self.several.others) {
-            let other = !s.several.aside && s.several.name != name;
-            if s.source.is_none() || (!other && side_files.is_empty()) {
+            if s.source.is_none() || s.several.aside || s.several.name == name {
                 continue;
             }
-            for (reserved, owned) in s.reserved(!side_files.is_empty()) {
+            for reserved in s.reserved(false) {
                 let key = output_key(&reserved);
-                let alias = !existing.is_empty() && reze_files::file_identity(&reserved).is_some_and(|id| existing.contains(&id));
-                if side_files.contains(&key) || alias {
-                    let hint = if tool == "look" { "Save the preview to another PNG file" } else { "Choose another output folder" };
-                    return Err(format!("{} is a model or a followed script. {hint}", reserved.display()));
-                }
-                if !owned || !other {
-                    continue;
-                }
                 if let Some((_, path, _)) = outputs.iter().find(|(_, _, k)| *k == key) {
                     if s.several.name.is_empty() {
                         return Err(format!("{} belongs to the unnamed model. Omit model to change it, or write another file", path.display()));
                     }
                     return Err(format!("{} belongs to model '{}'. Name that model to change it, or write another file", path.display(), s.several.name));
                 }
+            }
+        }
+        // A secondary export never takes ownership of an earlier model.
+        // Check this before replacing the source or retaining a backup.
+        if let Some((_, small, _)) = outputs.iter().find(|(field, _, _)| *field == "small") {
+            let files = self.ship_paths();
+            if conflict(files.iter().map(PathBuf::as_path), std::iter::once(small.to_path_buf())).is_some() {
+                return Err(format!("small '{}' would overwrite an input or model file. Choose another small path", small.display()));
+            }
+        }
+        if matches!(tool, "make" | "edit") {
+            // A model can keep publishing its own part even when another
+            // model imports it. New destinations must not claim peer inputs.
+            let new_files = outputs.iter().filter_map(|(field, path, key)| {
+                let owned = match *field {
+                    "out" => current.and_then(|s| s.history.export.as_ref()).map(|e| e.out.as_path()),
+                    "save" => current.and_then(|s| s.history.live.as_deref()),
+                    _ => return None,
+                };
+                if owned.is_some_and(|p| p == *path || output_key(p) == *key) {
+                    return None;
+                }
+                Some(path.to_path_buf())
+            });
+            let inputs = std::iter::once(self).chain(&self.several.others)
+                .filter(|s| s.source.is_some() && s.several.name != name)
+                .flat_map(|s| s.history.inputs()).map(PathBuf::as_path);
+            if let Some(path) = conflict(inputs, new_files) {
+                return Err(format!("{} would overwrite an input to another model. Choose a different output", path.display()));
             }
         }
         Ok(())
@@ -337,16 +474,16 @@ impl Server {
         let mut kept = Server::default();
         kept.textures = self.textures;
         (kept.source, kept.settings) = (self.source.clone(), self.settings.clone());
-        kept.script_file = self.script_file.clone();
         (kept.out, kept.dir, kept.history) = (Some(old), self.dir.clone(), self.history.clone());
         kept.compared = std::mem::take(&mut self.compared);
-        kept.several = Several { name: name.clone(), aside: true, others: Vec::new() };
+        kept.several.name = name;
+        kept.several.aside = true;
+        kept.several.outputs = self.several.outputs.clone();
         Some(kept)
     }
 
     pub(crate) fn restore_previous(&mut self, old: Server) {
         (self.source, self.settings, self.dir, self.out) = (old.source, old.settings, old.dir, old.out);
-        self.script_file = old.script_file;
         (self.history, self.compared, self.textures) = (old.history, old.compared, old.textures);
     }
 
@@ -400,6 +537,40 @@ impl Server {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn independent_servers_keep_their_own_default_exports() {
+        for name in ["", "lamp"] {
+            let mut a = Server::default();
+            let mut b = Server::default();
+            let run = |s: &mut Server, script: &str| {
+                let args = json!({"script":script, "model":name, "picture":false});
+                let result = s.call("make", &args).unwrap();
+                assert_eq!(result["isError"], false, "{result}");
+                s.of("look", &args).unwrap().out_path()
+            };
+            let one = run(&mut a, "show box(1m,1m,1m)");
+            assert_eq!(one, a.default_out(name));
+            let bytes = std::fs::read(&one).unwrap();
+            let two = run(&mut b, "show box(2m,1m,1m)");
+            assert!(std::fs::read(&one).unwrap() == bytes, "another server replaced {}", one.display());
+            assert_ne!(one, two);
+            let other = json!({"model":"other", "script":"show box(4m,1m,1m)", "out":one});
+            assert!(a.taken("make", &other).is_err());
+            assert_eq!(run(&mut a, "show box(3m,1m,1m)"), one);
+            assert!(std::fs::read(&one).unwrap() != bytes);
+            let args = json!({"model":name, "undo":1, "picture":false});
+            let result = a.call("edit", &args).unwrap();
+            assert_eq!(result["isError"], false, "{result}");
+            assert!(std::fs::read(&one).unwrap() == bytes);
+            let second = std::fs::read(&two).unwrap();
+            assert!(bytes != second);
+            for file in [one, two] {
+                std::fs::remove_file(&file).unwrap();
+                let _ = std::fs::remove_dir(file.parent().unwrap());
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]

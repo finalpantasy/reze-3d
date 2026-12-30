@@ -666,6 +666,7 @@ fn wood(t: &TreeRecipe, g: &[Grown]) -> Bark {
         }
         let mut rows: Vec<Vec<u32>> = Vec::with_capacity(b.rings.len());
         let mut v = 0.0;
+        let mut first_shift_v = 0.0;
         let flare = |s: f64, a: f64| {
             if !root || matches!(t.tree, TreeKind::Bush) {
                 return 1.0;
@@ -697,12 +698,16 @@ fn wood(t: &TreeRecipe, g: &[Grown]) -> Bark {
                     for i in &row {
                         bark.p[*i as usize] += ring.t * ahead;
                     }
-                    bark.strip(&e, &row, 0.0, ahead / (TAU * r0) * wide, wide);
+                    first_shift_v = ahead / (TAU * r0) * wide;
+                    bark.strip(&e, &row, 0.0, first_shift_v, wide);
                 }
             }
             rows.push(row);
         }
         for k in 0..rows.len().saturating_sub(1) {
+            // The entry strip ends at the advanced first row; keep this V
+            // on its outgoing edge without shifting any later row's phase.
+            let v_here = if k == 0 { first_shift_v } else { v };
             let next = v + (b.rings[k + 1].s - b.rings[k].s) / (TAU * b.rings[k].r) * wide;
             let n = b.sides;
             let holes: Vec<Door> = doors[i]
@@ -711,7 +716,7 @@ fn wood(t: &TreeRecipe, g: &[Grown]) -> Bark {
                 .filter(|d| (d.row..d.row + d.rows).contains(&k))
                 .collect();
             if holes.is_empty() {
-                bark.strip(&rows[k], &rows[k + 1], v, next, wide);
+                bark.strip(&rows[k], &rows[k + 1], v_here, next, wide);
             } else {
                 for j in 0..n {
                     if holes.iter().any(|d| (j + n - d.column) % n < d.columns) {
@@ -719,8 +724,8 @@ fn wood(t: &TreeRecipe, g: &[Grown]) -> Bark {
                     }
                     let (l, r) = (j as f64 / n as f64 * wide, (j + 1) as f64 / n as f64 * wide);
                     let c = |row: usize, j: usize, u: f64, v: f64| (rows[row][j % n], [u as f32, v as f32]);
-                    bark.tris.push([c(k, j, l, v), c(k, j + 1, r, v), c(k + 1, j + 1, r, next)]);
-                    bark.tris.push([c(k, j, l, v), c(k + 1, j + 1, r, next), c(k + 1, j, l, next)]);
+                    bark.tris.push([c(k, j, l, v_here), c(k, j + 1, r, v_here), c(k + 1, j + 1, r, next)]);
+                    bark.tris.push([c(k, j, l, v_here), c(k + 1, j + 1, r, next), c(k + 1, j, l, next)]);
                 }
             }
             v = next;
@@ -768,7 +773,17 @@ fn spray(s: &mut Sheet, r: &mut Rng, from: DVec3, dir: DVec3, away: DVec3, long:
     let w = long * 0.025;
     let (a, b) = (s.point(from - side * w, n, [0.48, 0.0], twig, wind), s.point(from + side * w, n, [0.52, 0.0], twig, wind));
     let c = s.point(tip, n, [0.5, 0.05], twig, wind + 0.08);
-    s.tri(a, b, c);
+    // The crown-biased twig normal can point to either side of the thin
+    // triangle. Match its winding to the actual stored positions and normal
+    // so double-sided lighting does not invert the intended surface direction.
+    let point = |i: u32| glam::Vec3::from_array(s.m.positions[i as usize]).as_dvec3();
+    let authored = glam::Vec3::from_array(s.m.normals[a as usize]).as_dvec3();
+    let facing = (point(b) - point(a)).cross(point(c) - point(a)).dot(authored);
+    if facing.is_finite() && facing < 0.0 {
+        s.tri(a, c, b);
+    } else {
+        s.tri(a, b, c);
+    }
     let start = r.range(0.0, TAU);
     for k in 0..6 {
         let t = (k as f64 + 1.0) / 6.0;
@@ -792,14 +807,22 @@ fn spray(s: &mut Sheet, r: &mut Rng, from: DVec3, dir: DVec3, away: DVec3, long:
     }
 }
 
+// A palm's existing minimum crown: nine fronds, eight pairs of
+// leaflets each, and a ten-step stem (40 triangles). Keep the explicit
+// whole-tree budget check tied to the same existing construction bounds.
+const PALM_MIN_FRONDS: usize = 9;
+const PALM_MIN_PAIRS: usize = 8;
+const PALM_STEM_TRIANGLES: usize = 40;
+const PALM_TRIANGLES_PER_PAIR: usize = 4;
+
 /// Leaves on the outer branches, sized so that fewer of them still fill the crown.
 fn leaves(t: &TreeRecipe, g: &[Grown], budget: usize) -> MeshData {
     let h = t.height;
     if t.tree == TreeKind::Palm {
         let top = &g[0];
         let (from, up) = top.path.at(top.path.len());
-        let n = ((budget as f64 / 95.0).sqrt() * 2.6).round().clamp(9.0, 34.0) as usize;
-        let pairs = ((budget / n).saturating_sub(40) / 4).clamp(8, 60);
+        let n = ((budget as f64 / 95.0).sqrt() * 2.6).round().clamp(PALM_MIN_FRONDS as f64, 34.0) as usize;
+        let pairs = ((budget / n).saturating_sub(PALM_STEM_TRIANGLES) / PALM_TRIANGLES_PER_PAIR).clamp(PALM_MIN_PAIRS, 60);
         let parts = (0..n)
             .into_par_iter()
             .map(|i| {
@@ -975,9 +998,229 @@ pub fn build(t: &TreeRecipe) -> RezeResult<MeshData> {
         q *= (budget as f64 * share / n as f64).powf(0.7).clamp(0.5, 0.92);
     }
     let (g, w) = best.unwrap();
+    // The requested triangle count covers both parts. Do not silently exceed
+    // an impossible explicit low target merely because the tree is built in
+    // separate wood and leaf calls. Retain the existing 3% soft-budget
+    // allowance and the existing minimum palm shape; zero uses the default.
+    if t.tree == TreeKind::Palm && t.triangles > 0 {
+        let min_leaves = PALM_MIN_FRONDS * (PALM_STEM_TRIANGLES + PALM_TRIANGLES_PER_PAIR * PALM_MIN_PAIRS);
+        let minimum = w.tris.len() as u128 + min_leaves as u128;
+        if minimum > (budget as u128) * 103 / 100 {
+            return Err(RezeError::invalid(format!(
+                "tree: palm needs at least {minimum} triangles for this trunk and crown; requested {budget} is too low even with 3% tolerance"
+            )));
+        }
+    }
     if t.part == TreePart::Wood {
         return Ok(w.finish());
     }
     let left = budget.saturating_sub(w.tris.len());
     Ok(leaves(t, &g, left))
+}
+
+#[cfg(test)]
+mod branch_entry_uv_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn public_growth(t: &TreeRecipe) -> Vec<Grown> {
+        // Match the public wood builder's budget selection, rather than assume
+        // the first candidate growth is what the public call emits.
+        let budget = t.triangles as f64;
+        let scale = if t.tree == TreeKind::Bush { 7_000.0 } else { 18_000.0 };
+        let mut q = (budget / scale).sqrt().clamp(0.1, 3.0);
+        let mut best = None;
+        for _ in 0..20 {
+            let g = grow(t, q);
+            let n = wood(t, &g).tris.len();
+            best = Some(g);
+            if n as f64 <= budget * 0.42 { break; }
+            q *= (budget * 0.42 / n as f64).powf(0.7).clamp(0.5, 0.92);
+        }
+        best.unwrap()
+    }
+
+    #[test]
+    fn shifted_child_entry_has_one_continuous_v_on_public_wood() {
+        let mut failures = 0usize;
+        for (kind, height, budget, seed) in [
+            (TreeKind::Broadleaf, 8.0, 18_000, 7),
+            (TreeKind::Bush, 2.0, 7_000, 7),
+        ] {
+            let t = TreeRecipe { tree: kind, height, seed, triangles: budget, part: TreePart::Wood };
+            let public = build(&t).unwrap();
+            let g = public_growth(&t);
+            // Group by exact position, U and normal bits: different V in the
+            // same group is an actual split of the smooth texture coordinates.
+            let mut by_pos_u: BTreeMap<([u32; 3], u32), BTreeMap<[u32; 3], BTreeSet<u32>>> = BTreeMap::new();
+            for i in 0..public.positions.len() {
+                by_pos_u.entry((public.positions[i].map(f32::to_bits), public.uvs[i][0].to_bits()))
+                    .or_default().entry(public.normals[i].map(f32::to_bits))
+                    .or_default().insert(public.uvs[i][1].to_bits());
+            }
+            let mut checked_rows = 0usize;
+            let mut checked_corners = 0usize;
+            let mut mismatches = 0usize;
+            let mut max_jump = 0.0f32;
+            for (id, b) in g.iter().enumerate() {
+                if !b.alive { continue; }
+                let (Some(parent), Some(door)) = (b.parent, b.door) else { continue; };
+                if around(&door, g[parent].sides).len() == b.sides { continue; }
+                let ring = b.rings[0];
+                let r0 = b.radius[0];
+                let ahead = (b.rings.get(1).map_or(ring.s + r0, |n| n.s) - ring.s).min(r0) * 0.5;
+                let wide = (TAU * r0).round().max(1.0);
+                let expected_v = (ahead / (TAU * r0) * wide) as f32;
+                assert!(expected_v > 0.0);
+                // Exclude intentionally distinct UVs from an opening to a
+                // grandchild sharing this same row. Never audit that chart seam.
+                let outgoing: BTreeSet<_> = g.iter().filter(|c| c.alive && c.parent == Some(id))
+                    .filter_map(|c| c.door).flat_map(|d| around(&d, b.sides))
+                    .filter_map(|(r, c)| (r == 0).then_some(c)).collect();
+                let y = ring.t.cross(ring.x);
+                let mut on_row = 0usize;
+                for j in 0..=b.sides {
+                    let col = j % b.sides;
+                    if outgoing.contains(&col) { continue; }
+                    let a = TAU * col as f64 / b.sides as f64;
+                    let r = ring.r;
+                    let p = ring.c + (ring.x * a.cos() + y * a.sin()) * r + ring.t * ahead;
+                    let u = (j as f64 / b.sides as f64 * wide) as f32;
+                    let groups = by_pos_u.get(&(p.as_vec3().to_array().map(f32::to_bits), u.to_bits()))
+                        .expect("exact shifted ring corner exists in public wood mesh");
+                    // A second unrelated coincident vertex, if any, has its
+                    // own normal and cannot be taken as the shifted row seam.
+                    let mut matching = groups.values().filter(|vs| vs.contains(&expected_v.to_bits()));
+                    let vs = matching.next().expect("incoming strip's V exists at shifted row corner");
+                    assert!(matching.next().is_none(), "ambiguous shifted corner identity");
+                    if vs.len() != 1 {
+                        mismatches += 1;
+                        for &v in vs { max_jump = max_jump.max((f32::from_bits(v) - expected_v).abs()); }
+                    }
+                    on_row += 1;
+                    checked_corners += 1;
+                }
+                if on_row > 0 { checked_rows += 1; }
+            }
+            eprintln!("{kind:?}: shifted rows {checked_rows}, corners {checked_corners}, discontinuous {mismatches}, max V jump {max_jump}");
+            assert!(checked_rows > 0 && checked_corners > 0, "fixture must reach a shifted child row");
+            failures += mismatches;
+        }
+        assert_eq!(failures, 0, "shifted child row resets V across its own continuous bark strip");
+    }
+}
+
+#[cfg(test)]
+mod twig_winding_tests {
+    use super::*;
+
+    #[test]
+    fn public_woodland_twig_faces_agree_with_authored_normals() {
+        let mut total_backwards = 0usize;
+        for (kind, height, budget, seed) in [
+            (TreeKind::Broadleaf, 8.0, 18_000, 7),
+            (TreeKind::Broadleaf, 8.0, 18_000, 19),
+            (TreeKind::Bush, 2.0, 7_000, 7),
+            (TreeKind::Bush, 2.0, 7_000, 19),
+        ] {
+            let mesh = build(&TreeRecipe { tree: kind, height, seed, triangles: budget, part: TreePart::Leaves }).unwrap();
+            // Each spray has exactly 3 twig vertices + 6 x 4 leaf vertices,
+            // and 1 twig triangle + 6 x 2 leaf triangles. Check this layout
+            // before inspecting only the twig; don't accidentally audit leaves.
+            assert_eq!(mesh.positions.len() % 27, 0);
+            let sprays = mesh.positions.len() / 27;
+            assert!(sprays > 0);
+            assert_eq!(mesh.indices.len(), sprays * 13);
+            assert_eq!(mesh.normals.len(), mesh.positions.len());
+            assert_eq!(mesh.uvs.len(), mesh.positions.len());
+            let mut backwards = 0usize;
+            let mut degenerate = 0usize;
+            let mut min_dot = 1.0f64;
+            for s in 0..sprays {
+                let base = s * 27;
+                assert_eq!(&mesh.uvs[base..base + 3], &[[0.48,0.0],[0.52,0.0],[0.5,0.05]]);
+                let tri = mesh.indices[s * 13];
+                let mut sorted = tri;
+                sorted.sort_unstable();
+                assert_eq!(sorted, [base as u32, base as u32 + 1, base as u32 + 2]);
+                let n = mesh.normals[base];
+                assert_eq!(mesh.normals[base + 1].map(f32::to_bits), n.map(f32::to_bits));
+                assert_eq!(mesh.normals[base + 2].map(f32::to_bits), n.map(f32::to_bits));
+                let [a,b,c] = tri.map(|i| glam::Vec3::from_array(mesh.positions[i as usize]).as_dvec3());
+                let g = (b-a).cross(c-a);
+                if !g.is_finite() || g.length_squared() == 0.0 { degenerate += 1; continue; }
+                let n = glam::Vec3::from_array(n).as_dvec3();
+                assert!(n.is_finite() && n.length_squared() > 0.0);
+                let dot = g.dot(n);
+                if dot < 0.0 { backwards += 1; }
+                min_dot = min_dot.min(dot / g.length());
+            }
+            eprintln!("{kind:?} seed={seed}: {sprays} twigs, backwards={backwards}, degenerate={degenerate}, min normalized dot={min_dot:.8}");
+            assert!(sprays > degenerate, "fixture needs at least one nondegenerate twig");
+            total_backwards += backwards;
+        }
+        assert_eq!(total_backwards, 0, "twig triangle winding opposes its own authored normal");
+    }
+}
+
+// Explicit budgets are a caller's requested total, not a global triangle cap.
+#[cfg(test)]
+mod palm_budget_tests {
+    use super::*;
+
+    fn recipe(seed: u64, triangles: u32, part: TreePart) -> TreeRecipe {
+        TreeRecipe { tree: TreeKind::Palm, height: 8.0, seed, triangles, part }
+    }
+
+    #[test]
+    fn impossible_explicit_palm_target_is_named_refusal_for_both_parts() {
+        let mut accepted = 0usize;
+        for seed in [3, 7] {
+            for budget in [200, 500, 650, 737] {
+                let wood = build(&recipe(seed,budget,TreePart::Wood));
+                let leaves = build(&recipe(seed,budget,TreePart::Leaves));
+                match (wood, leaves) {
+                    (Ok(w), Ok(l)) => {
+                        let total = w.indices.len() + l.indices.len();
+                        eprintln!("palm seed={seed}, requested={budget}, wood={}, leaves={}, total={total}",w.indices.len(),l.indices.len());
+                        assert!(total > budget as usize * 103 / 100, "fixture no longer proves an impossible target");
+                        accepted += 1;
+                    }
+                    (Err(w),Err(l)) => {
+                        let w=w.to_string();let l=l.to_string();
+                        assert_eq!(w,l,"tree parts must agree on the whole palm target");
+                        assert!(w.contains("palm")&&w.contains("triangles")&&w.contains("at least"),"{w}");
+                    }
+                    _ => panic!("one part accepted an impossible whole-tree target"),
+                }
+            }
+        }
+        assert_eq!(accepted,0,"impossible palm targets were silently exceeded");
+    }
+
+    #[test]
+    fn normal_palm_targets_and_default_keep_valid_geometry() {
+        for budget in [0, 738, 760, 800, 2000, 5000, 15000] {
+            let w = build(&recipe(3,budget,TreePart::Wood)).unwrap();
+            let l = build(&recipe(3,budget,TreePart::Leaves)).unwrap();
+            w.validate().unwrap();l.validate().unwrap();
+            assert!(w.closed&&!l.closed);
+            let effective = if budget==0 {5000}else{budget};
+            let n=w.indices.len()+l.indices.len();
+            eprintln!("palm normal requested={budget} wood={} leaves={} total={n}",w.indices.len(),l.indices.len());
+            assert!(n<=effective as usize*103/100);
+        }
+    }
+
+    #[test]
+    fn public_json_palm_parts_report_the_same_minimum() {
+        for part in ["wood", "leaves"] {
+            let input = serde_json::json!({
+                "kind":"tree", "tree":"palm", "height":8.0, "seed":3,
+                "triangles":200, "part":part
+            });
+            let error = crate::build(&input).unwrap_err().to_string();
+            assert!(error.contains("at least 760 triangles"), "{error}");
+        }
+    }
 }

@@ -44,6 +44,8 @@ fn painted_raw_mesh_keeps_both_copies_of_a_chart_seam() {
         angle_threshold_deg: 45.,
         tex_size: 512,
         padding_px: 4,
+        hidden: false,
+        marked: false,
     };
     let (out, _) = eval_geom_op(&op, false).unwrap();
     assert_eq!(out.positions.len(), 6);

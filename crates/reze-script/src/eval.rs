@@ -1166,6 +1166,8 @@ impl Run {
                     return fail(format!("{name} takes its values in order, without names"));
                 } else if paint::is_word(name) {
                     self.mask_word(name, v, named).or_else(fail)?
+                } else if name == "worn" {
+                    self.worn(v, named).or_else(fail)?
                 } else if let Some(r) = paint::not(&v).filter(|_| name == "not") {
                     r.or_else(fail)?
                 } else {

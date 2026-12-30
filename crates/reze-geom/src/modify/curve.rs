@@ -172,22 +172,38 @@ fn copies(
     if count == 0 {
         return Err(bad(format!("{what}: no copies to make; count must be at least 1")));
     }
+    budget(count.saturating_mul(base.indices.len()), what)?;
+    array_copies(base, count, what, at)
+}
+
+/// Share the direct writer with linear and polar arrays. Native modifiers
+/// check their triangle budget before entering this common path.
+pub(crate) fn array_copies(
+    base: &MeshData,
+    count: usize,
+    what: &str,
+    at: &(dyn Fn(usize) -> (DVec3, DQuat, f64) + Sync),
+) -> RezeResult<MeshData> {
     let (p, n, t) = (base.positions.len(), base.normals.len(), base.indices.len());
     let tris = count.saturating_mul(t);
-    budget(tris, what)?;
     let verts = count.saturating_mul(p);
     if verts >= u32::MAX as usize {
         return Err(bad(format!(
             "{what} would make {verts} vertices (limit 4294967294); split the shape into several parts"
         )));
     }
-    // Keep merge_meshes' channel policy. A copy doesn't change UVs, paint or slots.
+    // Keep merge_meshes' channel policy. A copy uses the same joint palette.
+    crate::ops::joined_skin([base])?;
+    let frames = crate::ops::tangent_count(base)?;
     let mut out = MeshData {
         positions: vec![[0.0; 3]; verts],
         normals: vec![[0.0; 3]; n * count],
+        tangents: vec![[0.0; 4]; frames * count],
         indices: vec![[0; 3]; tris],
         uvs: base.uvs.repeat(count),
         uvs1: base.uvs1.repeat(count),
+        joints: base.joints.repeat(count),
+        weights: base.weights.repeat(count),
         colors: if base.colors.len() == p { base.colors.repeat(count) } else { Vec::new() },
         mat_slots: if base.mat_slots.len() == t {
             base.mat_slots.repeat(count)
@@ -195,13 +211,13 @@ fn copies(
             vec![0; tris]
         },
         closed: base.closed,
-        ..Default::default()
     };
-    // Split all three slices at the same copy, even if normals are absent.
+    // Split all slices at the same copy, even if normals or tangents are absent.
     let write = |start: usize,
                  len: usize,
                  pos: &mut [[f32; 3]],
                  norm: &mut [[f32; 3]],
+                 tangent: &mut [[f32; 4]],
                  idx: &mut [[u32; 3]]| {
         for j in 0..len {
             let i = start + j;
@@ -211,26 +227,28 @@ fn copies(
                 (i * p) as u32,
                 &mut pos[j * p..(j + 1) * p],
                 &mut norm[j * n..(j + 1) * n],
+                &mut tangent[j * frames..(j + 1) * frames],
                 &mut idx[j * t..(j + 1) * t],
             );
         }
     };
     let block = (2048 / p.max(t).max(1)).clamp(1, 64);
     if count <= block || rayon::current_num_threads() == 1 {
-        write(0, count, &mut out.positions, &mut out.normals, &mut out.indices);
+        write(0, count, &mut out.positions, &mut out.normals, &mut out.tangents, &mut out.indices);
     } else {
-        let all = (0, count, &mut out.positions[..], &mut out.normals[..], &mut out.indices[..]);
-        rayon::iter::split(all, |(i, len, pos, norm, idx)| {
+        let all = (0, count, &mut out.positions[..], &mut out.normals[..], &mut out.tangents[..], &mut out.indices[..]);
+        rayon::iter::split(all, |(i, len, pos, norm, tangent, idx)| {
             if len <= block {
-                return ((i, len, pos, norm, idx), None);
+                return ((i, len, pos, norm, tangent, idx), None);
             }
             let k = len / 2;
             let (pa, pb) = pos.split_at_mut(k * p);
             let (na, nb) = norm.split_at_mut(k * n);
+            let (fa, fb) = tangent.split_at_mut(k * frames);
             let (ta, tb) = idx.split_at_mut(k * t);
-            ((i, k, pa, na, ta), Some((i + k, len - k, pb, nb, tb)))
+            ((i, k, pa, na, fa, ta), Some((i + k, len - k, pb, nb, fb, tb)))
         })
-        .for_each(|(i, len, pos, norm, idx)| write(i, len, pos, norm, idx));
+        .for_each(|(i, len, pos, norm, tangent, idx)| write(i, len, pos, norm, tangent, idx));
     }
     Ok(out)
 }

@@ -30,6 +30,15 @@ const START: u64 = 40;
 const RECORD: u64 = 48;
 const EXTENSION: &str = "rezepack";
 
+// Large sets keep the metadata and three content keys in albedo, normal,
+// ORM order. Small sets stay inline to avoid three extra reads per hit.
+const MAP_KEYS: &[u8; 8] = b"RZPNGS01";
+const SHARE_FROM: usize = 64 << 10;
+
+fn image_key(bytes: &[u8]) -> Key {
+    Sha256::new().chain_update(b"map-png").chain_update(bytes).finalize().into()
+}
+
 /// Size limits in bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -213,38 +222,82 @@ impl DiskCache {
     }
 
     fn write_record(&self, key: Key, bytes: &[u8], replace: bool) -> Kept {
-        let len = bytes.len() as u64;
-        if len > self.limits.entry {
+        self.write_records([(key, bytes)], replace)
+    }
+
+    // Fit the missing records as a group before writing any of them. A map
+    // description goes last, so an interrupted tail never publishes a new
+    // description before its images. Do the checksumming outside the lock.
+    fn write_records<const N: usize>(&self, records: [(Key, &[u8]); N], replace: bool) -> Kept {
+        if records.iter().any(|(_, bytes)| bytes.len() as u64 > self.limits.entry) {
             return Kept::TooLarge;
         }
-        let sum = check(bytes);
+        let sums = records.map(|(_, bytes)| check(bytes));
         let mut pack = self.lock();
-        if !replace && pack.at.contains_key(&key) {
-            return Kept::Yes;
+        let mut missing = [false; N];
+        let mut size = 0;
+        for (i, (key, bytes)) in records.iter().enumerate() {
+            if records[..i].iter().any(|(seen, _)| seen == key) { continue; }
+            if !replace && pack.at.get(key).is_some_and(|&(_, len, sum)| len == bytes.len() as u64 && sum == sums[i]) {
+                continue;
+            }
+            missing[i] = true;
+            size += RECORD + bytes.len() as u64;
         }
-        if START + pack.written + len + RECORD > self.limits.pack {
+        if START + pack.written + size > self.limits.pack {
             return Kept::No;
         }
-        let end = pack.end;
-        if pack.append(&key, sum, bytes).is_err() {
-            // leaves a clean end for the next record
-            let _ = pack.file.set_len(end);
-            return Kept::No;
+        let mut offset = pack.end;
+        for (i, (key, bytes)) in records.iter().enumerate() {
+            if !missing[i] { continue; }
+            if pack.append(key, sums[i], bytes).is_err() {
+                pack.end = offset;
+                let _ = pack.file.set_len(offset);
+                return Kept::No;
+            }
+            pack.end += RECORD + bytes.len() as u64;
         }
-        pack.at.insert(key, (end + RECORD, len, sum));
-        pack.used.insert(key);
-        pack.end = end + RECORD + len;
-        pack.written += len + RECORD;
+        for (i, (key, bytes)) in records.into_iter().enumerate() {
+            // Even a pre-existing image must survive the next squeeze.
+            pack.used.insert(key);
+            if missing[i] {
+                let len = bytes.len() as u64;
+                pack.at.insert(key, (offset + RECORD, len, sums[i]));
+                offset += RECORD + len;
+            }
+        }
+        pack.written += size;
         Kept::Yes
     }
 
     fn maps(&self, key: &Key) -> Option<GeneratedTextureMaps> {
-        let bytes = self.read(key)?;
-        let mut from = &bytes[..];
-        let mut maps: GeneratedTextureMaps = serde_json::from_slice(&bytes_of(&mut from)?).ok()?;
-        maps.albedo_png = bytes_of(&mut from)?;
-        maps.normal_png = bytes_of(&mut from)?;
-        maps.orm_png = bytes_of(&mut from)?;
+        let mut borrowed = false;
+        let mut read = |k: &Key| self.read_own(k).or_else(|| {
+            borrowed = true;
+            self.borrow(k)
+        });
+        let bytes = read(key)?;
+        let mut maps: GeneratedTextureMaps;
+        if let Some(mut from) = bytes.strip_prefix(MAP_KEYS) {
+            let mut next = || {
+                let (key, rest) = from.split_first_chunk::<32>()?;
+                from = rest;
+                read(key)
+            };
+            let (albedo, normal, orm) = (next()?, next()?, next()?);
+            maps = serde_json::from_slice(from).ok()?;
+            maps.albedo_png = albedo;
+            maps.normal_png = normal;
+            maps.orm_png = orm;
+        } else {
+            let mut from = &bytes[..];
+            maps = serde_json::from_slice(&bytes_of(&mut from)?).ok()?;
+            maps.albedo_png = bytes_of(&mut from)?;
+            maps.normal_png = bytes_of(&mut from)?;
+            maps.orm_png = bytes_of(&mut from)?;
+        }
+        // Keep a borrowed set only after every record passed its checksum.
+        if borrowed { self.keep_maps(*key, &maps); }
         Some(maps)
     }
 
@@ -258,7 +311,25 @@ impl DiskCache {
             stats: maps.stats.clone(),
         };
         let Ok(bare) = serde_json::to_vec(&bare) else { return Kept::No };
-        let mut out = Vec::new();
+        let len = 4 * 8 + bare.len() + maps.albedo_png.len() + maps.normal_png.len() + maps.orm_png.len();
+        // The entry budget still applies to a complete set, even if it
+        // happens to share all three images with a different recipe.
+        if len as u64 > self.limits.entry { return Kept::TooLarge; }
+        if len >= SHARE_FROM {
+            let planes = [&maps.albedo_png, &maps.normal_png, &maps.orm_png];
+            let [albedo, normal, orm] = planes.map(|png| image_key(png));
+            let mut record = Vec::with_capacity(MAP_KEYS.len() + 3 * 32 + bare.len());
+            record.extend_from_slice(MAP_KEYS);
+            for k in [albedo, normal, orm] { record.extend_from_slice(&k); }
+            record.extend_from_slice(&bare);
+            return self.write_records([
+                (albedo, &maps.albedo_png),
+                (normal, &maps.normal_png),
+                (orm, &maps.orm_png),
+                (key, &record),
+            ], false);
+        }
+        let mut out = Vec::with_capacity(len);
         for part in [&bare, &maps.albedo_png, &maps.normal_png, &maps.orm_png] {
             out.extend_from_slice(&(part.len() as u64).to_le_bytes());
             out.extend_from_slice(part);
@@ -803,6 +874,117 @@ mod picture_tests {
         let d = std::env::temp_dir().join(format!("reze-pictures-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn a_pigment_edit_keeps_one_copy_of_the_unchanged_images() {
+        let d = folder("pigment");
+        let n = 256 * 1024;
+        let mut red = maps(n);
+        red.normal_png = vec![2; n];
+        red.orm_png = vec![3; n];
+        let mut gold = red.clone();
+        gold.albedo_png[n - 1] = 4;
+        gold.content_hash = "gold".into();
+        // Space for the four distinct images and their metadata, not six images.
+        let limits = Limits { entry: 4 * n as u64, pack: 4 * n as u64 + 4096, folder: 8 << 20 };
+        let open = |script: &str| DiskCache::open(&d, script.as_ref(), limits).unwrap();
+        let c = open("shelf.rz");
+        assert_eq!(c.keep_maps([1; 32], &red), Kept::Yes);
+        assert_eq!(c.keep_maps([2; 32], &gold), Kept::Yes);
+        assert_eq!(c.lock().at.len(), 6); // four images and two descriptions
+        c.close();
+        assert!(c.lock().file.metadata().unwrap().len() <= limits.pack);
+        drop(c);
+        for name in ["shelf.rz", "copy.rz"] {
+            let cache = open(name);
+            assert_eq!(cache.maps(&[1; 32]), Some(red.clone()));
+            assert_eq!(cache.maps(&[2; 32]), Some(gold.clone()));
+            cache.close();
+            assert!(cache.lock().file.metadata().unwrap().len() <= limits.pack);
+        }
+        // A copied script now has a complete set, even without the source pack.
+        let source = open("shelf.rz").path;
+        fs::remove_file(source).unwrap();
+        let copy = open("copy.rz");
+        assert_eq!(copy.maps(&[2; 32]), Some(gold));
+        assert_eq!(copy.maps(&[1; 32]), Some(red));
+        drop(copy);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn damaged_shared_image_is_a_miss_until_repaired() {
+        let d = folder("plane-repair");
+        let open = || DiskCache::open(&d, "a.rz".as_ref(), Limits::default()).unwrap();
+        let c = open();
+        let a = maps(SHARE_FROM);
+        let mut b = a.clone();
+        b.albedo_png[0] += 1;
+        let unrelated = maps(100);
+        assert_eq!(c.keep_maps([1; 32], &a), Kept::Yes);
+        assert_eq!(c.keep_maps([2; 32], &b), Kept::Yes);
+        assert_eq!(c.keep_maps([3; 32], &unrelated), Kept::Yes);
+        {
+            let mut p = c.lock();
+            let (at, ..) = p.at[&image_key(&a.normal_png)];
+            p.file.seek(SeekFrom::Start(at)).unwrap();
+            p.file.write_all(&[255]).unwrap();
+        }
+        drop(c);
+        let c = open();
+        assert!(c.maps(&[1; 32]).is_none());
+        assert!(c.maps(&[2; 32]).is_none());
+        assert_eq!(c.maps(&[3; 32]), Some(unrelated));
+        assert_eq!(c.keep_maps([1; 32], &a), Kept::Yes);
+        drop(c);
+        let c = open();
+        assert_eq!(c.maps(&[1; 32]), Some(a));
+        assert_eq!(c.maps(&[2; 32]), Some(b));
+        drop(c);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn shared_images_respect_both_limits_and_survive_compaction() {
+        let d = folder("plane-limits");
+        let n = SHARE_FROM;
+        let mut a = maps(n);
+        a.orm_png = a.normal_png.clone();
+        let open = |entry, pack| DiskCache::open(&d, "a.rz".as_ref(), Limits {
+            entry, pack, folder: 1 << 20,
+        }).unwrap();
+        let cap = n as u64 + 4096;
+        for (entry, pack, why) in [(n as u64, cap, Kept::TooLarge), (cap, n as u64, Kept::No)] {
+            let c = open(entry, pack);
+            assert_eq!(c.keep_maps([1; 32], &a), why);
+            assert_eq!(c.lock().file.metadata().unwrap().len(), START);
+        }
+        let c = open(cap, cap);
+        assert_eq!(c.keep_maps([1; 32], &a), Kept::Yes);
+        assert_eq!(c.lock().at.len(), 3); // two distinct images
+        drop(c);
+        let mut b = a.clone();
+        b.albedo_png[n - 1] = 9;
+        let c = open(cap, cap);
+        // The unchanged image needs to survive even if the old set was never read.
+        assert_eq!(c.keep_maps([2; 32], &b), Kept::Yes);
+        assert!(c.lock().end > cap);
+        c.close();
+        drop(c);
+        let c = open(cap, cap);
+        assert!(c.lock().end <= cap);
+        assert!(c.maps(&[1; 32]).is_none());
+        assert_eq!(c.maps(&[2; 32]), Some(b));
+        let end = c.lock().end;
+        c.lock().file.set_len(end - 1).unwrap();
+        drop(c);
+        let c = open(cap, cap);
+        assert!(c.maps(&[2; 32]).is_none());
+        assert_eq!(c.keep_maps([1; 32], &a), Kept::Yes);
+        assert_eq!(c.maps(&[1; 32]), Some(a));
+        drop(c);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

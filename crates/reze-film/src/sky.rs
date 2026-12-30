@@ -138,16 +138,31 @@ fn speck(x: i32, y: i32, z: i32) -> f32 {
 }
 /// Smooth noise in space, 0 to 1.
 fn puff(p: Vec3) -> f32 {
+    #[cfg(test)] tests::PUFFS.with(|n| n.set(n.get() + 1));
     let i = p.floor(); let f = p - i; let f = f * f * (Vec3::splat(3.0) - 2.0 * f);
     let (x, y, z) = (i.x as i32, i.y as i32, i.z as i32);
     let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let row = |y, z| mix(speck(x, y, z), speck(x + 1, y, z), f.x);
-    mix(mix(row(y, z), row(y + 1, z), f.y), mix(row(y, z + 1), row(y + 1, z + 1), f.y), f.z)
+    let z0 = if f.y == 0.0 { row(y, z) } else { mix(row(y, z), row(y + 1, z), f.y) };
+    if f.z == 0.0 { return z0; }
+    let z1 = if f.y == 0.0 { row(y, z + 1) } else { mix(row(y, z + 1), row(y + 1, z + 1), f.y) };
+    mix(z0, z1, f.z)
 }
 fn puffs(p: Vec3, layers: i32) -> f32 {
     let (mut q, mut k, mut sum, mut all) = (p, 0.5, 0.0, 0.0);
     for _ in 0..layers { sum += puff(q) * k; all += k; q = q * 2.03 + Vec3::splat(11.7); k *= 0.5; }
     sum / all
+}
+/// `puffs(p, layers)`, or nothing as soon as it is sure to stay under `need`: the layers left can add no more than their weight.
+/// The margin is far above what rounding can move, so a value that counts is never lost.
+fn puffs_above(p: Vec3, layers: i32, need: f32) -> Option<f32> {
+    let total = 1.0 - 0.5f32.powi(layers);
+    let (mut q, mut k, mut sum, mut all) = (p, 0.5, 0.0, 0.0);
+    for _ in 0..layers {
+        sum += puff(q) * k; all += k; q = q * 2.03 + Vec3::splat(11.7); k *= 0.5;
+        if sum + (total - all) < need * total - 1e-5 { return None; }
+    }
+    Some(sum / all)
 }
 /// Fair-weather clouds between 1.3 and 2.7 km up (all in km). `much`: 0 none, 1 closed.
 fn cloud(p: Vec3, much: f32, layers: i32) -> f32 {
@@ -155,8 +170,164 @@ fn cloud(p: Vec3, much: f32, layers: i32) -> f32 {
     if !(0.0..=1.0).contains(&up) { return 0.0; }
     // Flat below, round above.
     let shape = (up * 9.0).min(1.0) * (1.0 - up).powf(0.7);
-    let wide = puffs(Vec3::new(p.x, 0.0, p.z) * 0.36, 2) * 0.45 + puffs(p * 1.25, layers) * 0.55;
+    // What the fine part has to reach before there is any cloud. Only for leaving early; the value itself is worked out as ever.
+    let broad = puffs(Vec3::new(p.x, 0.0, p.z) * 0.36, 2) * 0.45;
+    let need = (0.71 - 0.42 * much + (1.0 - shape) * 0.16 - broad) / 0.55;
+    if need > 1.0 + 1e-5 { return 0.0; }
+    let Some(fine) = puffs_above(p * 1.25, layers, need) else { return 0.0 };
+    let wide = broad + fine * 0.55;
     ((wide - (0.71 - 0.42 * much) - (1.0 - shape) * 0.16) * 6.0).clamp(0.0, 1.0)
+}
+/// The clouds along a ray, eight points at a time. The same steps in the same order as `cloud` and `puff` above, so the same bits.
+#[cfg(target_arch = "x86_64")]
+mod wide {
+    use std::arch::x86_64::*;
+    use super::*;
+
+    #[inline] #[target_feature(enable = "avx2")]
+    fn all(v: f32) -> __m256 { _mm256_set1_ps(v) }
+    #[inline] #[target_feature(enable = "avx2")]
+    fn mix(a: __m256, b: __m256, t: __m256) -> __m256 { _mm256_add_ps(a, _mm256_mul_ps(_mm256_sub_ps(b, a), t)) }
+    #[inline] #[target_feature(enable = "avx2")]
+    fn list(v: __m256) -> [f32; 8] { unsafe { std::mem::transmute(v) } }
+    #[inline] #[target_feature(enable = "avx2")]
+    fn load(v: &[f32; 8]) -> __m256 { unsafe { _mm256_loadu_ps(v.as_ptr()) } }
+
+    /// `speck`, 2^32 times as large. Both halves of the number are exact floats, so their sum is rounded once, as the plain conversion is.
+    #[inline] #[target_feature(enable = "avx2")]
+    fn speck(h: __m256i) -> __m256 {
+        let h = _mm256_mullo_epi32(_mm256_xor_si256(h, _mm256_srli_epi32::<15>(h)), _mm256_set1_epi32(0x2c1b_3c6d));
+        let h = _mm256_mullo_epi32(_mm256_xor_si256(h, _mm256_srli_epi32::<12>(h)), _mm256_set1_epi32(0x297a_2d39));
+        let h = _mm256_xor_si256(h, _mm256_srli_epi32::<15>(h));
+        let high = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srli_epi32::<16>(h)), all(65536.0));
+        _mm256_add_ps(high, _mm256_cvtepi32_ps(_mm256_and_si256(h, _mm256_set1_epi32(0xffff))))
+    }
+
+    /// `puff` of eight points. `level`: their y is 0, where the upper corners have no part.
+    #[inline] #[target_feature(enable = "avx2")]
+    fn puff(p: [__m256; 3], level: bool) -> __m256 {
+        #[cfg(test)] super::tests::PUFFS.with(|n| n.set(n.get() + 1));
+        const BY: [i32; 3] = [0x8da6_b343u32 as i32, 0xd816_3841u32 as i32, 0xcb1a_b31fu32 as i32];
+        let (mut f, mut h) = ([all(0.0); 3], [[_mm256_setzero_si256(); 2]; 3]);
+        for k in 0..3 {
+            let i = _mm256_floor_ps(p[k]);
+            let t = _mm256_sub_ps(p[k], i);
+            f[k] = _mm256_mul_ps(_mm256_mul_ps(t, t), _mm256_sub_ps(all(3.0), _mm256_mul_ps(all(2.0), t)));
+            let low = _mm256_mullo_epi32(_mm256_cvttps_epi32(i), _mm256_set1_epi32(BY[k]));
+            h[k] = [low, _mm256_add_epi32(low, _mm256_set1_epi32(BY[k]))];
+        }
+        let mut side = [all(0.0); 2];
+        for z in 0..2 {
+            let mut row = [all(0.0); 2];
+            for y in 0..if level { 1 } else { 2 } {
+                let yz = _mm256_xor_si256(h[1][y], h[2][z]);
+                row[y] = mix(speck(_mm256_xor_si256(h[0][0], yz)), speck(_mm256_xor_si256(h[0][1], yz)), f[0]);
+            }
+            side[z] = if level { row[0] } else { mix(row[0], row[1], f[1]) };
+        }
+        // A power of two: moves no bit of the number.
+        _mm256_mul_ps(mix(side[0], side[1], f[2]), all(1.0 / u32::MAX as f32))
+    }
+
+    #[inline] #[target_feature(enable = "avx2")]
+    fn next(q: [__m256; 3]) -> [__m256; 3] {
+        let f = |v: __m256| -> __m256 { _mm256_add_ps(_mm256_mul_ps(v, all(2.03)), all(11.7)) };
+        [f(q[0]), f(q[1]), f(q[2])]
+    }
+
+    /// `cloud` at the eight points that are `live`.
+    #[target_feature(enable = "avx2")]
+    fn cloud(p: [__m256; 3], live: __m256, much: f32, layers: [i32; 8]) -> [f32; 8] {
+        let zero = [0f32; 8];
+        let up = _mm256_div_ps(_mm256_sub_ps(p[1], all(1.3)), all(1.4));
+        let mut live = _mm256_and_ps(live, _mm256_and_ps(_mm256_cmp_ps::<_CMP_GE_OQ>(up, all(0.0)), _mm256_cmp_ps::<_CMP_LE_OQ>(up, all(1.0))));
+        // At most this much shape: the curve x^0.7 lies under each of its tangents. Only to see early that there is no cloud.
+        let over = _mm256_sub_ps(all(1.0), up);
+        let mut most = all(1.0);
+        for (slope, from) in [(0.763_1, 0.245_3), (1.004_6, 0.129_2), (1.554_7, 0.046_7)] { most = _mm256_min_ps(most, _mm256_add_ps(_mm256_mul_ps(over, all(slope)), all(from))); }
+        let most = _mm256_mul_ps(_mm256_min_ps(_mm256_mul_ps(up, all(9.0)), all(1.0)), most);
+        let base = 0.71 - 0.42 * much;
+        let need = _mm256_add_ps(all(base - 1e-4), _mm256_mul_ps(_mm256_sub_ps(all(1.0), most), all(0.16)));
+
+        let whole = layers.map(|n| 1.0 - 0.5f32.powi(n));
+        let deepest = layers.iter().copied().max().unwrap_or(0);
+        let count = unsafe { _mm256_loadu_si256(layers.as_ptr().cast()) };
+        let (part, mut left) = (_mm256_div_ps(all(0.55), load(&whole)), load(&whole));
+        let (mut broad, mut fine) = (all(0.0), all(0.0));
+        let mut broad_left = 0.75;
+        let mut b = [_mm256_mul_ps(p[0], all(0.36)), all(0.0), _mm256_mul_ps(p[2], all(0.36))];
+        let mut q = [_mm256_mul_ps(p[0], all(1.25)), _mm256_mul_ps(p[1], all(1.25)), _mm256_mul_ps(p[2], all(1.25))];
+        let mut k = 0.5;
+        for layer in 0..deepest {
+            if layer < 2 {
+                broad = _mm256_add_ps(broad, _mm256_mul_ps(puff(b, layer == 0), all(k)));
+                broad_left -= k;
+                b = next(b);
+            }
+            for step in 0..2 {
+                // Once with what the broad part tells, once with the fine layer added.
+                if step == 1 {
+                    let on = _mm256_castsi256_ps(_mm256_cmpgt_epi32(count, _mm256_set1_epi32(layer)));
+                    fine = _mm256_add_ps(fine, _mm256_and_ps(on, _mm256_mul_ps(puff(q, false), all(k))));
+                    left = _mm256_sub_ps(left, _mm256_and_ps(on, all(k)));
+                    q = next(q);
+                }
+                let best = _mm256_add_ps(_mm256_mul_ps(_mm256_add_ps(broad, all(broad_left)), all(0.6)), _mm256_mul_ps(_mm256_add_ps(fine, left), part));
+                live = _mm256_and_ps(live, _mm256_cmp_ps::<_CMP_GE_OQ>(best, need));
+                if _mm256_movemask_ps(live) == 0 { return zero; }
+            }
+            k *= 0.5;
+        }
+        let wide = _mm256_add_ps(_mm256_mul_ps(_mm256_div_ps(broad, all(0.75)), all(0.45)), _mm256_mul_ps(_mm256_div_ps(fine, load(&whole)), all(0.55)));
+        let (wide, up, here) = (list(wide), list(up), _mm256_movemask_ps(live));
+        std::array::from_fn(|i| {
+            if here >> i & 1 == 0 { return 0.0; }
+            let shape = (up[i] * 9.0).min(1.0) * (1.0 - up[i]).powf(0.7);
+            ((wide[i] - base - (1.0 - shape) * 0.16) * 6.0).clamp(0.0, 1.0)
+        })
+    }
+
+    /// Cloud at the steps `i` to `i + 8` of a ray, and how much of it lies toward the sun of each step that has any.
+    #[target_feature(enable = "avx2")]
+    pub fn eight(d: Vec3, to: Vec3, (from, till, step): (f32, f32, f32), i: i32, n: i32, much: f32, steps: &[f32; 5]) -> ([f32; 8], [f32; 8]) {
+        let t: [f32; 8] = std::array::from_fn(|k| from + ((i + k as i32) as f32 + 0.5) * step);
+        let y = t.map(|t| 1.3 + 1.4 * (t - from) / (till - from));
+        let p = [load(&t.map(|t| d.x * t)), load(&y), load(&t.map(|t| d.z * t))];
+        let live = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(n - i), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
+        let own = cloud(p, live, much, t.map(layers));
+        let mut deep = [0f32; 8];
+        if own.iter().all(|k| *k <= 0.0) { return (own, deep); }
+        // Five points toward the sun for each step with cloud, in lots of eight.
+        let (mut at, mut whose, mut many) = ([[0f32; 8]; 3], [(0usize, 0f32); 8], 0);
+        for k in 0..8 {
+            if own[k] <= 0.0 { continue; }
+            let p = Vec3::new(d.x * t[k], y[k], d.z * t[k]);
+            for s in steps {
+                let q = p + to * *s * 1.4;
+                (at[0][many], at[1][many], at[2][many], whose[many]) = (q.x, q.y, q.z, (k, *s));
+                many += 1;
+                if many == 8 { toward(&at, &whose, many, much, &mut deep); many = 0; }
+            }
+        }
+        if many > 0 { toward(&at, &whose, many, much, &mut deep); }
+        (own, deep)
+    }
+
+    #[inline] #[target_feature(enable = "avx2")]
+    fn toward(at: &[[f32; 8]; 3], whose: &[(usize, f32); 8], many: usize, much: f32, deep: &mut [f32; 8]) {
+        let live = _mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_set1_epi32(many as i32), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7)));
+        let found = cloud([load(&at[0]), load(&at[1]), load(&at[2])], live, much, [3; 8]);
+        for (c, (k, s)) in found.iter().zip(whose).take(many) { deep[*k] += c * s; }
+    }
+}
+/// How fine the clouds are drawn this far away. The logarithm only where it decides.
+fn layers(t: f32) -> i32 {
+    for (n, far) in [(5, 4.924_578), (4, 9.849_155), (3, 19.698_31)] {
+        if (t - far).abs() < far * 1e-4 { break; }
+        if t < far { return n; }
+        if n == 3 { return 2; }
+    }
+    (6.3 - (t * 0.5).log2()).clamp(2.0, 5.0) as i32
 }
 /// Light of the clouds along a direction, and what they let through. `sky` is the light behind them there.
 fn clouds(d: Vec3, to: Vec3, sun: Vec3, over: Vec3, behind: Vec3, much: f32) -> (Vec3, f32) {
@@ -167,17 +338,29 @@ fn clouds(d: Vec3, to: Vec3, sun: Vec3, over: Vec3, behind: Vec3, much: f32) -> 
     let n = ((till - from) * 14.0).clamp(36.0, 150.0) as i32; let step = (till - from) / n as f32;
     let c = d.dot(to);
     let lobe = |g: f32| (1.0 - g * g) / (4.0 * PI * (1.0 + g * g - 2.0 * g * c).powf(1.5));
+    let mut lobes = None;
+    let steps: [f32; 5] = std::array::from_fn(|j| 0.06 * 1.8f32.powi(j as i32));
     let (mut light, mut left) = (Vec3::ZERO, 1f32);
+    #[cfg(target_arch = "x86_64")]
+    let fast = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let fast = false;
+    let mut ahead = ([0f32; 8], [0f32; 8]);
     for i in 0..n {
+        // SAFETY: only where the processor has AVX2.
+        #[cfg(target_arch = "x86_64")]
+        if fast && i % 8 == 0 { ahead = unsafe { wide::eight(d, to, (from, till, step), i, n, much, &steps) }; }
+        let at = i as usize % 8;
+        if fast && ahead.0[at] <= 0.0 { continue; }
         let t = from + (i as f32 + 0.5) * step;
         let p = Vec3::new(d.x * t, 1.3 + 1.4 * (t - from) / (till - from), d.z * t);
-        let k = cloud(p, much, (6.3 - (t * 0.5).log2()).clamp(2.0, 5.0) as i32);
+        let k = if fast { ahead.0[at] } else { cloud(p, much, layers(t)) };
         if k <= 0.0 { continue; }
-        let mut deep = 0.0;
-        for j in 0..5 { let s = 0.06 * 1.8f32.powi(j); deep += cloud(p + to * s * 1.4, much, 3) * s; }
+        let deep = if fast { ahead.1[at] } else { steps.iter().fold(0.0, |deep, s| deep + cloud(p + to * *s * 1.4, much, 3) * s) };
+        let lobes = *lobes.get_or_insert_with(|| [lobe(0.75), lobe(0.4), lobe(0.1)]);
         // Light that has been scattered many times goes deeper and more evenly: a few ever softer copies.
         let mut lit = 0.0;
-        for (a, b, g) in [(1.0, 1.0, 0.75), (0.5, 0.35, 0.4), (0.3, 0.1, 0.1)] { lit += a * (-deep * 22.0 * b).exp() * lobe(g); }
+        for ((a, b), l) in [(1.0, 1.0), (0.5, 0.35), (0.3, 0.1)].into_iter().zip(lobes) { lit += a * (-deep * 22.0 * b).exp() * l; }
         let up = (p.y - 1.3) / 1.4;
         let own = sun * lit * 2.1 + over / PI * (0.32 + 0.5 * up);
         let thin = (-k * 22.0 * step.min(0.25)).exp();
@@ -194,7 +377,15 @@ fn hills(az: f32) -> f32 {
     0.004 + 0.030 * (round(2.2, 3.0) - 0.36).max(0.0) * 2.0 + 0.0035 * round(90.0, 8.0)
 }
 
+/// The sun itself, as it comes through the air.
+fn sun_at(sun: (f32, f32), haze: f32) -> Option<Sun> {
+    let dir = direction(sun.0, sun.1);
+    let light = Air { haze, many: Vec::new() }.reach(EARTH + 0.2, dir.y) * SUNLIGHT;
+    (lum(light) > 1e-6).then_some(Sun { dir, half: 0.00465, light })
+}
+
 fn clear(sun: (f32, f32), haze: f32, much: f32) -> Sky {
+    #[cfg(test)] tests::MADE.with(|n| n.set(n.get() + 1));
     let (w, h) = if much > 0.0 { (4096, 2048) } else { (2048, 1024) };
     let to = direction(sun.0, sun.1);
     let air = Air::new(haze);
@@ -208,6 +399,7 @@ fn clear(sun: (f32, f32), haze: f32, much: f32) -> Sky {
         let side = Vec3::new(-flat.z, 0.0, flat.x);
         air.along(r, (flat * a.cos() + side * a.sin()) * e.cos() + Vec3::Y * e.sin().max(1e-4), to, 40, false).0 * SUNLIGHT
     }).collect();
+    let own = sun_at(sun, haze);
     let light = air.reach(r, to.y) * SUNLIGHT;
     // The sky as seen from below, roughly even: its middle height stands for all of it.
     let over = (0..tw).map(|i| table[th / 2 * tw + i]).sum::<Vec3>() / tw as f32 * PI;
@@ -218,19 +410,31 @@ fn clear(sun: (f32, f32), haze: f32, much: f32) -> Sky {
         let (i, j) = (x as usize, y as usize);
         let bare = table[j * tw + i].lerp(table[j * tw + i + 1], x.fract()).lerp(table[(j + 1) * tw + i].lerp(table[(j + 1) * tw + i + 1], x.fract()), y.fract());
         if much <= 0.0 { return bare; }
-        let high = hills(d.z.atan2(d.x)); let land = ((high - d.y) / 0.0016 + 0.5).clamp(0.0, 1.0);
+        // No hill comes near 0.06.
+        let high = if d.y > 0.06 { 0.0 } else { hills(d.z.atan2(d.x)) }; let land = ((high - d.y) / 0.0016 + 0.5).clamp(0.0, 1.0);
         let ground = bare.lerp((over + light * to.y.max(0.1)) * Vec3::new(0.055, 0.065, 0.045) / PI, 0.55);
         if land >= 1.0 { return ground; }
         let (own, left) = clouds(d, to, light, over, bare, much);
         (own + bare * left).lerp(ground, land)
     });
-    Sky { w, h, px, sun: (lum(light) > 1e-6).then_some(Sun { dir: to, half: 0.00465, light }), up: Vec3::ZERO, notes: Vec::new() }
+    Sky { w, h, px, sun: own, up: Vec3::ZERO, notes: Vec::new() }
 }
+
+/// What a kept sky was made from: the numbers, and the text of the formulas themselves, so that a new build finds the old skies but a
+/// changed formula never does.
+fn sky_key(sun: (f32, f32), haze: f32, much: f32, made_by: &[&str]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in made_by { h.update((part.len() as u64).to_le_bytes()); h.update(part); }
+    for v in [sun.0, sun.1, haze, much] { h.update(v.to_bits().to_le_bytes()); }
+    h.finalize().into()
+}
+const MADE_BY: &[&str] = &[include_str!("sky.rs"), include_str!("kept.rs"), env!("CARGO_PKG_VERSION")];
 
 /// A sky with clouds takes seconds on a slow or busy processor and is mostly the same one, so it is kept in `folder`.
 fn clear_kept(sun: (f32, f32), haze: f32, much: f32, folder: Option<&Path>) -> Sky {
     let Some(folder) = folder.filter(|_| much > 0.0) else { return clear(sun, haze, much) };
-    let key = crate::kept::key("sky", &format!("{:?}", [sun.0, sun.1, haze, much].map(f32::to_bits)), "");
+    let key = sky_key(sun, haze, much, MADE_BY);
     let (mut kept, had) = crate::kept::Kept::open_as(folder, "sky", key, "rezesky", 4);
     let (w, h) = (4096usize, 2048usize);
     let half = w * h / 2;
@@ -295,13 +499,78 @@ fn picture(file: &Path, turn: f32) -> Res<Sky> {
     Ok(Sky { w, h, px, sun: None, up: Vec3::ZERO, notes: Vec::new() })
 }
 
+/// Where the sun stands if nobody says: 55 degrees left of the usual camera.
+const USUAL: (f32, f32) = (-20.0, 32.0);
+/// Its haze and clouds.
+const USUAL_AIR: (f32, f32) = (1.0, 0.35);
+/// That sky, so that nobody's first picture waits for it: half floats, each guessed from its neighbors, what the guess misses packed as a
+/// gray picture. After a change of the formulas make it again: `cargo test -p reze-film --lib -- --ignored make_the_usual_sky`.
+const SHIPPED: &[u8] = include_bytes!("sky-usual.png");
+const WIDE: usize = 4096;
+/// The upper half; below the horizon there is nothing yet.
+const HIGH: usize = 1024;
+
+/// The usual sky as `file` has it, or made if that cannot be read. Both in half floats, so that both are the same sky.
+fn usual(file: &[u8], keep: Option<&Path>) -> Sky { shipped(file).unwrap_or_else(|| in_halves(clear_kept(USUAL, USUAL_AIR.0, USUAL_AIR.1, keep))) }
+
+fn to_half(v: f32) -> u16 {
+    let v = v.clamp(0.0, 65000.0);
+    if v < 6.2e-5 { (v * 16_777_216.0 + 0.5) as u16 } else { ((v.to_bits() + 0x1000 >> 13) - (112 << 10)) as u16 }
+}
+fn from_half(h: u16) -> f32 { if h < 1024 { h as f32 / 16_777_216.0 } else { f32::from_bits((h as u32 + (112 << 10)) << 13) } }
+
+fn in_halves(mut s: Sky) -> Sky { s.px.par_iter_mut().for_each(|p| *p = p.map(|v| from_half(to_half(v)))); s }
+
+/// What stands at `x` if left, above and the corner between them go on evenly.
+fn guess(row: &[i32], above: &[i32], x: usize) -> i32 {
+    if x == 0 { return above[0]; }
+    let (a, b, c) = (row[x - 1], above[x], above[x - 1]);
+    if c >= a.max(b) { a.min(b) } else if c <= a.min(b) { a.max(b) } else { a + b - c }
+}
+
+/// Six gray pictures under each other: low and high bytes of green, of red less green and of blue less green.
+fn shipped(file: &[u8]) -> Option<Sky> {
+    let mut r = png::Decoder::new(std::io::Cursor::new(file)).read_info().ok()?;
+    let i = r.info();
+    if (i.width as usize, i.height as usize, i.color_type, i.bit_depth) != (WIDE, HIGH * 6, png::ColorType::Grayscale, png::BitDepth::Eight) { return None; }
+    let n = WIDE * HIGH;
+    let mut b = vec![0u8; n * 6];
+    r.next_frame(&mut b).ok()?;
+    r.finish().ok()?;
+    let mut px = vec![Vec3::ZERO; n * 2];
+    let mut above = [(); 3].map(|_| vec![0i32; WIDE]);
+    let mut row = above.clone();
+    for y in 0..HIGH {
+        for (c, (row, above)) in row.iter_mut().zip(&above).enumerate() {
+            for x in 0..WIDE {
+                let at = y * WIDE + x;
+                let v = b[c * 2 * n + at] as i32 | (b[(c * 2 + 1) * n + at] as i32) << 8;
+                row[x] = guess(row, above, x) + ((v >> 1) ^ -(v & 1));
+            }
+        }
+        for (x, p) in px[y * WIDE..][..WIDE].iter_mut().enumerate() {
+            let g = row[0][x];
+            let all = [row[1][x] + g, g, row[2][x] + g];
+            if all.iter().any(|v| !(0..0x7c00).contains(v)) { return None; }
+            *p = Vec3::from(all.map(|v| from_half(v as u16)));
+        }
+        std::mem::swap(&mut row, &mut above);
+    }
+    Some(Sky { w: WIDE, h: HIGH * 2, px, sun: sun_at(USUAL, USUAL_AIR.0), up: Vec3::ZERO, notes: Vec::new() })
+}
+
+
 pub struct Wish { pub from: From, pub sun: Option<(f32, f32)>, pub haze: f32, /** 0 none to 1 closed */ pub clouds: f32, /** degrees a light picture is turned */ pub turn: f32, /** stops brighter than metered */ pub stops: f32, /** where the camera stands, for the studio */ pub az: f32, /** keep a light picture's own brightness */ pub raw: bool }
 
 impl Sky {
     /// `keep`: the folder where skies made once are kept.
     pub fn new(w: &Wish, keep: Option<&Path>) -> Res<Sky> {
         let mut s = match &w.from {
-            From::Sky => clear_kept(w.sun.unwrap_or((w.az - 55.0, 32.0)), w.haze, w.clouds, keep),
+            From::Sky => match w.sun {
+                Some(sun) => clear_kept(sun, w.haze, w.clouds, keep),
+                // No wish: always the same sky, turned with the camera, so that another angle does not wait for another sky.
+                None => if (w.haze, w.clouds) == USUAL_AIR { usual(SHIPPED, keep) } else { clear_kept(USUAL, w.haze, w.clouds, keep) }.turned(w.az - 55.0 - USUAL.0),
+            },
             From::Studio => studio(w.az),
             From::File(f) => picture(f, w.turn)?,
         };
@@ -314,17 +583,35 @@ impl Sky {
             let c = all(&s);
             let gain = Vec3::splat(lum(c)) / c.max(Vec3::splat(1e-9));
             let gain = Vec3::new(gain.x.powf(0.55), gain.y.powf(0.55), gain.z.powf(0.55));
-            s.multiply(gain);
-        }
-        let k = if w.raw { 1.0 } else { PI / lum(all(&s)).max(1e-9) } * w.stops.exp2();
-        s.multiply(Vec3::splat(k));
-        if w.from == From::Sky {
+            s.up *= gain;
+            if let Some(sun) = &mut s.sun { sun.light *= gain; }
+            let k = if w.raw { 1.0 } else { PI / lum(all(&s)).max(1e-9) } * w.stops.exp2();
+            let half = s.w * s.h / 2;
+            s.px[..half].par_iter_mut().for_each(|p| *p = (*p * gain) * k);
+            s.up *= k;
+            if let Some(sun) = &mut s.sun { sun.light *= k; }
             // Below the horizon: ground of a fifth gray under that light, for what no floor covers.
             let low = (s.up + s.sun.map_or(Vec3::ZERO, |x| x.light * x.dir.y.max(0.0))) * 0.2 / PI;
-            let half = s.w * s.h / 2;
             s.px[half..].fill(low);
+        } else {
+            let k = if w.raw { 1.0 } else { PI / lum(all(&s)).max(1e-9) } * w.stops.exp2();
+            s.multiply(Vec3::splat(k));
         }
         Ok(s)
+    }
+
+    /// The sky and its sun `by` degrees further round, to the nearest whole column: both by the same angle, and no point worked out anew.
+    fn turned(mut self, by: f32) -> Sky {
+        let (w, half) = (self.w, self.w * self.h / 2);
+        let columns = ((by / 360.0).rem_euclid(1.0) * w as f32).round() as usize % w;
+        if columns == 0 { return self; }
+        // `at` counts the other way round than `direction`.
+        self.px[..half].par_chunks_exact_mut(w).for_each(|row| row.rotate_left(columns));
+        if let Some(sun) = &mut self.sun {
+            let (s, c) = (columns as f32 / w as f32 * TAU).sin_cos();
+            sun.dir = Vec3::new(sun.dir.x * c + sun.dir.z * s, sun.dir.y, sun.dir.z * c - sun.dir.x * s);
+        }
+        self
     }
 
     fn multiply(&mut self, k: Vec3) {
@@ -336,7 +623,8 @@ impl Sky {
     fn row(&self, y: usize) -> f32 { TAU / self.w as f32 * ((y as f32 / self.h as f32 * PI).cos() - ((y + 1) as f32 / self.h as f32 * PI).cos()) }
 
     fn light_up(&self) -> Vec3 {
-        (0..self.h / 2).into_par_iter().map(|y| self.px[y * self.w..(y + 1) * self.w].iter().copied().sum::<Vec3>() * self.row(y) * ((y as f32 + 0.5) / self.h as f32 * PI).cos()).reduce(|| Vec3::ZERO, |a, b| a + b)
+        // Row by row, added in their order: the same sky gives the same light, however the threads share the rows.
+        (0..self.h / 2).into_par_iter().map(|y| self.px[y * self.w..(y + 1) * self.w].iter().copied().sum::<Vec3>() * self.row(y) * ((y as f32 + 0.5) / self.h as f32 * PI).cos()).collect::<Vec<_>>().into_iter().sum()
     }
 
     /// A sun in a light picture is a few points thousands of times brighter than the rest. Out of the picture and made a lamp,
@@ -402,6 +690,54 @@ impl Sky {
 mod tests {
     use super::*;
 
+    // How often the noise was worked out on this thread: the whole price of a new sky.
+    thread_local! { pub(super) static PUFFS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+    #[test]
+    fn a_new_sky_works_out_little_noise() {
+        #[cfg(target_arch = "x86_64")]
+        if !is_x86_feature_detected!("avx2") { return; }
+        let to = direction(20.0, 32.0);
+        PUFFS.with(|n| n.set(0));
+        let (across, down) = (64, 32);
+        for y in 0..down { for x in 0..across { clouds(at(x as f32 + 0.5, y as f32 + 0.5, across, down * 2), to, Vec3::ONE, Vec3::ONE, Vec3::ONE, 0.35); } }
+        let each = PUFFS.with(|n| n.get()) as f32 / (across * down) as f32;
+        assert!(each < 100.0, "{each} times for each direction");
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn eight_points_at_once_are_the_same_clouds() {
+        if !is_x86_feature_detected!("avx2") { return; }
+        let steps: [f32; 5] = std::array::from_fn(|j| 0.06 * 1.8f32.powi(j as i32));
+        let mut some = 0;
+        // All the way round, so on both sides of zero, and from near the horizon to overhead.
+        for turn in 0..48 { for up in [0.016, 0.03, 0.08, 0.2, 0.45, 0.8, 0.999] { for (much, high) in [(0.1, 32.0), (0.35, 4.0), (0.9, 71.0)] {
+            let d = direction(turn as f32 * 7.5 + 0.3, f32::asin(up).to_degrees());
+            let to = direction(-110.0, high);
+            let (from, till) = (1.3 / (d.y + 0.035), 2.7 / (d.y + 0.035));
+            let n = 45; let step = (till - from) / n as f32;
+            for i in (0..n).step_by(8) {
+                let (own, deep) = unsafe { wide::eight(d, to, (from, till, step), i, n, much, &steps) };
+                for k in 0..8 {
+                    if i + k >= n { assert_eq!(own[k as usize], 0.0); continue; }
+                    let t = from + ((i + k) as f32 + 0.5) * step;
+                    let p = Vec3::new(d.x * t, 1.3 + 1.4 * (t - from) / (till - from), d.z * t);
+                    let one = cloud(p, much, layers(t));
+                    let toward = if one > 0.0 { steps.iter().fold(0.0, |deep, s| deep + cloud(p + to * *s * 1.4, much, 3) * s) } else { 0.0 };
+                    assert_eq!((own[k as usize].to_bits(), deep[k as usize].to_bits()), (one.to_bits(), toward.to_bits()), "{p} {much}");
+                    some += (one > 0.0) as u32;
+                }
+            }
+        } } }
+        assert!(some > 2000, "only {some} points with cloud");
+    }
+
+    #[test]
+    fn the_layers_need_no_logarithm() {
+        for i in 1..400_000 { let t = i as f32 * 2e-4; assert_eq!(layers(t), (6.3 - (t * 0.5).log2()).clamp(2.0, 5.0) as i32, "{t}"); }
+    }
+
     #[test]
     fn the_sky_is_blue_above_and_the_low_sun_red() {
         let s = clear((0.0, 45.0), 1.0, 0.0);
@@ -413,6 +749,86 @@ mod tests {
         // Open sky gives some 10 to 30 percent of the light on the ground at noon.
         let share = lum(s.light_up()) / (lum(high) * 45f32.to_radians().sin());
         assert!((0.06..0.4).contains(&share), "{share}");
+    }
+
+    // How many skies were made on this thread.
+    thread_local! { pub(super) static MADE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+
+    fn wish(az: f32, clouds: f32) -> Wish { Wish { from: From::Sky, sun: None, haze: 1.0, clouds, turn: 0.0, stops: 0.0, az, raw: false } }
+
+    #[test]
+    fn another_camera_angle_makes_no_other_sky() {
+        let d = std::env::temp_dir().join(format!("reze-sky-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        MADE.with(|n| n.set(0));
+        for az in [35.0, 120.0, 215.0, 300.0, -77.3] { Sky::new(&wish(az, 0.5), Some(&d)).unwrap(); }
+        let made = MADE.with(|n| n.get());
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(made, 1, "skies made for five angles");
+    }
+
+    #[test]
+    fn the_shipped_sky_is_the_one_the_formulas_make() {
+        MADE.with(|n| n.set(0));
+        let ready = Sky::new(&wish(35.0, USUAL_AIR.1), None).unwrap();
+        assert_eq!(MADE.with(|n| n.get()), 0, "the usual sky was made, not taken from the file");
+        let light = |mut s: Sky| { s.up = s.light_up(); s };
+        let (kept, made) = (light(shipped(SHIPPED).unwrap()), light(usual(b"no picture", None)));
+        assert_eq!(MADE.with(|n| n.get()), 1);
+        // Exact where the file was made. Elsewhere sine, power and exponent may be rounded another way: up to 4 steps of a half float.
+        let steps = if cfg!(all(windows, target_arch = "x86_64")) { 0 } else { 4 };
+        let far = |a: Vec3, b: Vec3| a.to_array().into_iter().zip(b.to_array()).map(|(a, b)| to_half(a).abs_diff(to_half(b))).max().unwrap();
+        let (n, most) = kept.px.iter().zip(&made.px).map(|(a, b)| far(*a, *b)).fold((0, 0), |(n, most), d| (n + (d > steps) as usize, most.max(d)));
+        assert!(kept.px.len() == made.px.len() && n == 0, "{n} points are not those of the formulas, by up to {most} steps: make the file again");
+        let (a, b) = (kept.sun.unwrap(), made.sun.unwrap());
+        assert_eq!((a.dir, a.half, a.light), (b.dir, b.half, b.light));
+        if steps == 0 { assert_eq!(kept.up, made.up); } else { assert!((kept.up / made.up - 1.0).abs().max_element() < 4e-3); }
+        assert!(ready.px[..WIDE * HIGH].iter().all(|p| p.min_element() > 0.0), "a black sky");
+    }
+
+    /// Writes the file of the usual sky.
+    #[test]
+    #[ignore]
+    fn make_the_usual_sky() {
+        let s = clear(USUAL, USUAL_AIR.0, USUAL_AIR.1);
+        let all: Vec<[i32; 3]> = s.px[..WIDE * HIGH].iter().map(|p| { let [r, g, b] = p.to_array().map(|v| to_half(v) as i32); [g, r - g, b - g] }).collect();
+        let mut bytes = Vec::new();
+        for c in 0..3 {
+            let plane: Vec<i32> = all.iter().map(|p| p[c]).collect();
+            let none = vec![0; WIDE];
+            let missed: Vec<i32> = (0..plane.len()).map(|i| { let (x, y) = (i % WIDE, i / WIDE); let d = plane[i] - guess(&plane[y * WIDE..][..WIDE], if y > 0 { &plane[(y - 1) * WIDE..][..WIDE] } else { &none }, x); (d << 1) ^ (d >> 31) }).collect();
+            bytes.extend(missed.iter().map(|v| *v as u8));
+            bytes.extend(missed.iter().map(|v| (*v >> 8) as u8));
+        }
+        let mut file = Vec::new();
+        let mut e = png::Encoder::new(&mut file, WIDE as u32, HIGH as u32 * 6);
+        e.set_color(png::ColorType::Grayscale);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_compression(png::Compression::High);
+        e.set_filter(png::Filter::NoFilter);
+        e.write_header().unwrap().write_image_data(&bytes).unwrap();
+        assert!(shipped(&file).unwrap().px == in_halves(s).px);
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/sky-usual.png"), file).unwrap();
+    }
+
+    #[test]
+    fn the_turned_sky_keeps_its_glow_round_its_sun() {
+        let home = clear(USUAL, 1.0, 0.0);
+        for by in [0.0, 85.0, 180.0, 265.0, -112.3, 0.05] {
+            let s = clear(USUAL, 1.0, 0.0).turned(by);
+            let sun = s.sun.unwrap();
+            let step = 360.0 / s.w as f32;
+            assert!(sun.dir.angle_between(direction(USUAL.0 + by, USUAL.1)).to_degrees() < step, "{by}");
+            // As much light round the sun as before, and the brightest point of the open sky right above or below it (haze pulls it down).
+            let half = s.w * s.h / 2;
+            let place = |i: usize| at((i % s.w) as f32 + 0.5, (i / s.w) as f32 + 0.5, s.w, s.h);
+            let near = |s: &Sky| (0..half).filter(|i| place(*i).angle_between(s.sun.unwrap().dir) < 0.05).map(|i| lum(s.px[i])).sum::<f32>();
+            let (now, before) = (near(&s), near(&home));
+            assert!((now / before - 1.0).abs() < 0.02, "{by}: {now} {before}");
+            let high = (0..half).filter(|i| place(*i).y > 0.3).max_by(|a, b| lum(s.px[*a]).total_cmp(&lum(s.px[*b]))).unwrap();
+            let round = |d: Vec3| Vec3::new(d.x, 0.0, d.z).normalize();
+            assert!(round(place(high)).angle_between(round(sun.dir)).to_degrees() < 4.0 * step, "{by}: brightest {} but sun {}", place(high), sun.dir);
+        }
     }
 
     #[test]
@@ -447,5 +863,45 @@ mod tests {
         let after = s.light_up() + sun.light * sun.dir.y;
         assert!((after - before).abs().max_element() < 0.02 * before.x, "{before} {after}");
         assert!(sun.dir.angle_between(at(100.5, 60.5, w, h)) < 1e-3);
+    }
+
+    #[test]
+    fn fast_cloud_and_puff_match_reference_bit_for_bit() {
+        let puff_ref = |p: Vec3| {
+            let i = p.floor(); let f = p - i; let f = f * f * (Vec3::splat(3.0) - 2.0 * f);
+            let (x, y, z) = (i.x as i32, i.y as i32, i.z as i32);
+            let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let row = |y, z| mix(speck(x, y, z), speck(x + 1, y, z), f.x);
+            mix(mix(row(y, z), row(y + 1, z), f.y), mix(row(y, z + 1), row(y + 1, z + 1), f.y), f.z)
+        };
+        let puffs_ref = |p: Vec3, layers: i32| {
+            let (mut q, mut k, mut sum, mut all) = (p, 0.5, 0.0, 0.0);
+            for _ in 0..layers { sum += puff_ref(q) * k; all += k; q = q * 2.03 + Vec3::splat(11.7); k *= 0.5; }
+            sum / all
+        };
+        let cloud_ref = |p: Vec3, much: f32, layers: i32| {
+            let up = (p.y - 1.3) / 1.4;
+            if !(0.0..=1.0).contains(&up) { return 0.0; }
+            let shape = (up * 9.0).min(1.0) * (1.0 - up).powf(0.7);
+            let wide = puffs_ref(Vec3::new(p.x, 0.0, p.z) * 0.36, 2) * 0.45 + puffs_ref(p * 1.25, layers) * 0.55;
+            ((wide - (0.71 - 0.42 * much) - (1.0 - shape) * 0.16) * 6.0).clamp(0.0, 1.0)
+        };
+        for much in [0.1, 0.35, 0.6, 0.9] {
+            for layers in 2..=5 {
+                for i in 0..600 {
+                    let t = i as f32 * 0.37;
+                    let p = Vec3::new((t * 1.3).sin() * 12.0, 1.3 + ((i % 20) as f32 / 19.0) * 1.4, (t * 0.9).cos() * 12.0);
+                    assert_eq!(cloud(p, much, layers).to_bits(), cloud_ref(p, much, layers).to_bits(), "much={much} layers={layers} p={p}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_kept_sky_belongs_to_its_numbers_and_its_formula() {
+        let key = |sun, much, by: &str| sky_key((sun, 32.0), 1.0, much, &[by, "same"]);
+        assert_eq!(key(20.0, 0.35, "a * b"), key(20.0, 0.35, "a * b"));
+        for other in [key(21.0, 0.35, "a * b"), key(20.0, 0.4, "a * b"), key(20.0, 0.35, "a * c")] { assert_ne!(key(20.0, 0.35, "a * b"), other); }
+        assert!(MADE_BY[0].contains("fn clouds("), "the formulas are part of the key");
     }
 }

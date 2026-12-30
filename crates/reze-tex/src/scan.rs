@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+mod area;
 mod fits;
 pub use fits::Fits;
 mod plane;
@@ -183,6 +184,14 @@ fn find_in(dir: &Path, query: &str) -> RezeResult<Scan> {
 }
 
 
+/// The file of the map `map` of the scan `query`.
+pub(crate) fn map_path(query: &str, map: &str) -> RezeResult<PathBuf> {
+    let (library, name) = place(query)?;
+    let scan = find_in(&library, name)?;
+    let file = scan.maps.get(map).ok_or_else(|| RezeError::texture(format!("scan {} has no {map} map", scan.name)))?;
+    Ok(library.join(&scan.name).join(file))
+}
+
 /// Name used to group uncolored source planes for direct scan maps.
 /// Composites run their own generator and cannot join this path.
 pub fn group_name(recipe: &TextureRecipe) -> Option<&str> {
@@ -216,7 +225,8 @@ pub(crate) fn hash_files(query: &str, h: &mut sha2::Sha256) -> RezeResult<()> {
 
 fn hash_files_in(dir: &Path, scan: &Scan, h: &mut sha2::Sha256) -> RezeResult<()> {
     use sha2::Digest;
-    h.update(format!("scan {:?} {:?} {:?}", scan.name, scan.word, scan.size_m));
+    // Smaller tiles now include threads that used to fall between taps.
+    h.update(format!("scan 3 {:?} {:?} {:?}", scan.name, scan.word, scan.size_m));
     let files: Vec<_> = scan.maps.par_iter().map(|(k, f)| (k, f, crate::file_digest(&dir.join(f)))).collect();
     for (k, f, digest) in files {
         let digest = digest.map_err(|e| RezeError::texture(format!("scan {}: can't read {f} ({e})", scan.name)))?;
@@ -478,6 +488,9 @@ fn fit_into<const N: usize, T: Send>(
     p: &impl Samples, size: usize, ru: f32, rv: f32, pack: impl Fn([f32; N]) -> T + Send + Sync,
 ) -> Vec<T> {
     let (w, h) = p.dimensions();
+    if size > 0 && ru == 1.0 && rv == 1.0 && w.min(h) >= size && w.max(h) > size.saturating_mul(16) {
+        return area::fit(p, size, pack);
+    }
     // enough samples a texel that shrinking a picture doesn't shimmer
     let n = ((w as f32 * ru).max(h as f32 * rv) / size as f32).ceil().clamp(1.0, 8.0) as usize;
     // Here every bilinear lookup lands exactly at a pixel center. Keep the original
@@ -644,10 +657,12 @@ pub(crate) fn maps_with(size: u32, recipe: &TextureRecipe, shared: Option<&Fits>
             orm_rgb[i * 3..i * 3 + 3].copy_from_slice(&[255, to_u8(0.02 + 0.3 * m), 0]);
         }
     }
-    let normal_rgb = normal.unwrap_or_else(|| {
-        let h = height.unwrap_or_else(|| vec![0.5; s * s]);
-        // about 3 mm of relief
-        height_to_normals(&h, size, 0.003 * depth * size as f32 / side)
+    let normal_rgb = normal.unwrap_or_else(|| match height {
+        // About 3 mm of relief, if the scan has depth information.
+        Some(h) => height_to_normals(&h, size, 0.003 * depth * size as f32 / side),
+        // A flat height field has no gradient. Skip the 64 MiB scratch
+        // plane and the Sobel pass over all 16 million texels at 4K.
+        None => [128, 128, 255].repeat(s * s),
     });
     let stats = compute_stats(&albedo_rgb, &normal_rgb, &orm_rgb);
     RawMaps { albedo_rgb, normal_rgb, orm_rgb, stats }

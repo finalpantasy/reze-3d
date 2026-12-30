@@ -11,17 +11,79 @@ fn pos3(v: DVec3) -> [f32; 3] {
     ]
 }
 
+/// In a single MeshData, all indices refer to one joint palette. We cannot
+/// infer which joint should drive vertices from an unbound part.
+pub(crate) fn joined_skin<'a>(parts: impl IntoIterator<Item = &'a MeshData>) -> RezeResult<bool> {
+    let (mut bound, mut plain) = (false, false);
+    for mesh in parts {
+        if !mesh.joints.is_empty() || !mesh.weights.is_empty() {
+            // Copy modifiers also accept a mesh awaiting normal generation.
+            // Check the two skin streams without requiring those other channels.
+            let n = mesh.positions.len();
+            if mesh.joints.len() != n || mesh.weights.len() != n {
+                return Err(RezeError::geom(format!(
+                    "merge: skin joints ({}) and weights ({}) must match the {n} vertices",
+                    mesh.joints.len(), mesh.weights.len()
+                )));
+            }
+            if let Some(i) = mesh.weights.iter().position(|row| row.iter().any(|v| !v.is_finite() || *v < 0.)) {
+                return Err(RezeError::geom(format!("merge: invalid skin weight at vertex {i}")));
+            }
+            bound = true;
+        } else if !mesh.positions.is_empty() {
+            plain = true;
+        }
+    }
+    if bound && plain {
+        return Err(RezeError::geom(
+            "merge: cannot mix skinned and unbound vertices. Bind every part to the same rig or keep the parts separate",
+        ));
+    }
+    Ok(bound)
+}
+
+pub(crate) fn tangent_count(mesh: &MeshData) -> RezeResult<usize> {
+    let n = mesh.tangents.len();
+    if n != 0 && n != mesh.positions.len() {
+        return Err(RezeError::geom(format!(
+            "merge: tangents len {n} != positions len {}", mesh.positions.len()
+        )));
+    }
+    Ok(n)
+}
+
+/// When only some parts supply frames, compute the missing ones in the
+/// source mesh's own UVs. When no part has tangents, the exporter
+/// generates them on demand as usual.
+pub(crate) fn joined_tangents(mesh: &MeshData) -> RezeResult<std::borrow::Cow<'_, [[f32; 4]]>> {
+    use std::borrow::Cow;
+    if tangent_count(mesh)? != 0 || mesh.positions.is_empty() {
+        return Ok(Cow::Borrowed(&mesh.tangents));
+    }
+    if mesh.normals.len() != mesh.positions.len() || mesh.uvs.len() != mesh.positions.len() {
+        return Err(RezeError::geom("merge: missing normals or UVs for generating tangents"));
+    }
+    Ok(Cow::Owned(crate::uv_adapter::compute_lengyel_tangents(
+        &mesh.positions, &mesh.normals, &mesh.uvs, &mesh.indices,
+    )))
+}
+
+/// Joint indices, like material slots, refer to the same table across the inputs.
 pub fn merge_meshes(parts: &[MeshData]) -> RezeResult<MeshData> {
+    let has_skin = joined_skin(parts)?;
+    let has_tangents = parts.iter().any(|m| !m.tangents.is_empty());
     for m in parts {m.validate_uv1()?;}
     let has_uv1=parts.iter().any(|m|!m.uvs1.is_empty());
     if has_uv1&&parts.iter().any(|m|!m.positions.is_empty()&&m.uvs1.is_empty()){return Err(RezeError::geom("merge: mixed TEXCOORD_1 presence; refusing implicit UV fabrication"))}
     let mut positions = Vec::new();
     let mut normals = Vec::new();
+    let mut tangents = Vec::new();
     let mut uvs = Vec::new();
     let mut uvs1=Vec::new();
     let mut indices = Vec::new();
     let mut mat_slots = Vec::new();
     let mut colors = Vec::new();
+    let (mut joints, mut weights) = (Vec::new(), Vec::new());
     let any_colors = parts.iter().any(|m| m.colors.len() == m.positions.len() && !m.colors.is_empty());
     let mut all_closed = !parts.is_empty();
 
@@ -32,8 +94,15 @@ pub fn merge_meshes(parts: &[MeshData]) -> RezeResult<MeshData> {
         let base = positions.len() as u32;
         positions.extend_from_slice(&m.positions);
         normals.extend_from_slice(&m.normals);
+        if has_tangents {
+            tangents.extend_from_slice(&joined_tangents(m)?);
+        }
         uvs.extend_from_slice(&m.uvs);
         uvs1.extend_from_slice(&m.uvs1);
+        if has_skin {
+            joints.extend_from_slice(&m.joints);
+            weights.extend_from_slice(&m.weights);
+        }
         if any_colors {
             colors.extend_from_slice(&m.colors);
             colors.resize(positions.len(), [1.0; 4]);
@@ -52,12 +121,14 @@ pub fn merge_meshes(parts: &[MeshData]) -> RezeResult<MeshData> {
         positions,
         indices,
         normals,
+        tangents,
         uvs,
         uvs1,
         mat_slots,
         closed: all_closed,
         colors,
-        ..Default::default()
+        joints,
+        weights,
     })
 }
 
@@ -107,11 +178,10 @@ pub fn make_linear_array(
     let sy = step_in[1].as_length_m()?;
     let sz = step_in[2].as_length_m()?;
     let step = DVec3::new(sx, sy, sz);
-    let mut parts = Vec::with_capacity(count as usize);
-    for i in 0..count {
-        parts.push(transform_raw(base, step * (i as f64), DQuat::IDENTITY, DVec3::ONE));
-    }
-    merge_meshes(&parts)
+    base.validate_uv1()?;
+    crate::modify::curve::array_copies(base, count as usize, "linear_array", &|i| {
+        (step * (i as f64), DQuat::IDENTITY, 1.)
+    })
 }
 
 pub fn make_polar_array(
@@ -141,8 +211,8 @@ pub fn make_polar_array(
         Axis::Z => DVec3::new(radius, 0.0, 0.0),
     };
 
-    let mut parts = Vec::with_capacity(count as usize);
-    for i in 0..count {
+    base.validate_uv1()?;
+    crate::modify::curve::array_copies(base, count as usize, "polar_array", &|i| {
         let th = (i as f64 / denom) * total_angle_rad;
         let q = match axis {
             Axis::X => DQuat::from_rotation_x(th),
@@ -151,9 +221,8 @@ pub fn make_polar_array(
         };
         let offset = q * radial_vec;
         let rot = if rotate_instances { q } else { DQuat::IDENTITY };
-        parts.push(transform_raw(base, offset, rot, DVec3::ONE));
-    }
-    merge_meshes(&parts)
+        (offset, rot, 1.)
+    })
 }
 
 pub fn mirror_mesh(base: &MeshData, axis: Axis) -> MeshData {
@@ -231,6 +300,56 @@ fn resolve_range(
     }
 }
 
+/// A warp can turn the UV frame inside a face even if the normal stays fixed.
+fn finish_deformation(base: &MeshData, out: &mut MeshData) {
+    let n = base.positions.len();
+    let same_corners = || {
+        out.positions.len() == n && base.indices == out.indices && base.uvs == out.uvs
+    };
+    if base.normals.len() == n && base.positions == out.positions && same_corners() {
+        // Smoothing an unchanged mesh would round off existing hard edges.
+        return;
+    }
+    let transport = base.tangents.len() == n && base.normals.len() == n && same_corners();
+    out.tangents = Vec::new();
+    recompute_smooth_normals(out);
+    if base.tangents.is_empty() {
+        return;
+    }
+    let frame = |mesh: &MeshData| {
+        crate::uv_adapter::compute_lengyel_tangents(
+            &mesh.positions,
+            &mesh.normals,
+            &mesh.uvs,
+            &mesh.indices,
+        )
+    };
+    out.tangents = frame(out);
+    if !transport {
+        return;
+    }
+
+    // For a one-to-one mapping, keep an artist's angular offset and handedness
+    // relative to the UV axes. New corners must use the new surface directly.
+    let axes = |normal: [f32; 3], [x, y, z, w]: [f32; 4]| {
+        let u = Vec3::new(x, y, z);
+        (u, Vec3::from_array(normal).cross(u) * w)
+    };
+    for (i, old) in frame(base).into_iter().enumerate() {
+        let authored = base.tangents[i];
+        if authored == old {
+            continue;
+        }
+        let (u, v) = axes(base.normals[i], old);
+        let new = &mut out.tangents[i];
+        let (a, b) = axes(out.normals[i], *new);
+        let t = Vec3::from_slice(&authored);
+        if let Some(t) = (a * t.dot(u) + b * t.dot(v)).try_normalize() {
+            *new = [t.x, t.y, t.z, new[3] * old[3] * authored[3].signum()];
+        }
+    }
+}
+
 pub fn twist_mesh(
     base: &MeshData,
     axis: Axis,
@@ -259,16 +378,7 @@ pub fn twist_mesh(
     for p in &mut out.positions {
         *p = pos3(turned(p.map(f64::from)).into());
     }
-    let refresh = !out.tangents.is_empty() && out.tangents.len() != out.positions.len();
-    if refresh {
-        out.tangents.clear();
-    }
-    recompute_smooth_normals(&mut out);
-    if refresh {
-        out.tangents = crate::uv_adapter::compute_lengyel_tangents(
-            &out.positions, &out.normals, &out.uvs, &out.indices,
-        );
-    }
+    finish_deformation(base, &mut out);
     Ok(out)
 }
 
@@ -296,7 +406,7 @@ pub fn taper_mesh(
         };
         *p = pos3(v);
     }
-    recompute_smooth_normals(&mut out);
+    finish_deformation(base, &mut out);
     Ok(out)
 }
 
@@ -332,7 +442,7 @@ pub fn bend_mesh(
         coords[bi] = r_curve - eff_r * theta.cos();
         *p = pos3(DVec3::from_array(coords));
     }
-    recompute_smooth_normals(&mut out);
+    finish_deformation(base, &mut out);
     Ok(out)
 }
 
@@ -368,12 +478,6 @@ pub fn warp_mesh(
         };
         *p = pos3(v);
     }
-    recompute_smooth_normals(&mut out);
+    finish_deformation(base, &mut out);
     Ok(out)
-}
-
-// Helper for Vec3 unused import check
-#[allow(dead_code)]
-fn _dummy_vec3() -> Vec3 {
-    Vec3::ZERO
 }

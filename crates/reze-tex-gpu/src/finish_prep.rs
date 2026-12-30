@@ -1159,6 +1159,7 @@ struct LayerDesc {
     amount: f32,
     color: Option<V>,
     has_coat: bool,
+    level: bool,
     mask_id: u32,
     look_scene_id: u32,
     depth_m: f32,
@@ -1377,6 +1378,7 @@ impl<'a> PackBuilder<'a> {
                     amount,
                     color: l.color,
                     has_coat: true,
+                    level: reze_tex::bake::level_coat(base, c.look.as_deref()),
                     mask_id,
                     look_scene_id,
                     depth_m: c.depth_m,
@@ -1390,6 +1392,7 @@ impl<'a> PackBuilder<'a> {
                     amount,
                     color: l.color,
                     has_coat: false,
+                    level: false,
                     mask_id: u32::MAX,
                     look_scene_id: u32::MAX,
                     depth_m: 0.0,
@@ -1643,6 +1646,7 @@ impl<'a> PackBuilder<'a> {
                 }
             }
             Mask::Chips { .. } => return bad("chips are painted by the processor"),
+            Mask::Picture { .. } => return bad("pictures are painted by the processor"),
             Mask::Spots { size, gap, .. } if !(*size > 0.0 && *gap > 0.0) => {
                 return bad("spots need a size and a gap above zero");
             }
@@ -1943,7 +1947,8 @@ pub fn prepare_finish_job(
                 c[0].to_bits(),
                 c[1].to_bits(),
                 c[2].to_bits(),
-                u32::from(l.has_coat),
+                // Word 6 stays nonzero for every coat. Bit 1 keeps the underlying normal.
+                u32::from(l.has_coat) | (u32::from(l.level) << 1),
                 l.mask_id,
                 l.look_scene_id,
                 l.depth_m.to_bits(),

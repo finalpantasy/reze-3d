@@ -20,6 +20,7 @@ use glam::{DMat3, DMat4, DQuat, DVec3};
 use rayon::prelude::*;
 use serde_json::{json, Value};
 
+pub use memmap2::Mmap;
 pub use mesh::{load_part, part_materials, stamp, PartMaterial, CapturedPart, ScriptImportParts};
 pub use gltf::{capture_script_parts, full_materials};
 pub use texture::{texture_id, textured_material};
@@ -202,6 +203,11 @@ pub(crate) fn extension(path: &Path) -> String {
 /// Memory-maps a file.
 pub(crate) fn map(path: &Path) -> Result<memmap2::Mmap, String> {
     reze_files::used(path);
+    map_readonly(path)
+}
+
+/// Memory-maps an already-written file read-only without recording it as a build input.
+pub fn map_readonly(path: &Path) -> Result<memmap2::Mmap, String> {
     let file = File::open(path).map_err(|e| format!("cannot open '{}': {e}; check the path", path.display()))?;
     // SAFETY: the file is only read; another program truncating it while we read is not supported.
     unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot read '{}': {e}", path.display()))

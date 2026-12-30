@@ -8,6 +8,21 @@ pub struct Picture {
     pub rgba: Vec<[u8; 4]>,
 }
 
+// Match the decoder's raw byte count (rounded to a pixel), with the same
+// lazy zero fill as vec![0; size] but a recoverable allocation failure.
+fn png_frame(size: usize) -> Option<Vec<[u8; 4]>> {
+    let n = size.div_ceil(4);
+    if n == 0 { return None; }
+    let layout = std::alloc::Layout::array::<[u8; 4]>(n).ok()?;
+    // SAFETY: nonzero layout, global allocator, all-zero pixels are valid.
+    // Vec takes sole ownership with precisely this layout and capacity.
+    unsafe {
+        let p = std::alloc::alloc_zeroed(layout).cast::<[u8; 4]>();
+        if p.is_null() { return None; }
+        Some(Vec::from_raw_parts(p, n, n))
+    }
+}
+
 impl Picture {
     pub fn load(path: &str) -> RezeResult<Picture> {
         reze_files::used(path);
@@ -55,19 +70,54 @@ impl Picture {
             d.set_transformations(png::Transformations::normalize_to_color8());
             let mut r = d.read_info().map_err(|e| bad(e.to_string()))?;
             let size = r.output_buffer_size().ok_or_else(|| bad("too large".into()))?;
-            let mut buf = vec![0; size];
-            let info = r.next_frame(&mut buf).map_err(|e| bad(e.to_string()))?;
-            let n = info.color_type.samples();
-            let rgba = buf[..info.buffer_size()]
-                .chunks_exact(n)
-                .map(|p| match n {
-                    1 => [p[0], p[0], p[0], 255],
-                    2 => [p[0], p[0], p[0], p[1]],
-                    3 => [p[0], p[1], p[2], 255],
-                    _ => [p[0], p[1], p[2], p[3]],
-                })
-                .collect();
-            (info.width as usize, info.height as usize, rgba)
+            let channels = r.output_color_type().0.samples();
+            let append = |out: &mut Vec<[u8; 4]>, bytes: &[u8]| match channels {
+                1 => out.extend(bytes.iter().map(|&g| [g, g, g, 255])),
+                2 => out.extend(bytes.as_chunks::<2>().0.iter().map(|&[g, a]| [g, g, g, a])),
+                _ => out.extend(bytes.as_chunks::<3>().0.iter().map(|&[r, g, b]| [r, g, b, 255])),
+            };
+            let mut rgba = Vec::<[u8; 4]>::new();
+            if channels == 4 || r.info().interlaced || r.info().frame_control.is_some() {
+                // RGBA is already in the final layout. Let the decoder assemble
+                // Adam7 passes and determine the first animation frame's size.
+                let mut raw = png_frame(size).ok_or_else(|| bad("too large".into()))?;
+                let info = r.next_frame(&mut raw.as_flattened_mut()[..size]).map_err(|e| bad(e.to_string()))?;
+                let pixels = info.buffer_size() / channels;
+                if channels == 4 {
+                    raw.truncate(pixels);
+                    rgba = raw;
+                } else {
+                    rgba.try_reserve_exact(pixels).map_err(|e| bad(e.to_string()))?;
+                    append(&mut rgba, &raw.as_flattened()[..info.buffer_size()]);
+                }
+                (info.width as usize, info.height as usize, rgba)
+            } else {
+                // Expand rows straight into the result. Drain through None to
+                // validate the end of the image data, including the last CRC.
+                let line = r.output_line_size(r.info().width).ok_or_else(|| bad("too large".into()))?;
+                let mut scratch = png_frame(line).ok_or_else(|| bad("too large".into()))?;
+                let limit = (size / 4).saturating_sub(scratch.len());
+                let row = &mut scratch.as_flattened_mut()[..line];
+                let width = line / channels;
+                let pixels = size / channels;
+                let chunk = png::Limits::default().bytes / 4;
+                while r.read_row(row).map_err(|e| bad(e.to_string()))?.is_some() {
+                    let len = rgba.len();
+                    if rgba.capacity() - len < width {
+                        // Don't reserve huge images on the strength of a header.
+                        // Keep interim pixels plus one row within the old raw
+                        // buffer budget, then reserve the rest in one step.
+                        let target = if pixels > chunk && len + width <= limit {
+                            (2 * len).max(chunk).max(width).min(limit)
+                        } else {
+                            pixels
+                        };
+                        rgba.try_reserve_exact(target - len).map_err(|e| bad(e.to_string()))?;
+                    }
+                    append(&mut rgba, row);
+                }
+                (r.info().width as usize, r.info().height as usize, rgba)
+            }
         };
         if w == 0 || h == 0 || rgba.len() < w * h {
             return Err(bad("empty picture".into()));
@@ -136,6 +186,115 @@ pub fn encode_jpeg(w: u32, h: u32, rgb: &[u8]) -> RezeResult<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_keeps_odd_rows_alpha_and_high_bytes() {
+        use png::ColorType::*;
+        for color in [Grayscale, GrayscaleAlpha, Rgb, Rgba] {
+            for depth in [png::BitDepth::Eight, png::BitDepth::Sixteen] {
+                let mut bytes = Vec::new();
+                let mut encoder = png::Encoder::new(&mut bytes, 5, 3);
+                encoder.set_color(color);
+                encoder.set_depth(depth);
+                let mut raw = Vec::new();
+                let mut expected = Vec::new();
+                for x in 0u8..15 {
+                    let [r, g, b, a] = [x * 13, 255 - x, 2 * x, x * 17];
+                    let pixel = match color {
+                        Grayscale => [r, r, r, 255],
+                        GrayscaleAlpha => [r, r, r, a],
+                        Rgb => [r, g, b, 255],
+                        _ => [r, g, b, a],
+                    };
+                    expected.push(pixel);
+                    for &v in &[r, if color == GrayscaleAlpha { a } else { g }, b, a][..color.samples()] {
+                        raw.push(v);
+                        if depth == png::BitDepth::Sixteen { raw.push(!v); }
+                    }
+                }
+                encoder.write_header().unwrap().write_image_data(&raw).unwrap();
+                let pic = Picture::decode(&bytes, "rows").unwrap();
+                assert_eq!((pic.w, pic.h), (5, 3));
+                assert_eq!(pic.rgba, expected, "{color:?} {depth:?}");
+
+                // The last row may already be available before the IDAT CRC is checked.
+                let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+                let len = u32::from_be_bytes(bytes[idat - 4..idat].try_into().unwrap()) as usize;
+                let crc = idat + 4 + len;
+                assert!(Picture::decode(&bytes[..crc - 1], "truncated").is_err());
+                bytes[crc] ^= 1;
+                assert!(Picture::decode(&bytes, "corrupt").is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn png_expands_packed_gray_without_reading_row_padding() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 5, 2);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Two);
+        encoder.write_header().unwrap().write_image_data(&[0x1b, 0x3f, 0xe4, 0xc0]).unwrap();
+        let expected = [0, 85, 170, 255, 0, 255, 170, 85, 0, 255];
+        assert_eq!(Picture::decode(&bytes, "gray2").unwrap().rgba, expected.map(|g| [g, g, g, 255]));
+    }
+
+    #[test]
+    fn png_expands_packed_palette_and_transparency() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 3, 2);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(png::BitDepth::One);
+        encoder.set_palette(vec![3, 7, 13, 19, 27, 31]);
+        encoder.set_trns(vec![45]);
+        encoder.write_header().unwrap().write_image_data(&[0b01000000, 0b10100000]).unwrap();
+        let (a, b) = ([3, 7, 13, 45], [19, 27, 31, 255]);
+        assert_eq!(Picture::decode(&bytes, "palette").unwrap().rgba, [a, b, a, b, a, b]);
+    }
+
+    #[test]
+    fn png_keeps_adam7_row_order_and_only_the_first_animation_frame() {
+        let mut bytes = Vec::new();
+        let mut info = png::Info::with_size(1, 3);
+        info.interlaced = true;
+        info.color_type = png::ColorType::Grayscale;
+        info.bit_depth = png::BitDepth::Eight;
+        let mut encoder = png::Encoder::with_info(&mut bytes, info).unwrap();
+        // At width one the nonempty Adam7 passes visit rows 0, 2, 1.
+        encoder.set_filter(png::Filter::NoFilter);
+        encoder.write_header().unwrap().write_image_data(&[5, 40, 20]).unwrap();
+        let pic = Picture::decode(&bytes, "adam7").unwrap();
+        assert_eq!(pic.rgba, [5, 20, 40].map(|g| [g, g, g, 255]));
+
+        bytes.clear();
+        let mut encoder = png::Encoder::new(&mut bytes, 2, 2);
+        encoder.set_color(png::ColorType::GrayscaleAlpha);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        writer.set_frame_dimension(1, 1).unwrap();
+        writer.write_image_data(&[9, 10]).unwrap();
+        writer.finish().unwrap();
+        let pic = Picture::decode(&bytes, "animated").unwrap();
+        assert_eq!((pic.w, pic.h), (2, 2));
+        assert_eq!(pic.rgba, [1, 3, 5, 7].map(|g| [g, g, g, g + 1]));
+    }
+
+    #[test]
+    fn png_keeps_the_poster_when_animation_frames_follow_it() {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, 3, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_animated(1, 0).unwrap();
+        encoder.set_sep_def_img(true).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
+        writer.write_image_data(&[99; 9]).unwrap();
+        writer.finish().unwrap();
+        let pic = Picture::decode(&bytes, "poster").unwrap();
+        assert_eq!((pic.w, pic.h), (3, 1));
+        assert_eq!(pic.rgba, [[1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255]]);
+    }
 
     #[test]
     fn direct_jpeg_decode_keeps_every_pixel_including_partial_blocks() {

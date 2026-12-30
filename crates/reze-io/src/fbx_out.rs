@@ -80,6 +80,37 @@ fn element(kind: &str, index: i32, name: &str, map: &str, how: &str, data: Vec<R
     rec(kind, vec![index.into()], kids)
 }
 
+/// Blender removes polygons using the same set of control points, even for a
+/// different winding or material. Give each overlapping sheet its own points
+/// while keeping shared edges welded within a sheet.
+fn separate_overlaps(index: &mut [i32], points: &mut Vec<f64>, weights: &mut Vec<BTreeMap<u16, f64>>) {
+    if index.len() < 6 || weights.len() == index.len() {
+        return;
+    }
+    let mut seen = HashMap::with_capacity(index.len() / 3);
+    let mut copies = HashMap::new();
+    for triangle in index.chunks_exact_mut(3) {
+        // FBX complements the final index of each polygon.
+        let mut key = [triangle[0], triangle[1], !triangle[2]];
+        key.sort_unstable();
+        let layer = seen.entry(key).or_insert(0u32);
+        if *layer > 0 {
+            triangle[2] = !triangle[2];
+            for v in triangle.iter_mut() {
+                let original = *v;
+                *v = *copies.entry((original, *layer)).or_insert_with(|| {
+                    let start = 3 * original as usize;
+                    points.extend_from_within(start..start + 3);
+                    weights.push(weights[original as usize].clone());
+                    weights.len() as i32 - 1
+                });
+            }
+            triangle[2] = !triangle[2];
+        }
+        *layer += 1;
+    }
+}
+
 /// One FBX geometry from the parts of a mesh. Returns it, its materials in slot order, and per welded point its
 /// joint weights.
 fn geometry(model: &Model, mesh: usize) -> (Vec<R>, Vec<Option<usize>>, Vec<BTreeMap<u16, f64>>) {
@@ -95,23 +126,29 @@ fn geometry(model: &Model, mesh: usize) -> (Vec<R>, Vec<Option<usize>>, Vec<BTre
             slots.push(prim.material);
             slots.len() - 1
         });
+        // Weld each indexed vertex once. Corners of adjacent triangles
+        // can then reuse its control point without hashing the skin again.
+        let mut control = vec![-1; prim.positions.len()];
         for t in prim.indices.chunks_exact(3) {
             for (k, &i) in t.iter().enumerate() {
                 let i = i as usize;
-                let position = prim.positions[i];
-                let joints = prim.joints.get(i).copied().unwrap_or_default();
-                let weight = prim.weights.get(i).copied().unwrap_or_default();
-                let v = *welded.entry((position.map(f32::to_bits), joints, weight.map(f32::to_bits))).or_insert_with(|| {
-                    points.extend(position.map(f64::from));
-                    let mut held = BTreeMap::new();
-                    for (j, w) in joints.into_iter().zip(weight) {
-                        if w > 0.0 {
-                            *held.entry(j).or_insert(0.0) += w as f64;
+                if control[i] < 0 {
+                    let position = prim.positions[i];
+                    let joints = prim.joints.get(i).copied().unwrap_or_default();
+                    let weight = prim.weights.get(i).copied().unwrap_or_default();
+                    control[i] = *welded.entry((position.map(f32::to_bits), joints, weight.map(f32::to_bits))).or_insert_with(|| {
+                        points.extend(position.map(f64::from));
+                        let mut held = BTreeMap::new();
+                        for (j, w) in joints.into_iter().zip(weight) {
+                            if w > 0.0 {
+                                *held.entry(j).or_insert(0.0) += w as f64;
+                            }
                         }
-                    }
-                    weights.push(held);
-                    weights.len() as i32 - 1
-                });
+                        weights.push(held);
+                        weights.len() as i32 - 1
+                    });
+                }
+                let v = control[i];
                 index.push(if k == 2 { !v } else { v });
                 if normals {
                     n.extend(prim.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]).map(f64::from));
@@ -130,6 +167,8 @@ fn geometry(model: &Model, mesh: usize) -> (Vec<R>, Vec<Option<usize>>, Vec<BTre
             slot.push(at as i32);
         }
     }
+    drop(welded);
+    separate_overlaps(&mut index, &mut points, &mut weights);
     let corner = "ByPolygonVertex";
     let mut kids = vec![R::of("GeometryVersion", 124), R::of("Vertices", points), R::of("PolygonVertexIndex", index)];
     let mut layer = Vec::new();

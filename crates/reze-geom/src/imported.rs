@@ -11,7 +11,7 @@ pub(crate) fn load(path: &str, material: Option<usize>, unit: Option<f64>, up: O
 }
 
 /// True when the recipe holds geometry from a file that still has that file's normals.
-fn from_file(op: &GeomOp) -> bool {
+pub(crate) fn from_file(op: &GeomOp) -> bool {
     match op {
         GeomOp::File { .. } => true,
         GeomOp::Transform { inner, .. }
@@ -26,10 +26,13 @@ fn from_file(op: &GeomOp) -> bool {
     }
 }
 
-type Key = [i64; 3];
+type Key = [u32; 3];
 
 fn key(p: [f32; 3]) -> Key {
-    p.map(|v| (v as f64 * 1e5).round() as i64)
+    // A bevel copies untouched points exactly. Rounding here can give a
+    // new face the UV and normal of a nearby corner, or collapse an entire
+    // small chart to one UV. Keep +0 and -0 at the same place.
+    p.map(|v| (v + 0.0).to_bits())
 }
 
 fn face(k: [Key; 3]) -> [Key; 3] {

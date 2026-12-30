@@ -396,9 +396,16 @@ mod tests {
 
 /// The model as an unpacked .glb in memory, with its joint notes.
 pub fn plain(store: &SceneStore, notes: Option<&Value>) -> Result<Vec<u8>, String> {
-    let bytes = reze_export::export_glb_bytes(&store.state.as_export_view(), true).map_err(|e| e.to_string())?;
-    match notes {
-        Some(n) => reze_check::attach(&bytes, n),
-        None => Ok(bytes),
+    let mut glb = reze_export::layout_glb(
+        &store.state.as_export_view(),
+        true,
+        Default::default(),
+        None,
+        &Default::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(n) = notes {
+        glb.patch_json(|json| reze_check::attach_json(json, n))?;
     }
+    Ok(glb.to_vec())
 }

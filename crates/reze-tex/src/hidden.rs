@@ -102,8 +102,17 @@ fn side(n: V, axis: usize) -> usize {
 }
 
 impl Hidden {
-    pub fn new(mesh: &MeshData) -> Hidden {
+    pub fn for_mesh(mesh: &MeshData) -> Option<Hidden> {
         let (lo, hi) = mesh.bounds();
+        // A single sheet with perpendicular normals has no surface in
+        // either outward hemisphere. Tilted normals can still see the sheet.
+        for axis in 0..3 {
+            if lo[axis] == hi[axis] && mesh.normals.iter().all(|n| {
+                n[(axis + 1) % 3] == 0.0 && n[(axis + 2) % 3] == 0.0
+            }) {
+                return None;
+            }
+        }
         let size = sub(hi, lo);
         let long = size[0].max(size[1]).max(size[2]).max(1e-4);
         let mut cell = (long / 128.0).clamp(0.0008, 0.012);
@@ -161,7 +170,7 @@ impl Hidden {
             .with_min_len(64)
             .map(|six| six.map(|(p, n, many)| if many > 0.0 { grid.shut(&ways, scale(p, 1.0 / many), norm(n)) } else { NONE }))
             .collect();
-        Hidden { grid, value }
+        Some(Hidden { grid, value })
     }
 
     /// 0 in the open, about 0.4 in a square corner, toward 1 in a slot.
@@ -230,12 +239,44 @@ mod tests {
 
     #[test]
     fn corners_between_unjoined_parts_are_hidden_and_open_faces_are_not() {
-        let h = Hidden::new(&floor_and_wall());
+        let h = Hidden::for_mesh(&floor_and_wall()).unwrap();
         let up = [0.0, 1.0, 0.0];
         let (corner, open) = (h.at([0.0, 0.0, 0.01], up), h.at([0.0, 0.0, 0.35], up));
         assert!(corner > 0.25, "corner {corner}");
         assert!(open < 0.03, "open {open}");
         assert!(h.at([0.2, 0.3, 0.0], [0.0, 0.0, 1.0]) < 0.05);
+    }
+
+    #[test]
+    fn an_open_flat_sheet_needs_no_occlusion_grid() {
+        for axis in 0..3 {
+            let mut mesh = floor_and_wall();
+            mesh.indices.truncate(2);
+            mesh.positions.truncate(4);
+            mesh.normals.truncate(4);
+            for v in mesh.positions.iter_mut().chain(&mut mesh.normals) {
+                v.swap(1, axis);
+            }
+            assert!(Hidden::for_mesh(&mesh).is_none());
+            mesh.normals[2][axis] = -1.0;
+            assert!(Hidden::for_mesh(&mesh).is_none());
+            // A flat mesh can carry custom normals. Keep its actual ray directions.
+            mesh.normals[2][(axis + 1) % 3] = 0.5;
+            assert!(Hidden::for_mesh(&mesh).is_some());
+        }
+        assert!(Hidden::for_mesh(&floor_and_wall()).is_some());
+    }
+
+    #[test]
+    fn parallel_sheets_can_still_shade_each_other() {
+        let mut m = floor_and_wall();
+        for i in 0..4 {
+            m.positions[i + 4] = m.positions[i];
+            m.positions[i + 4][1] = 0.03;
+            m.normals[i + 4] = [0., -1., 0.];
+        }
+        let h = Hidden::for_mesh(&m).unwrap();
+        assert!(h.at([0.; 3], [0., 1., 0.]) > 0.25);
     }
 
     /// Strips 30 m long and 5 mm wide: sampled by their area, not by the square of their length.
@@ -249,8 +290,8 @@ mod tests {
         }
         m.normals = vec![[0.0, 1.0, 0.0]; m.positions.len()];
         let begun = std::time::Instant::now();
-        let h = Hidden::new(&m);
-        assert!(h.at([3.0, 0.0, 12.0], [0.0, 1.0, 0.0]) < 0.03);
+        let h = Hidden::for_mesh(&m);
+        assert!(h.as_ref().map_or(0.0, |h| h.at([3.0, 0.0, 12.0], [0.0, 1.0, 0.0])) < 0.03);
         assert!(begun.elapsed().as_secs_f32() < 40.0, "{:?}", begun.elapsed());
     }
 }

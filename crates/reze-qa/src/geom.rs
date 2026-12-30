@@ -1154,76 +1154,129 @@ pub(crate) fn inspect_images(
     decoded_images
 }
 
-// Exact undirected u32 pair key (no hash collision beyond standard
-// HashMap equality). Orientation is stored separately for incidence.
-#[inline(always)]
-fn qa_edge_key(u: u32, v: u32) -> u64 {
-    ((u.min(v) as u64) << 32) | u.max(v) as u64
+/// Rank distinct directed pairs without losing any bits of either u32.
+/// With hi > lo, the 2*hi possible keys for hi fill the half-open interval
+/// hi*(hi-1)..hi*(hi+1). Consecutive intervals meet without overlapping,
+/// even for hi = u32::MAX. The low bit alone records orientation.
+#[inline]
+fn directed_edge_key(u: u32, v: u32) -> u64 {
+    debug_assert_ne!(u, v);
+    let lo = u.min(v) as u64;
+    let hi = u.max(v) as u64;
+    hi * (hi - 1) + 2 * lo + u64::from(u < v)
 }
 
-// The QA receipt observes only boundary (one incidence), whether exactly
-// two incidences have equal orientation, or non-manifold (>2). A compact
-// state retains exactly that information without a Vec allocation per edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WeldedEdgeIncidence {
-    Empty,
-    FirstAscending,
-    FirstDescending,
-    PairSame,
-    PairOpposite,
-    Many,
+#[derive(Default, Debug, PartialEq, Eq)]
+struct EdgeCounts {
+    boundary: usize,
+    non_manifold: usize,
+    bad_winding: usize,
 }
-impl WeldedEdgeIncidence {
-    #[inline(always)]
-    fn record(&mut self, ascending: bool) {
-        *self = match *self {
-            Self::Empty => if ascending { Self::FirstAscending } else { Self::FirstDescending },
-            Self::FirstAscending => if ascending { Self::PairSame } else { Self::PairOpposite },
-            Self::FirstDescending => if ascending { Self::PairOpposite } else { Self::PairSame },
-            Self::PairSame | Self::PairOpposite | Self::Many => Self::Many,
+
+fn push_edges(edges: &mut Vec<u64>, [a, b, c]: [u32; 3]) {
+    for (u, v) in [(a, b), (b, c), (c, a)] {
+        if u != v {
+            edges.push(directed_edge_key(u, v));
         }
     }
+}
+
+/// Equal undirected keys become one run. Neither the first orientation
+/// nor the order of later incidences affects the three reported counts.
+fn count_edges(edges: &mut [u64]) -> EdgeCounts {
+    edges.sort_unstable();
+    let mut counts = EdgeCounts::default();
+    for group in edges.chunk_by(|a, b| a >> 1 == b >> 1) {
+        match group {
+            [_] => counts.boundary += 1,
+            [first, second] => counts.bad_winding += usize::from(first == second),
+            _ => counts.non_manifold += 1, // chunk_by only emits nonempty groups
+        }
+    }
+    counts
 }
 
 #[cfg(test)]
 mod exact_edge_incidence_tests {
     use super::*;
+
     #[test]
-    fn compact_states_match_legacy_direction_vectors() {
+    fn grouped_edges_match_every_short_direction_sequence() {
         for n in 0..=10 {
             for bits in 0..(1usize << n) {
-                let mut legacy=Vec::new();
-                let mut state=WeldedEdgeIncidence::Empty;
+                let mut edges = Vec::new();
                 for i in 0..n {
-                    let up=bits & (1usize<<i)!=0;
-                    legacy.push(if up {(1u32,7u32)}else{(7,1)});
-                    state.record(up);
+                    edges.push(if bits & (1usize << i) != 0 {
+                        directed_edge_key(1, 7)
+                    } else {
+                        directed_edge_key(7, 1)
+                    });
                 }
-                let expected=match legacy.len(){
-                    0=>WeldedEdgeIncidence::Empty,
-                    1=>if legacy[0].0<legacy[0].1{WeldedEdgeIncidence::FirstAscending}else{WeldedEdgeIncidence::FirstDescending},
-                    2=>if legacy[0]==legacy[1]{WeldedEdgeIncidence::PairSame}else{WeldedEdgeIncidence::PairOpposite},
-                    _=>WeldedEdgeIncidence::Many,
+                let expected = EdgeCounts {
+                    boundary: usize::from(n == 1),
+                    bad_winding: usize::from(n == 2 && matches!(bits, 0 | 3)),
+                    non_manifold: usize::from(n > 2),
                 };
-                assert_eq!(state,expected);
+                assert_eq!(count_edges(&mut edges), expected);
             }
         }
     }
+
     #[test]
-    fn packed_undirected_keys_preserve_pair_identity_and_raw_boundary() {
-        let ids=[0u32,1,2,65535,65536,0x7fffffff,0x80000000,u32::MAX];
-        let mut seen=HashSet::new();
-        for (i,&u) in ids.iter().enumerate() {for &v in &ids[i+1..] {
-            let k=qa_edge_key(u,v);
-            assert_eq!(k,qa_edge_key(v,u));
-            assert!(seen.insert(k));
-            assert_eq!((k>>32) as u32,u);
-            assert_eq!(k as u32,v);
-        }}
-        for n in [0usize,1,2,3,255,256,100_000] {
-            let mut compact=0u8;
-            for _ in 0..n {compact=(compact+1).min(2);}
-            assert_eq!(compact==1,n==1);
+    fn high_valence_never_wraps_to_a_boundary() {
+        for n in [255, 256, 257, 100_000] {
+            let mut edges = vec![directed_edge_key(0, 1); n];
+            let counts = count_edges(&mut edges);
+            assert_eq!(counts.boundary, 0);
+            assert_eq!(counts.non_manifold, 1);
+            assert_eq!(counts.bad_winding, 0);
+        }
+    }
+
+    #[test]
+    fn directed_keys_preserve_pair_identity_and_orientation() {
+        let ids = [0u32, 1, 2, 65535, 65536, 0x7fffffff, 0x80000000, u32::MAX - 1, u32::MAX];
+        let mut seen = HashSet::new();
+        for (i, &u) in ids.iter().enumerate() {
+            for &v in &ids[i + 1..] {
+                let key = directed_edge_key(u, v);
+                assert_eq!(key & 1, 1);
+                assert_eq!(key ^ 1, directed_edge_key(v, u));
+                assert!(seen.insert(key >> 1));
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_edges_match_direction_lists_including_collapsed_and_repeated_edges() {
+        let mut seed = 989u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for mask in [0, 1, 15, 255, u32::MAX] {
+            let mut edges = Vec::new();
+            let mut oracle = HashMap::<(u32, u32), Vec<bool>>::new();
+            for i in 0..10_000 {
+                let tri = match i % 8 {
+                    0 => [0, u32::MAX, 1],
+                    1 => [u32::MAX, 0, 0],
+                    _ => [next() & mask, next() & mask, next() & mask],
+                };
+                push_edges(&mut edges, tri);
+                for j in 0..3 {
+                    let (a, b) = (tri[j], tri[(j + 1) % 3]);
+                    if a != b {
+                        oracle.entry((a.min(b), a.max(b))).or_default().push(a < b);
+                    }
+                }
+            }
+            let expected = EdgeCounts {
+                boundary: oracle.values().filter(|v| v.len() == 1).count(),
+                bad_winding: oracle.values().filter(|v| v.len() == 2 && v[0] == v[1]).count(),
+                non_manifold: oracle.values().filter(|v| v.len() > 2).count(),
+            };
+            assert_eq!(count_edges(&mut edges), expected, "mask {mask}");
         }
     }
 }
@@ -1777,14 +1830,8 @@ pub fn analyze_geometry(
         let identity_weld = welded.iter().enumerate().all(|(i,&w)| w as usize == i);
 
         let mut degen_count = 0usize;
-        let mut dup_face_count = 0usize;
-        let mut welded_face_set: HashSet<[u32; 3]> = HashSet::with_capacity(all_triangles.len());
-
-        let mut raw_edge_counts: HashMap<u64, u8> =
-            HashMap::with_capacity(if identity_weld {0} else {all_triangles.len() * 2});
-        // Welded edge state preserves the exact observed incidence class.
-        let mut welded_edges: HashMap<u64, WeldedEdgeIncidence> =
-            HashMap::with_capacity(all_triangles.len() * 2);
+        let mut faces = Vec::with_capacity(all_triangles.len());
+        let mut edges = Vec::with_capacity(all_triangles.len() * 3);
 
         let mut vol6 = 0.0f64;
 
@@ -1812,55 +1859,37 @@ pub fn analyze_geometry(
             if i0 == i1 || i1 == i2 || i2 == i0 || w0 == w1 || w1 == w2 || w2 == w0 || max_edge == 0.0 || altitude < rel_alt_tol {
                 degen_count += 1;
             } else {
-                // A repeated raw face always maps to the same welded
-                // triple. Its first occurrence already inserted that triple
-                // or matched a previous one, so one set detects both cases.
+                // A raw duplicate also has the same welded triple.
                 let mut weld_key = [w0, w1, w2];
                 weld_key.sort_unstable();
-                if !welded_face_set.insert(weld_key) {
-                    dup_face_count += 1;
-                }
+                faces.push(weld_key);
             }
-
-            // Raw edges
-            if !identity_weld {
-                for (u, v) in [(i0, i1), (i1, i2), (i2, i0)] {
-                    if u != v {
-                        let n = raw_edge_counts.entry(qa_edge_key(u,v)).or_insert(0);
-                        *n = (*n + 1).min(2);
-                    }
-                }
-            }
-
-            // Welded edges
-            for (u, v) in [(w0, w1), (w1, w2), (w2, w0)] {
-                if u != v {
-                    welded_edges.entry(qa_edge_key(u,v)).or_insert(WeldedEdgeIncidence::Empty).record(u < v);
-                }
-            }
+            // Even degenerate faces contribute their non-collapsed edges.
+            push_edges(&mut edges, [w0, w1, w2]);
         }
-
         let signed_volume = vol6 / 6.0;
 
-        let mut welded_boundary = 0usize;
-        let mut non_manifold = 0usize;
-        let mut bad_winding = 0usize;
+        // A run of N identical faces contributes N-1 duplicates.
+        faces.sort_unstable();
+        let dup_face_count = faces.windows(2).filter(|pair| pair[0] == pair[1]).count();
+        drop(faces);
 
-        for state in welded_edges.values() {
-            match state {
-                WeldedEdgeIncidence::FirstAscending | WeldedEdgeIncidence::FirstDescending => welded_boundary += 1,
-                WeldedEdgeIncidence::PairSame => bad_winding += 1,
-                WeldedEdgeIncidence::Many => non_manifold += 1,
-                WeldedEdgeIncidence::PairOpposite => {}
-                WeldedEdgeIncidence::Empty => unreachable!("edge state recorded immediately on insertion"),
+        let EdgeCounts {
+            boundary: welded_boundary,
+            non_manifold,
+            bad_winding,
+        } = count_edges(&mut edges);
+        let raw_boundary = if identity_weld {
+            welded_boundary
+        } else {
+            // Reuse the allocation. Raw edges only contribute a boundary count.
+            edges.clear();
+            for &tri in &all_triangles {
+                push_edges(&mut edges, tri);
             }
-        }
-
-        // Identity weld has exactly the same undirected incidence stream;
-        // the welded boundary count already proves the raw boundary count.
-        let raw_boundary = if identity_weld { welded_boundary } else {
-            raw_edge_counts.values().filter(|&&c| c == 1).count()
+            count_edges(&mut edges).boundary
         };
+        drop(edges);
         receipt.metrics.total_triangles += all_triangles.len();
         receipt.metrics.degenerate_triangles += degen_count;
         receipt.metrics.duplicate_faces += dup_face_count;

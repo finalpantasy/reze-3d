@@ -26,7 +26,7 @@ use rayon::prelude::*;
 use hit::{Allowed, Hit, Moving, Pair, Scan};
 use load::{put, Clip, Model, STILL};
 pub use holes::{holes, Holes};
-pub use load::{attach, check_inputs};
+pub use load::{attach, attach_json, check_inputs};
 pub use pieces::pieces;
 pub use report::{Depth, Finding, Report};
 pub use solid::closest;
@@ -58,10 +58,11 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
     let start = std::time::Instant::now();
     // stored numbers are rounded: a part drawn exactly this far away still counts as attached
     let o = &Options { tol: o.tol, gap: o.gap + 5e-5, fixed_gap: o.fixed_gap + 5e-5, all: o.all };
-    let model = load::load(glb)?;
+    let (model, root, bin) = load::with_shading(glb)?;
     let loaded = start.elapsed();
-    let (solids, shading): (Vec<Solid>, _) =
-        rayon::join(|| model.soups.par_iter().map(Solid::new).collect(), || shading::check(glb, &model));
+    // On one worker, free the header before building the acceleration structures.
+    let (shading, solids): (_, Vec<Solid>) =
+        rayon::join(|| shading::check(root, bin, &model), || model.soups.par_iter().map(Solid::new).collect());
     let trees = start.elapsed();
     let mut report = Report {
         triangles: solids.iter().map(|s| s.tris.len()).sum::<usize>() + model.skins.iter().map(|s| s.tris.len()).sum::<usize>(),
@@ -106,7 +107,7 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
     let link_of = |n: &str| model.notes.tracks.iter().find(|t| t.links.iter().any(|l| l.name == n));
     for t in &model.notes.touch {
         let same = link_of(&t.a).filter(|x| link_of(&t.b).is_some_and(|y| x.name == y.name));
-        let how = t.within.map_or(String::new(), |w| format!(" within {:.0} mm", w * 1e3));
+        let how = t.within.map_or(String::new(), |w| format!(" within {} mm", report::mm(w * 1e3, 0)));
         let line = same.map_or_else(|| format!("{} / {}{how}", t.a, t.b), |t| format!("links of {}, each with the next{how}", t.name));
         if !report.allowed.contains(&line) {
             report.allowed.push(line);
@@ -161,7 +162,7 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         let (x, y) = (who(*a, h.at), who(*b, h.at));
         report.findings.push(Finding {
             kind: "crossing",
-            what: format!("{x} and {y} pass through each other, at least {:.1} mm deep", h.depth * 1e3),
+            what: format!("{x} and {y} pass through each other, at least {} mm deep", report::mm(h.depth * 1e3, 1)),
             fix: rest_fix(&model, *a, *b, &x, &y, p, h),
             a: x,
             b: Some(y),
@@ -245,8 +246,8 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         let name = group_name(&model, g);
         report.findings.push(Finding {
             kind: "floating",
-            what: format!("{name} touches nothing, the nearest surface is {:.1} mm away", i.gap * 1e3),
-            fix: format!("move {name} to within {:.0} mm of what holds it, or add the pin or bracket that does", o.gap * 1e3),
+            what: format!("{name} touches nothing, the nearest surface is {} mm away", report::mm(i.gap * 1e3, 1)),
+            fix: format!("move {name} to within {} mm of what holds it, or add the pin or bracket that does", report::mm(o.gap * 1e3, 0)),
             a: name,
             depth_mm: i.gap * 1e3,
             at: (i.lo + i.hi) / 2.0,
@@ -271,10 +272,15 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
             });
             break;
         }
+        let nearest = if i.gap.is_nan() {
+            "not measured how far off".into()
+        } else {
+            format!("{} mm from the nearest surface (measured at {})", report::mm(i.gap * 1e3, 1), report::coordinates(i.near))
+        };
         report.findings.push(Finding {
             kind: "loose",
             warning: true,
-            what: format!("a {:.0} x {:.0} x {:.0} mm piece of {name} touches nothing, {}", size.x, size.y, size.z, if i.gap.is_nan() { "not measured how far off".into() } else { format!("{:.1} mm from the nearest surface (measured at {:.3}, {:.3}, {:.3})", i.gap * 1e3, i.near.x, i.near.y, i.near.z) }),
+            what: format!("a {} mm piece of {name} touches nothing, {nearest}", report::dimensions(size, 0)),
             fix: "move it until it touches, or make what holds it longer".into(),
             a: name,
             depth_mm: i.gap * 1e3,
@@ -332,18 +338,18 @@ fn almost(model: &Model, solids: &[Solid], joined: &loose::Joined, o: &Options, 
             });
             break;
         }
-        // rounded here, so that nothing is told as -0.00
-        let (size, by) = ((i.hi - i.lo) * 1e3, (i.push * 1e5).round() / 1e2 + 0.0);
+        let size = report::dimensions((i.hi - i.lo) * 1e3, 1);
         let with: Vec<&str> = i.parts[1..].iter().take(3).map(|&p| name(p)).collect();
         let with = if with.is_empty() { String::new() } else { format!(" with {}", with.join(", ")) };
         out.push(Finding {
             kind: "gap",
             warning: true,
-            what: format!("a {:.1} x {:.1} x {:.1} mm piece of {a}{with} hangs {:.2} mm off {}", size.x, size.y, size.z, i.gap * 1e3, if i.parts == [i.to] { "the rest of it" } else { name(i.to) }),
+            what: format!("a {size} mm piece of {a}{with} hangs {} mm off {}", report::mm(i.gap * 1e3, 2), if i.parts == [i.to] { "the rest of it" } else { name(i.to) }),
             fix: if told.contains(&i.off) {
                 "it hangs off another piece that hangs: close that gap first, then check again".into()
             } else {
-                format!("move {} by ({:.2}mm, {:.2}mm, {:.2}mm), a little more to sink it in", if with.is_empty() { "it" } else { "all of these together" }, by.x, by.y, by.z)
+                let [x, y, z] = i.push.to_array().map(|m| report::mm(m * 1e3, 2));
+                format!("move {} by ({x}mm, {y}mm, {z}mm), a little more to sink it in", if with.is_empty() { "it" } else { "all of these together" })
             },
             a,
             depth_mm: i.gap * 1e3,

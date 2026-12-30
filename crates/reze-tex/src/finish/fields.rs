@@ -72,12 +72,14 @@ struct Packet {
 #[derive(Clone, Copy)]
 pub(super) struct At<'a> {
     pub p: V,
+    /// Only where paint is gone is asked for, as past the edge of an island.
+    pub mask_only: bool,
     batch: Option<(&'a Packet, usize)>,
 }
 
 impl At<'_> {
     pub fn single(p: V) -> Self {
-        Self { p, batch: None }
+        Self { p, batch: None, mask_only: false }
     }
 
     pub fn grouped(self) -> bool {
@@ -149,7 +151,7 @@ pub(super) fn visit(
                 fields: Default::default(),
             };
             for (i, &(j, tri, p, n)) in block.iter().enumerate() {
-                shade(j, tri, At { p, batch: Some((&batch, i)) }, n);
+                shade(j, tri, At { p, batch: Some((&batch, i)), mask_only: false }, n);
             }
         }
     }

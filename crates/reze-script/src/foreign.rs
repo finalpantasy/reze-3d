@@ -43,7 +43,8 @@ pub const WORDS: &[(&[&str], &str, &str)] = &[
     (&["label", "write"], "text", "box(1m,40cm,2cm) |> paint(\"#2b4a3a\", 0.5) |> text(\"ABC\", 10cm, \"#f2ead8\", \"front\")"),
     (&["plane", "ground", "floor_plane", "rect", "rectangle", "quad"], "box", "box(4m, 2cm, 4m)"),
     (&["occlusion", "ao", "ambient_occlusion", "darken", "cavity"], "shade", "box(1m,1m,1m) |> paint(\"#8a2f2f\", 0.6) |> coat(ramp(\"up\", 10cm, 0cm), shade(0.6))"),
-    (&["weathering", "age", "scratches", "aged", "used"], "weathered", "box(1m,1m,1m) |> paint(\"#8a2f2f\", 0.6) |> weathered(0.4)"),
+    (&["weathering", "age", "scratches", "aged"], "weathered", "box(1m,1m,1m) |> paint(\"#8a2f2f\", 0.6) |> weathered(0.4)"),
+    (&["used", "used_paint", "worn_paint", "paint_wear", "edge_wear"], "worn", "box(1m,1m,1m) |> paint(\"#8a2f2f\", 0.5) |> worn(0.5, touch: near([50cm,50cm,50cm], 20cm))"),
 ];
 
 /// What a word from another tool is called here: (our word, an example).

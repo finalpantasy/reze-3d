@@ -47,6 +47,31 @@ fn mixed_batch_preserves_order_units_and_single_measurements() {
 }
 
 #[test]
+fn named_bounds_follow_the_last_successful_revision() {
+    let mut s = Server::default();
+    let out = std::env::temp_dir().join(format!("reze-batch-edit-{}.glb", std::process::id()));
+    let script = "let width = 1m\nshow box(width,1m,1m)";
+    let made = call(&mut s, "make", json!({"script":script,"out":out,"picture":false}));
+    assert_eq!(made["isError"], false, "{made}");
+    let check = |s: &mut Server, width: f64| {
+        let got = call(s, "measure", json!({"queries":[{"part":"body"}]}));
+        let part = &got["structuredContent"]["results"][0];
+        assert_eq!(part["triangles"], 12, "{got}");
+        assert!((part["size"][0].as_f64().unwrap() - width).abs() < 1e-6, "{got}");
+        let single = call(s, "measure", json!({"part":"body"}));
+        let text = single["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("size {width} 1 1")), "{text}");
+    };
+    check(&mut s, 1.);
+    let edit = |s: &mut Server, code| call(s, "edit", json!({"name":"width","code":code,"picture":false}));
+    assert_eq!(edit(&mut s, "1002mm")["isError"], false);
+    check(&mut s, 1.002);
+    assert_eq!(edit(&mut s, "missing_value")["isError"], true);
+    check(&mut s, 1.002);
+    std::fs::remove_file(out).unwrap();
+}
+
+#[test]
 fn invalid_batches_fail_before_loading_a_scene() {
     let mut s = Server::default();
     for (args, hint) in [

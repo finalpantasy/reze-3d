@@ -200,6 +200,10 @@ fn bevel_blur(src: &[f32], size: usize, radius: usize) -> Vec<f32> {
 
 /// Compute crisp 3x3 Scharr tangent-space normal map from continuous height field `[0..1]`.
 fn height_to_scharr_normals(height: &[f32], size: usize, strength: f32) -> Vec<u8> {
+    // Scharr differentiates per texel, but the relief is defined in normalized
+    // image coordinates. Retain the original 1024px calibration (and legacy
+    // smaller textures); restore the same slope when sampling more densely.
+    let strength = if size > 1024 { strength * (size as f32 / 1024.0) } else { strength };
     let mut out = vec![0u8; size * size * 3];
     let s = size as isize;
     let at = |x: isize, y: isize| -> f32 {
@@ -598,11 +602,83 @@ mod tests {
         }
     }
 
+    fn decoded_slope(normal: &[u8], axis: usize) -> f32 {
+        (normal[axis] as f32 - 127.5) / (normal[2] as f32 - 127.5)
+    }
+
+    /// The same smooth height ramp in normalized image coordinates needs the
+    /// same calibrated tangent slope, not one quarter of it at 4K.
+    #[test]
+    fn smooth_relief_slope_survives_higher_resolution() {
+        let strength = 2.4_f32 * 3.8;
+        let sample = |s: usize, axis: usize, sign: f32| {
+            let height: Vec<f32> = (0..s*s).map(|i| {
+                let v = if axis == 0 { i % s } else { i / s };
+                (0.5 + sign * 64.0 * ((v as f32 + 0.5) / s as f32 - 0.5)).clamp(0.0, 1.0)
+            }).collect();
+            let normals = height_to_scharr_normals(&height, s, strength);
+            let i = ((s/2)*s + s/2)*3;
+            decoded_slope(&normals[i..i+3], axis)
+        };
+        for axis in [0, 1] {
+            for sign in [-1.0, 1.0] {
+                let reference = sample(1024, axis, sign);
+                assert!((reference.abs() - 0.57).abs() < 0.02);
+                assert_eq!(reference.signum(), if axis == 0 { -sign } else { sign });
+                for size in [2048, 4096] {
+                    let actual = sample(size, axis, sign);
+                    eprintln!("ramp axis={axis} sign={sign} size={size}: 1024={reference:.5} actual={actual:.5}");
+                    assert!((actual-reference).abs() < 0.02, "resolution {size} changed the calibrated slope");
+                }
+            }
+        }
+    }
+
+    fn median_border_y_slope(raw: &RawMaps, s: usize) -> f32 {
+        let mut slopes = Vec::new();
+        for y in (0.078*s as f32).ceil() as usize..(0.083*s as f32).floor() as usize {
+            for x in (0.40*s as f32).ceil() as usize..(0.60*s as f32).floor() as usize {
+                let at = (y*s+x)*3;
+                slopes.push(decoded_slope(&raw.normal_rgb[at..at+3], 1));
+            }
+        }
+        slopes.sort_by(f32::total_cmp);
+        slopes[slopes.len()/2]
+    }
+
+    fn text_slope_p95(raw: &RawMaps, s: usize) -> f32 {
+        let mut slopes = Vec::new();
+        for y in (0.35*s as f32) as usize..(0.65*s as f32) as usize {
+            for x in (0.25*s as f32) as usize..(0.75*s as f32) as usize {
+                let at = (y*s+x)*3;
+                let px = &raw.normal_rgb[at..at+3];
+                slopes.push(decoded_slope(px,0).hypot(decoded_slope(px,1)));
+            }
+        }
+        slopes.sort_by(f32::total_cmp);
+        slopes[slopes.len()*95/100]
+    }
+
     #[test]
     fn relief_stickers_render_at_the_full_4096_they_were_asked_for() {
-        let raw = generate_relief_maps(4096, "relief_serial", "SN 1|2.4|2.400|1", &[], 7);
+        use sha2::{Digest,Sha256};
+        let generate = |size| generate_relief_maps(size, "relief_serial", "SN 1|2.4|2.400|1", &[], 7);
+        let raw = generate(4096);
         for map in [&raw.albedo_rgb, &raw.normal_rgb, &raw.orm_rgb] {
             assert_eq!(map.len(), 4096 * 4096 * 3);
         }
+        let low = generate(1024);
+        let small = generate(256);
+        for (size,maps) in [(256,&small),(1024,&low),(4096,&raw)] {
+            eprintln!("serial {size}: albedo={:x} normal={:x} orm={:x}", Sha256::digest(&maps.albedo_rgb), Sha256::digest(&maps.normal_rgb), Sha256::digest(&maps.orm_rgb));
+        }
+        let a = median_border_y_slope(&low,1024);
+        let b = median_border_y_slope(&raw,4096);
+        let text_a = text_slope_p95(&low,1024);
+        let text_b = text_slope_p95(&raw,4096);
+        eprintln!("actual border signed slope: 1024={a:.5} 4096={b:.5}; text p95: 1024={text_a:.5} 4096={text_b:.5}");
+        assert!(a.abs()>0.1 && text_a>0.05, "reference must have visible relief");
+        assert!(b.signum()==a.signum() && (b/a - 1.0).abs()<0.20, "4K bevel should keep the reference normal slope");
+        assert!((text_b/text_a - 1.0).abs()<0.30, "4K lettering should keep comparable normal tilt");
     }
 }

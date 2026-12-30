@@ -2953,6 +2953,7 @@ dependencies = [
  "reze-files",
  "reze-geom",
  "reze-io",
+ "reze-mocap",
  "reze-ops",
  "reze-protocol",
  "reze-scene",

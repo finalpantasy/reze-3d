@@ -169,6 +169,11 @@ impl Body {
         self.seek(p, far, like).map(|(at, t, far)| Hit { at, n: self.normal(t, at), far })
     }
 
+    /// The triangle nearest to a point, among those that look about the same way.
+    pub fn on(&self, p: V, far: f32, like: V) -> Option<usize> {
+        self.seek(p, far, Some(like)).map(|(_, t, _)| t)
+    }
+
     /// Counts the walls on the way out, in a direction that seldom runs along one.
     pub fn holds(&self, p: V) -> bool {
         let d = norm([0.5773, 0.7071, 0.4082]);

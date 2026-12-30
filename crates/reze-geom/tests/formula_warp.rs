@@ -188,3 +188,20 @@ fn far_too_fine_an_edge_is_refused_soon() {
     assert!(e.contains("max_edge"), "{e}");
     assert!(start.elapsed().as_secs() < 60, "took {:?}", start.elapsed());
 }
+
+#[test]
+fn rebuilt_bitangents_follow_green_up_on_both_sides_of_a_uv_mirror() {
+    for (v, sign) in [(1., -1.), (-1., 1.)] {
+        let mesh = MeshData {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            indices: vec![[0, 1, 2]],
+            normals: vec![[0., 0., 1.]; 3],
+            uvs: vec![[0., 0.], [1., 0.], [0., v]],
+            tangents: vec![[0., 1., 0., 1.]; 3],
+            ..Default::default()
+        };
+        let out = formula_warp_mesh(&mesh, [Some("x+0.1*y"), None, None], None, 38.).unwrap();
+        // The exporter and Blender both use cross(N,T)*w along decreasing V.
+        assert_eq!(out.tangents, [[1., 0., 0., sign]; 3]);
+    }
+}

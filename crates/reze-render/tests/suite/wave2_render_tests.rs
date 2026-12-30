@@ -233,3 +233,27 @@ fn clash_overlay_detects_overlap_and_renders_deterministic_png() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn oversized_preview_keeps_the_previous_image() {
+    let view = ExportSceneView::default();
+    let path = std::env::temp_dir().join(format!("reze-render-limits-{}.png", std::process::id()));
+    std::fs::write(&path, b"previous image").unwrap();
+    for (mode, height) in [(RenderMode::Pbr, 16_384), (RenderMode::Sheet2x2, 65_536)] {
+        let error = render_preview(&view, &path, 65_536, height, None, None, mode).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous image");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn oversized_shot_returns_a_size_error() {
+    use reze_render::{render_shots, Shot};
+    let view = ExportSceneView::default();
+    let shots = [Shot { yaw_deg: 35.0, pitch_deg: 20.0, focus: None }];
+    let error = render_shots(&view, None, 0.0, &shots, 65_536, 16_384).unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+    let ok = render_shots(&view, None, 0.0, &shots, 127, 95).unwrap();
+    assert_eq!(ok[0].len(), 127 * 95 * 4);
+}

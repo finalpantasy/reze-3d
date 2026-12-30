@@ -210,6 +210,8 @@ fn unwrap_uv_geom_op_validates_and_preserves_closed_manifold() {
         angle_threshold_deg: 45.0,
         tex_size: 512,
         padding_px: 4,
+        hidden: false,
+        marked: false,
     };
     let (mesh, _) = eval_geom_op(&op, true).expect("GeomOp::UnwrapUv");
     check_manifold_watertight(&mesh, "unwrap_uv_box");

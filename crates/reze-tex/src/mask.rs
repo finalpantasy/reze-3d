@@ -54,16 +54,23 @@ impl Grid {
         }
     }
     fn near(&self, p: V, mut f: impl FnMut(usize)) {
+        self.any(p, |i| { f(i); false });
+    }
+    fn any(&self, p: V, mut test: impl FnMut(usize) -> bool) -> bool {
         let c = self.key(p);
-        for z in -1..=1 {
-            for y in -1..=1 {
-                for x in -1..=1 {
-                    for &i in self.at.get(&[c[0] + x, c[1] + y, c[2] + z]).into_iter().flatten() {
-                        f(i as usize);
+        // key() saturates at the ends of i32. Clip the interval there
+        // so the last cell is visited once and the opposite end never is.
+        let neighbors = |i: i32| i.saturating_sub(1)..=i.saturating_add(1);
+        for z in neighbors(c[2]) {
+            for y in neighbors(c[1]) {
+                for x in neighbors(c[0]) {
+                    for &i in self.at.get(&[x, y, z]).into_iter().flatten() {
+                        if test(i as usize) { return true; }
                     }
                 }
             }
         }
+        false
     }
 }
 
@@ -73,6 +80,8 @@ impl Grid {
 pub(crate) struct SegmentGrid {
     grid: Grid,
     expanded: bool,
+    lo: [i32; 3],
+    hi: [i32; 3],
 }
 
 impl SegmentGrid {
@@ -81,6 +90,11 @@ impl SegmentGrid {
         for (i, (a, b)) in lines.enumerate() {
             grid.line(a, b, i);
         }
+        Self::from_grid(grid)
+    }
+
+    // Once spot placement or stroke construction is complete the set never changes.
+    fn from_grid(mut grid: Grid) -> Self {
         // Bound even the disjoint case to fewer than half a million indices.
         let expanded = grid.at.values().map(Vec::len).sum::<usize>() <= 16_384;
         if expanded {
@@ -99,14 +113,29 @@ impl SegmentGrid {
                 list.dedup();
             }
         }
-        Self { grid, expanded }
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        if expanded {
+            for key in grid.at.keys() {
+                for i in 0..3 {
+                    lo[i] = lo[i].min(key[i]);
+                    hi[i] = hi[i].max(key[i]);
+                }
+            }
+        }
+        Self { grid, expanded, lo, hi }
     }
 
     pub(crate) fn near(&self, p: V, mut visit: impl FnMut(usize)) {
         if !self.expanded {
             return self.grid.near(p, visit);
         }
-        if let Some(ids) = self.grid.at.get(&self.grid.key(p)) {
+        let key = self.grid.key(p);
+        // A short scratch covers very little of the sheet. Skip the hash
+        // lookup when this cell lies outside every expanded bucket.
+        if (0..3).any(|i| key[i] < self.lo[i] || key[i] > self.hi[i]) {
+            return;
+        }
+        if let Some(ids) = self.grid.at.get(&key) {
             for &i in ids {
                 visit(i as usize);
             }
@@ -114,11 +143,142 @@ impl SegmentGrid {
     }
 }
 
-
-
 #[cfg(test)]
 mod segment_tests {
     use super::*;
+
+    #[test]
+    fn early_rejection_stops_at_the_first_blocking_center() {
+        let mut grid = Grid::new(0.25);
+        for i in 0..30 { grid.put([0.; 3], i); }
+        let mut seen = Vec::new();
+        assert!(grid.any([0.; 3], |i| { seen.push(i); i == 2 }));
+        assert_eq!(seen, [0, 1, 2]);
+        assert!(!grid.any([0.5, 0., 0.], |_| panic!("distant cell")));
+    }
+
+    #[test]
+    fn compact_queries_never_wrap_to_the_other_side_of_the_grid() {
+        // A fine pattern on a mesh offset by a few kilometres can saturate
+        // a cell coordinate even though all positions and widths are finite.
+        for axis in 0..3 {
+            let mut grid = Grid::new(1e-6);
+            let mut ends = [[0.; 3]; 2];
+            ends[0][axis] = -3000.;
+            ends[1][axis] = 3000.;
+            for (i, &p) in ends.iter().enumerate() { grid.put(p, i); }
+            for (i, p) in ends.into_iter().enumerate() {
+                let mut found = Vec::new();
+                grid.near(p, |j| found.push(j));
+                assert_eq!(found, [i]);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_spots_visit_each_center_once_at_the_same_boundaries() {
+        let spot = |x, y, z| Spot { at: [x, y, z], n: [0., 0., 1.], r: 0.2 };
+        let list = [spot(0., 0., 0.), spot(-0.25, 0.1, 0.), spot(0.4, 0.3, -0.1), spot(0.1, 0., 0.)];
+        let index = SpotIndex::new(&list, 0.25);
+        assert!(matches!(index, SpotIndex::Packed { .. }));
+        let mut grid = Grid::new(0.25);
+        for (i, s) in list.iter().enumerate() { grid.put(s.at, i); }
+        for x in -6..=8 {
+            for y in -4..=8 {
+                for z in -6..=4 {
+                    let p = [x, y, z].map(|v| v as f32 / 8.0);
+                    let mut expected = Vec::new();
+                    grid.near(p, |i| expected.push(i));
+                    expected.sort_unstable();
+                    let mut hits = Vec::new();
+                    index.near(p, |i| hits.push(i));
+                    assert_eq!(hits, expected, "{p:?}");
+                }
+            }
+        }
+        for x in [1e3, 1e20] {
+            let distant = [spot(-x, 1., 0.), spot(x, 0., 0.)];
+            let index = SpotIndex::new(&distant, 0.25);
+            assert!(matches!(index, SpotIndex::Sparse(_)));
+            let mut found = Vec::new();
+            index.near(distant[1].at, |i| found.push(i));
+            assert_eq!(found, [1]);
+        }
+    }
+
+    #[test]
+    fn an_overfull_spot_cell_keeps_full_width_ids() {
+        let list: Vec<_> = (0..=u16::MAX as usize + 1)
+            .map(|_| Spot { at: [0.; 3], n: [0., 0., 1.], r: 0.1 })
+            .collect();
+        let index = SpotIndex::new(&list, 0.25);
+        assert!(matches!(index, SpotIndex::Sparse(_)));
+        let mut next = 0;
+        index.near([0.25, -0.25, 0.], |i| {
+            assert_eq!(i, next);
+            next += 1;
+        });
+        assert_eq!(next, list.len());
+        index.near([0.5, 0., 0.], |_| panic!("outside the neighborhood"));
+    }
+
+    #[test]
+    fn a_stroke_crossing_cells_is_visited_once_per_sample() {
+        let seg = Seg {
+            a: [-0.35, 0.0, 0.0], b: [0.35, 0.0, 0.0],
+            n: [0.0, 0.0, 1.0], s: [0.0, 1.0], w: [0.01; 2], end: [true; 2],
+        };
+        let path = Lines::new(vec![seg], 0.1);
+        let mut visits = 0;
+        path.each([0.0; 3], [0.0, 0.0, 1.0], 0.01, |_, _, _, _, _| visits += 1);
+        assert_eq!(visits, 1);
+    }
+
+    #[test]
+    fn spot_cutoff_preserves_surface_distances_through_the_boundary() {
+        let n = [0.0, 0.0, 1.0];
+        for reach in [1e-25f32, 1e-18, 1e-7, 0.01, 1.0, 1e18, 1e26] {
+            for delta in -20..=20 {
+                let chord = f32::from_bits((reach.to_bits() as i32 + delta) as u32);
+                let squared = chord * chord;
+                for angle in [0.0f32, 0.039, 0.041, 0.9, 1.56] {
+                    let d = over(squared.sqrt(), n, [0., angle.sin(), angle.cos()]);
+                    assert!(d >= reach || squared <= reach_squared(reach));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distance_queries_discard_unreachable_segments_but_keep_end_cuts() {
+        let path = Lines::new(vec![Seg {
+            a: [-0.35, 0.0, 0.0], b: [0.35, 0.0, 0.0],
+            n: [0.0, 0.0, 1.0], s: [0.0, 1.0], w: [0.01; 2], end: [true; 2],
+        }], 0.1);
+        let count = |p| {
+            let mut visits = 0;
+            path.each(p, [0.0, 0.0, 1.0], 0.01, |_, _, _, _, _| visits += 1);
+            visits
+        };
+        assert_eq!(count([0.0, 0.01, 0.0]), 1);
+        assert_eq!(count([0.0, 0.07, 0.0]), 0);
+        // End cuts can still change a round join on a neighboring segment.
+        assert_eq!(count([0.36, 0.07, 0.0]), 1);
+    }
+
+    #[test]
+    fn a_large_index_keeps_the_compact_neighborhood_search() {
+        let index = SegmentGrid::new(0.01, (0..16_385).map(|i| {
+            let p = [i as f32, 0.0, 0.0];
+            (p, p)
+        }));
+        assert!(!index.expanded);
+        for i in [0, 40, 16_384] {
+            let mut found = Vec::new();
+            index.near([i as f32, 0.0, 0.0], |id| found.push(id));
+            assert_eq!(found, [i]);
+        }
+    }
 
     #[test]
     fn expanded_lines_find_the_same_segments_once_across_cell_boundaries() {
@@ -157,22 +317,26 @@ fn over(d: f32, n: V, m: V) -> f32 {
     if half < 0.02 { d } else { d * half / half.sin() }
 }
 
+// A surface arc cannot be shorter than its chord. Pad the cutoff for
+// rounding at the boundary and for squared radii close to underflow.
+fn reach_squared(reach: f32) -> f32 {
+    (reach * reach * (1.0 + 16.0 * f32::EPSILON)).max(f32::MIN_POSITIVE)
+}
+
 struct Lines {
     seg: Vec<Seg>,
-    grid: Grid,
+    grid: SegmentGrid,
 }
 
 impl Lines {
     fn new(seg: Vec<Seg>, reach: f32) -> Lines {
-        let mut grid = Grid::new(reach);
-        for (i, s) in seg.iter().enumerate() {
-            grid.line(s.a, s.b, i);
-        }
+        let grid = SegmentGrid::new(reach, seg.iter().map(|s| (s.a, s.b)));
         Lines { seg, grid }
     }
 
     /// Distance to every stretch in reach that faces the same way: (stretch, distance, share, half width, how far past an end; -FAR beside the stretch, JOINT round its corner).
-    fn each(&self, p: V, n: V, mut f: impl FnMut(&Seg, f32, f32, f32, f32)) {
+    fn each(&self, p: V, n: V, reach: f32, mut f: impl FnMut(&Seg, f32, f32, f32, f32)) {
+        let reach2 = reach_squared(reach);
         self.grid.near(p, |i| {
             let g = &self.seg[i];
             // the far side of a thin sheet is close by, but not on this side
@@ -192,7 +356,13 @@ impl Lines {
             } else {
                 JOINT
             };
-            let far = over(along(p, add(g.a, scale(d, t))), n, g.n);
+            let offset = sub(p, add(g.a, scale(d, t)));
+            let squared = dot(offset, offset);
+            // A cut past an open end affects joins even beyond this stroke's width.
+            if past < 0.0 && squared > reach2 {
+                return;
+            }
+            let far = over(squared.sqrt(), n, g.n);
             let mix = |v: [f32; 2]| v[0] + (v[1] - v[0]) * t;
             f(g, far, mix(g.s), mix(g.w), past);
         });
@@ -205,6 +375,86 @@ struct Spot {
     r: f32,
 }
 
+/// A spot has exactly one center. Scatter its ID to the neighboring cells
+/// in two passes, without a separate allocation and hash lookup per bucket.
+enum SpotIndex {
+    Sparse(SegmentGrid),
+    Packed { cell: f32, lo: [i32; 3], dim: [usize; 3], starts: Vec<u32>, ids: Vec<u16> },
+}
+
+impl SpotIndex {
+    fn new(list: &[Spot], cell: f32) -> Self {
+        let mut grid = Grid::new(cell);
+        if let Some(index) = Self::pack(list, &grid) {
+            return index;
+        }
+        for (id, s) in list.iter().enumerate() { grid.put(s.at, id); }
+        Self::Sparse(if grid.at.len() <= 2048 {
+            SegmentGrid::from_grid(grid)
+        } else {
+            SegmentGrid { grid, expanded: false, lo: [0; 3], hi: [0; 3] }
+        })
+    }
+
+    fn pack(list: &[Spot], grid: &Grid) -> Option<Self> {
+        if list.is_empty() || list.len() > u16::MAX as usize { return None; }
+        let (mut lo, mut hi) = ([i32::MAX; 3], [i32::MIN; 3]);
+        for s in list {
+            let p = grid.key(s.at);
+            for i in 0..3 {
+                lo[i] = lo[i].min(p[i].checked_sub(1)?);
+                hi[i] = hi[i].max(p[i].checked_add(1)?);
+            }
+        }
+        let dim = [0, 1, 2].map(|i| (hi[i] as i64 - lo[i] as i64 + 1) as usize);
+        let n = dim.into_iter().try_fold(1usize, usize::checked_mul)?;
+        // Keep at most 4 MiB of offsets and avoid filling empty space
+        // between distant parts of a model.
+        if n == 0 || n > 1_048_576 || n > list.len() * 96 { return None; }
+        let [w, h, _] = dim;
+        let neighbors = |s: &Spot| {
+            let p = grid.key(s.at);
+            let [x, y, z] = [0, 1, 2].map(|i| (p[i] - lo[i] - 1) as usize);
+            let first = (z * h + y) * w + x;
+            (0..3).flat_map(move |dz| (0..3).flat_map(move |dy| {
+                let row = first + (dz * h + dy) * w;
+                row..row + 3
+            }))
+        };
+        let mut starts = vec![0u32; n + 1];
+        for s in list {
+            for i in neighbors(s) { starts[i] += 1; }
+        }
+        for i in 1..=n { starts[i] += starts[i - 1]; }
+        // Fill backward to leave start offsets and ascending IDs. The
+        // last offset stays at the total number of references.
+        let mut ids = vec![0; starts[n] as usize];
+        for (id, s) in list.iter().enumerate().rev() {
+            for i in neighbors(s) {
+                starts[i] -= 1;
+                ids[starts[i] as usize] = id as u16;
+            }
+        }
+        Some(Self::Packed { cell: grid.cell, lo, dim, starts, ids })
+    }
+
+    fn near(&self, p: V, mut visit: impl FnMut(usize)) {
+        match self {
+            Self::Sparse(grid) => grid.near(p, visit),
+            Self::Packed { cell, lo, dim, starts, ids } => {
+                let local = |i: usize| ((p[i] / cell).floor() as i32).wrapping_sub(lo[i]) as usize;
+                let (x, y, z) = (local(0), local(1), local(2));
+                let [w, h, d] = *dim;
+                if x >= w || y >= h || z >= d { return; }
+                let i = (z * h + y) * w + x;
+                for &id in &ids[starts[i] as usize..starts[i + 1] as usize] {
+                    visit(id as usize);
+                }
+            }
+        }
+    }
+}
+
 struct Glyph {
     lo: [f32; 2],
     hi: [f32; 2],
@@ -214,6 +464,7 @@ struct Glyph {
 }
 
 enum Node {
+    Picture(Gray, f32, [f32; 2], [f32; 2]),
     All,
     Ramp(V, f32, f32),
     Facing(V, f32),
@@ -226,7 +477,7 @@ enum Node {
     Noise(f32, f32, f32, u64),
     Stripe { lines: Lines, soft: f32, rough: f32, width: f32 },
     Streaks(Lines, f32, u64),
-    Spots(Vec<Spot>, Grid, u64),
+    Spots(Vec<Spot>, SpotIndex, u64),
     /// Size, the noise level for each share in even steps, where, seed.
     Chips(f32, Vec<f32>, Box<Node>, u64),
     Letters { glyphs: Vec<Glyph>, at: V, dir: V, right: V, up: V, deep: f32, bar: f32 },
@@ -470,7 +721,7 @@ fn streaks(body: &Body, from: &[V], length: f32, width: f32, seed: u64) -> Lines
     Lines::new(seg, reach * 1.6)
 }
 
-fn spots(body: &Body, size: f32, gap: f32, of: &Node, least: f32, px: f32, seed: u64) -> RezeResult<(Vec<Spot>, Grid)> {
+fn spots(body: &Body, size: f32, gap: f32, of: &Node, least: f32, px: f32, seed: u64) -> RezeResult<(Vec<Spot>, SpotIndex)> {
     let area: f64 = body.areas().iter().map(|a| *a as f64).sum();
     let want = area / (gap as f64 * gap as f64);
     if want > 400_000.0 {
@@ -482,22 +733,25 @@ fn spots(body: &Body, size: f32, gap: f32, of: &Node, least: f32, px: f32, seed:
     }
     let mut taken = Grid::new(gap);
     let mut kept: Vec<(V, V)> = Vec::new();
-    let mut tries = body.strew((want * 6.0).ceil() as usize + 8, seed);
+    let tries = body.strew((want * 6.0).ceil() as usize + 8, seed);
     // in a mixed order, so the choice does not run along the triangles
     let mut order: Vec<usize> = (0..tries.len()).collect();
     order.sort_by_key(|&i| crate::noise::splitmix64(seed ^ 0xABCD ^ (i as u64) << 1));
     for i in order {
         let (p, n) = tries[i];
-        let mut free = true;
-        taken.near(p, |j: usize| free &= along(kept[j].0, p) >= gap || dot(kept[j].1, n) < -0.3);
-        if free {
+        // A single earlier center can exclude this candidate.
+        let blocked = taken.any(p, |j| {
+            let (q, m) = kept[j];
+            !(along(q, p) >= gap || dot(m, n) < -0.3)
+        });
+        if !blocked {
             taken.put(p, kept.len());
             kept.push((p, n));
         }
     }
-    tries.clear();
+    drop(tries);
+    drop(taken);
     let mut out = Vec::new();
-    let mut grid = Grid::new(size * 0.5 * 1.9);
     for (i, (p, n)) in kept.into_iter().enumerate() {
         let w = of.at(p, n, px);
         let rnd = |j: u64| (crate::noise::splitmix64(seed ^ 0x51 ^ (i as u64) << 8 ^ j) >> 40) as f32 / 16_777_216.0;
@@ -505,9 +759,9 @@ fn spots(body: &Body, size: f32, gap: f32, of: &Node, least: f32, px: f32, seed:
             continue;
         }
         let r = 0.5 * (least + (size - least) * w) * (0.7 + 0.6 * rnd(2));
-        grid.put(p, out.len());
         out.push(Spot { at: p, n, r });
     }
+    let grid = SpotIndex::new(&out, size * 0.5 * 1.9);
     Ok((out, grid))
 }
 
@@ -634,11 +888,140 @@ fn ready(mask: &Mask, body: &Body, px: f32) -> RezeResult<Node> {
             let wide = glyphs.iter().map(|g| g.hi[0]).fold(0.0, f32::max) * 2.0;
             Node::Letters { glyphs, at: *at, dir, right, up: cross(dir, right), deep: wide.max(*height) * 0.6, bar: *height * 0.045 }
         }
+        Mask::Picture { size, .. } if !(*size > 0.0) || !size.is_finite() => return bad("a picture needs a size above zero"),
+        Mask::Picture { scan, map, size, turn, seed } => {
+            let h = crate::noise::splitmix64(*seed as u64);
+            let shift = [h & 0xffff, (h >> 16) & 0xffff].map(|x| if *seed == 0 { 0.0 } else { x as f32 / 65536.0 });
+            let (s, c) = turn.to_radians().sin_cos();
+            Node::Picture(Gray::load(scan, map)?, *size, [c, s], shift)
+        }
         Mask::Any(v) => Node::Any(all(v)?),
         Mask::Both(v) => Node::Both(all(v)?),
         Mask::Not(m) => Node::Not(ready(m, body, px)?.into()),
         Mask::Times(f, m) => Node::Times(if f.is_finite() { *f } else { 0.0 }, ready(m, body, px)?.into()),
     })
+}
+
+/// The gray of a picture, 0 to 1, read between its pixels and wrapping at its sides.
+pub(crate) struct Gray {
+    pub w: usize,
+    pub h: usize,
+    pub v: Vec<f32>,
+}
+
+impl Gray {
+    /// The map `map` of the scan `scan`.
+    pub fn load(scan: &str, map: &str) -> RezeResult<Gray> {
+        let path = crate::scan::map_path(scan, map)?;
+        let p = crate::picture::Picture::load(&path.to_string_lossy())?;
+        let v = p.rgba.iter().map(|c| (c[0] as f32 * 0.3 + c[1] as f32 * 0.5 + c[2] as f32 * 0.2) / 255.0).collect();
+        Ok(Gray { w: p.w, h: p.h, v })
+    }
+
+    /// `u` across and `v` down, in pictures.
+    pub fn at(&self, u: f32, v: f32) -> f32 {
+        let (x, y) = (u.rem_euclid(1.0) * self.w as f32 - 0.5, v.rem_euclid(1.0) * self.h as f32 - 0.5);
+        let (i, j) = (x.floor(), y.floor());
+        let (a, b) = (x - i, y - j);
+        let get = |i: f32, j: f32| self.v[(j as i64).rem_euclid(self.h as i64) as usize * self.w + (i as i64).rem_euclid(self.w as i64) as usize];
+        let top = get(i, j) * (1.0 - a) + get(i + 1.0, j) * a;
+        let low = get(i, j + 1.0) * (1.0 - a) + get(i + 1.0, j + 1.0) * a;
+        top * (1.0 - b) + low * b
+    }
+
+    /// Halve the dimensions while preserving the footprint of the whole scan.
+    pub fn halve(&self) -> Gray {
+        let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
+        if self.w % 2 != 0 || self.h % 2 != 0 {
+            // Along 2m + 1 pixels, output i covers three input pixels in
+            // proportions (m - i) : m : (i + 1). Keep single-pixel axes intact.
+            fn average(n: usize, i: usize, sample: impl Fn(usize) -> f32) -> f32 {
+                if n == 1 {
+                    return sample(0);
+                }
+                let a = sample(2 * i);
+                let b = sample(2 * i + 1);
+                if n % 2 == 0 {
+                    return (a + b) * 0.5;
+                }
+                let m = n / 2;
+                let c = sample(2 * i + 2);
+                (a * (m - i) as f32 + b * m as f32 + c * (i + 1) as f32) / n as f32
+            }
+            let v = (0..w * h).map(|k| {
+                average(self.h, k / w, |y| average(self.w, k % w, |x| self.v[y * self.w + x]))
+            }).collect();
+            return Gray { w, h, v };
+        }
+        let v = (0..w * h).map(|k| {
+            let i = (k / w * self.w + k % w) * 2;
+            let j = i + self.w;
+            (self.v[i] + self.v[i + 1] + self.v[j] + self.v[j + 1]) * 0.25
+        }).collect();
+        Gray { w, h, v }
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::Gray;
+
+    #[test]
+    fn shrinking_a_scan_keeps_the_last_row_and_column() {
+        let mut scan = Gray { w: 5, h: 3, v: vec![0.0; 15] };
+        scan.v[14] = 1.0;
+        let half = scan.halve();
+        assert_eq!((half.w, half.h), (2, 1));
+        assert_eq!(half.v[0], 0.0);
+        assert!((half.v[1] - 2.0 / 15.0).abs() < 1e-7, "{:?}", half.v);
+        assert!((half.halve().v[0] - 1.0 / 15.0).abs() < 1e-7);
+
+        // The center texel straddles two footprints.
+        let row = Gray { w: 5, h: 1, v: vec![0., 0., 1., 0., 0.] };
+        assert_eq!(row.halve().v, [0.2, 0.2]);
+        let column = Gray { w: 1, h: 5, v: row.v };
+        assert_eq!(column.halve().v, [0.2, 0.2]);
+    }
+
+    #[test]
+    fn repeated_shrinking_preserves_average_scan_coverage() {
+        for w in 1..=17 {
+            for h in 1..=17 {
+                let v: Vec<f32> = (0..w * h).map(|i| ((i * 13 + i / w) % 19) as f32 / 18.).collect();
+                let mean = v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64;
+                let mut scan = Gray { w, h, v };
+                for _ in 0..4 {
+                    scan = scan.halve();
+                }
+                assert_eq!(scan.v.len(), 1);
+                assert!((scan.v[0] as f64 - mean).abs() < 2e-7, "{w} by {h}");
+            }
+        }
+    }
+
+    #[test]
+    fn even_sized_scans_still_use_the_same_four_texels() {
+        let v: Vec<f32> = (0..24).map(|i| i as f32 / 23.).collect();
+        let g = Gray { w: 6, h: 4, v };
+        let half = g.halve();
+        assert_eq!((half.w, half.h), (3, 2));
+        for (out, i) in [0, 2, 4, 12, 14, 16].into_iter().enumerate() {
+            let v = &g.v[i..];
+            assert_eq!(half.v[out], (v[0] + v[1] + v[6] + v[7]) * 0.25);
+        }
+    }
+}
+
+/// Where a point lies on the flat side that faces most its way: across, and down.
+pub(crate) fn flat(p: V, n: V) -> [f32; 2] {
+    let a = n.map(f32::abs);
+    if a[2] >= a[0] && a[2] >= a[1] {
+        [p[0] * n[2].signum(), -p[1]]
+    } else if a[0] >= a[1] {
+        [-p[2] * n[0].signum(), -p[1]]
+    } else {
+        [p[0], p[2]]
+    }
 }
 
 /// 1 well inside, 0 well outside, for a distance `d` inside the edge.
@@ -650,6 +1033,11 @@ impl Node {
     fn at(&self, p: V, n: V, px: f32) -> f32 {
         match self {
             Node::All => 1.0,
+            Node::Picture(g, size, [c, s], shift) => {
+                let [x, y] = flat(p, n);
+                let tall = size * g.h as f32 / g.w as f32;
+                g.at((x * c - y * s) / size + shift[0], (x * s + y * c) / tall + shift[1])
+            }
             Node::Ramp(d, from, to) => {
                 let x = dot(p, *d);
                 let p_eff = px.max(1e-7);
@@ -692,7 +1080,7 @@ impl Node {
             Node::Part(b, reach) => b.nearest(p, *reach, None).map_or(0.0, |h| 1.0 - h.far / reach),
             Node::Lines(l, reach) => {
                 let mut best = *reach;
-                l.each(p, n, |_, d, _, _, _| best = best.min(d));
+                l.each(p, n, *reach, |_, d, _, _, _| best = best.min(d));
                 1.0 - best / reach
             }
             Node::Curved(b, bend, radius) => {
@@ -706,9 +1094,14 @@ impl Node {
             }
             Node::Stripe { lines, soft, rough, width } => {
                 let (mut beside, mut round, mut cut) = (0.0f32, 0.0f32, 1.0f32);
-                let ragged = if *rough > 0.0 { 1.0 + rough * (fbm3(p, width * 1.2, 3, 41) - 0.5) * 2.4 } else { 1.0 };
-                lines.each(p, n, |_, d, _, w, past| {
-                    let k = edge(w * ragged - d, *soft, px);
+                let mut ragged = None;
+                // The noise term ranges from -0.5 to 0.5 before scaling.
+                let reach = width * (0.5 + 0.6 * rough) + 0.5 * soft.max(px).max(1e-9);
+                lines.each(p, n, reach, |_, d, _, w, past| {
+                    let scale = ragged.get_or_insert_with(|| {
+                        if *rough > 0.0 { 1.0 + rough * (fbm3(p, width * 1.2, 3, 41) - 0.5) * 2.4 } else { 1.0 }
+                    });
+                    let k = edge(w * *scale - d, *soft, px);
                     if past == JOINT {
                         round = round.max(k);
                     } else if past == -FAR {
@@ -729,7 +1122,7 @@ impl Node {
             }
             Node::Streaks(lines, width, seed) => {
                 let (mut run, mut film) = (0.0f32, 0.0f32);
-                lines.each(p, n, |_, d, s, w, _| {
+                lines.each(p, n, *width, |_, d, s, w, _| {
                     if d >= w {
                         return;
                     }
@@ -750,11 +1143,14 @@ impl Node {
                 let mut best = 0.0f32;
                 grid.near(p, |i| {
                     let s = &list[i];
-                    if dot(n, s.n) < 0.0 {
+                    let reach = s.r * 1.5;
+                    let chord = sub(s.at, p);
+                    let squared = dot(chord, chord);
+                    if squared > reach_squared(reach) || dot(n, s.n) < 0.0 {
                         return;
                     }
-                    let d = over(along(p, s.at), n, s.n);
-                    if d < s.r * 1.5 {
+                    let d = over(squared.sqrt(), n, s.n);
+                    if d < reach {
                         let r = s.r * (1.0 + (fbm3(p, s.r * 1.3, 2, *seed + 9) - 0.5) * 1.1);
                         best = best.max(edge(r - d, s.r * 0.22, px));
                     }

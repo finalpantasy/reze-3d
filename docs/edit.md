@@ -25,6 +25,7 @@ Marks and face looks survive move, mirror, cut and bevel. Lines made by `knife` 
 - `stamp_rect(x,y,z, w,h, corner)`, `stamp_circle(x,y,z, r, sides)`, `stamp_grid(columns,rows, x,y,z, w,h, step across, step up, corner)`, `stamp(x,y,z, x,y,z, ...)`: draw an outline on the chosen faces without removing anything. x,y,z is the middle; it is projected straight onto the faces, so its depth does not matter.
 - `divide(size)`: cut each connected patch into an even grid, cells no larger than size. `dissolve()`: join flat neighbors into one face. `delete()`, then `fill()`. `bridge()`: exactly two faces (or open borders) become a tunnel or a joining bar.
 - `paint_sel`, `lacquer_sel`, `glow_sel`, `glass_sel`, `texture_sel`: same values as paint, lacquer, glow, glass, texture.
+- `unseen()`: the maker knows these faces are never seen (`faces("-z") |> unseen()`), so baked looks give them half the texels and the rest more.
 - `only()` keeps just the chosen faces, `only(5mm)` as a closed plate that thick. For a part of its own: `part lid = body |> faces("+y") |> only(5mm)` and `show body |> faces("+y") |> delete()`.
 
 ## Change edges

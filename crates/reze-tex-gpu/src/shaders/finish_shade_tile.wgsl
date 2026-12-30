@@ -1651,12 +1651,17 @@ fn cs_coat_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let on = load_sp_buf(0u, g.idx);
+    // Plain paint on lacquer keeps the relief beneath it. Depth still raises the edge.
+    var n = before.n;
+    if ((scene_pack[lb + 6u] & 2u) == 0u) {
+        n = norm3(lerp3(before.n, on.n, k));
+    }
     var out = ShadedPoint(
         lerp3(before.c, on.c, k),
         lerp1(before.r, on.r, k),
         lerp1(before.m, on.m, k),
         lerp1(before.ao, on.ao, k),
-        norm3(lerp3(before.n, on.n, k)),
+        n,
     );
     if (depth_m != 0.0) {
         let padded = i32(U.tile_rect.w);

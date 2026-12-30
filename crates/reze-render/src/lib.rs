@@ -713,10 +713,32 @@ fn ortho_tangent_for_normal(n: Vec3) -> Vec3 {
     (ref_v - n * n.dot(ref_v)).normalize_or(Vec3::X)
 }
 
+struct WorldPose<'a> {
+    nodes: Vec<Mat4>,
+    skins: HashMap<&'a str, Vec<Mat4>>,
+}
+
+fn world_pose<'a>(view: &ExportSceneView<'a>, clip: Option<&ClipDef>, time_s: f64) -> WorldPose<'a> {
+    let (tracks, duration) = build_clip_track_index(clip);
+    WorldPose {
+        nodes: compute_node_world_mats(&view.nodes, &tracks, duration, time_s),
+        skins: compute_skeleton_skin_mats(&view.skeletons, &tracks, duration, time_s),
+    }
+}
+
 fn build_world_triangles(
     view: &ExportSceneView<'_>,
     clip: Option<&ClipDef>,
     time_s: f64,
+    tex_index: &HashMap<&str, usize>,
+    frusta: &[FrustumPlanes],
+) -> RezeResult<(Vec<RenderTri>, Vec<MatEntry>, Vec<[Vec4; 3]>)> {
+    build_posed_triangles(view, world_pose(view, clip, time_s), tex_index, frusta)
+}
+
+fn build_posed_triangles(
+    view: &ExportSceneView<'_>,
+    pose: WorldPose<'_>,
     tex_index: &HashMap<&str, usize>,
     frusta: &[FrustumPlanes],
 ) -> RezeResult<(Vec<RenderTri>, Vec<MatEntry>, Vec<[Vec4; 3]>)> {
@@ -792,9 +814,7 @@ fn build_world_triangles(
         .collect::<RezeResult<Vec<_>>>()?;
     let mesh_map: HashMap<&str, PreppedMesh<'_>> = prepped_meshes.into_iter().collect();
 
-    let (clip_tracks, duration_s) = build_clip_track_index(clip);
-    let world_mats = compute_node_world_mats(&view.nodes, &clip_tracks, duration_s, time_s);
-    let skin_mats = compute_skeleton_skin_mats(&view.skeletons, &clip_tracks, duration_s, time_s);
+    let WorldPose { nodes: world_mats, skins: skin_mats } = pose;
 
     // Precompute exact triangle counts per node so we can allocate `tris` once and fill in parallel
     let mut node_tri_counts = Vec::with_capacity(view.nodes.len());
@@ -1376,12 +1396,11 @@ fn build_tri_chunk_bounds(tris: &[RenderTri]) -> Vec<TriChunkBound> {
 }
 
 // Bound the posed instance in world space, including rotations, reflections
-// and nonuniform parent scales. Keep uncertain cases for normal projection.
-fn instance_visible(
+// and nonuniform parent scales.
+fn instance_bounds(
     (lo, hi): ([f32; 3], [f32; 3]),
     world: Mat4,
-    frusta: &[FrustumPlanes],
-) -> bool {
+) -> Option<(Vec3, Vec3)> {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     for x in [lo[0], hi[0]] {
@@ -1389,13 +1408,23 @@ fn instance_visible(
             for z in [lo[2], hi[2]] {
                 let p = world.transform_point3(Vec3::new(x, y, z));
                 if !p.is_finite() {
-                    return true;
+                    return None;
                 }
                 min = min.min(p);
                 max = max.max(p);
             }
         }
     }
+    Some((min, max))
+}
+
+fn instance_visible(
+    bounds: ([f32; 3], [f32; 3]),
+    world: Mat4,
+    frusta: &[FrustumPlanes],
+) -> bool {
+    // Keep uncertain cases for normal projection.
+    let Some((min, max)) = instance_bounds(bounds, world) else { return true };
     frusta.iter().any(|f| f.aabb_visible(min, max))
 }
 
@@ -1499,6 +1528,50 @@ fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
+// Quantize the display curve with the renderer's actual f32 cutoffs. The
+// steepest segment advances by less than one byte per 1/4096 linear step.
+// A coarse lookup and one comparison therefore give the exact rounded byte.
+struct DisplayCurve {
+    low: [u8; 4096],
+    next: [f32; 256],
+}
+
+impl DisplayCurve {
+    fn get() -> &'static Self {
+        static CURVE: OnceLock<DisplayCurve> = OnceLock::new();
+        CURVE.get_or_init(|| {
+            let code = |x| (linear_to_srgb(x) * 255.0).round() as u8;
+            let mut next = [f32::INFINITY; 256];
+            let low = std::array::from_fn(|i| {
+                let start = i as f32 / 4096.0;
+                let end = (i + 1) as f32 / 4096.0;
+                let base = code(start);
+                if base != code(end) {
+                    let (mut a, mut b) = (start.to_bits(), end.to_bits());
+                    while b - a > 1 {
+                        let mid = a + (b - a) / 2;
+                        if code(f32::from_bits(mid)) == base {
+                            a = mid;
+                        } else {
+                            b = mid;
+                        }
+                    }
+                    next[base as usize] = f32::from_bits(b);
+                }
+                base
+            });
+            Self { low, next }
+        })
+    }
+
+    #[inline]
+    fn byte(&self, x: f32) -> u8 {
+        let x = x.clamp(0.0, 1.0);
+        let base = self.low[((x * 4096.0) as usize).min(4095)];
+        base + u8::from(x >= self.next[base as usize])
+    }
+}
+
 #[inline]
 fn studio_backdrop_rgb(y: u32, vp_h: u32) -> [u8; 4] {
     let t = y as f32 / vp_h.max(1) as f32;
@@ -1588,14 +1661,19 @@ fn shade_pbr(
         n = -n;
     }
     let n_dot_v = n.dot(v).max(1e-4);
-    let f0 = Vec3::splat(0.04).lerp(base_lin, metallic);
+    // Use aligned lanes for independent color operations. Keep geometry
+    // and all dot products in their existing three-component precision.
+    use glam::Vec3A;
+    let base_lin = Vec3A::from(base_lin);
+    let f0 = Vec3A::splat(0.04).lerp(base_lin, metallic);
     let diffuse_albedo = base_lin * (1.0 - metallic);
     let a = roughness * roughness;
     let a2 = a * a;
     let k_smith = ((roughness + 1.0) * (roughness + 1.0)) / 8.0;
 
+    let g1_v = n_dot_v / (n_dot_v * (1.0 - k_smith) + k_smith);
     let lights = studio_lights();
-    let mut color = Vec3::ZERO;
+    let mut color = Vec3A::ZERO;
     for &(l_dir, l_rad) in lights {
         let n_dot_l = n.dot(l_dir).max(0.0);
         if n_dot_l <= 0.0 {
@@ -1607,35 +1685,35 @@ fn shade_pbr(
 
         let denom = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
         let ndf = a2 / (std::f32::consts::PI * denom * denom + 1e-6);
-        let g1_v = n_dot_v / (n_dot_v * (1.0 - k_smith) + k_smith);
         let g1_l = n_dot_l / (n_dot_l * (1.0 - k_smith) + k_smith);
         let g = g1_v * g1_l;
-        let fresnel = f0 + (Vec3::ONE - f0) * (1.0 - h_dot_v).powi(5);
+        let fresnel = f0 + (Vec3A::ONE - f0) * (1.0 - h_dot_v).powi(5);
         let spec = (ndf * g * fresnel) / (4.0 * n_dot_v * n_dot_l + 1e-4);
         // The albedo already carries (1 - metallic); it must not be applied a second time.
-        let kd = Vec3::ONE - fresnel;
+        let kd = Vec3A::ONE - fresnel;
         let diff = kd * diffuse_albedo / std::f32::consts::PI;
-        color += (diff + spec) * l_rad * n_dot_l;
+        color += (diff + spec) * Vec3A::from(l_rad) * n_dot_l;
     }
 
     // Studio hemisphere sky-to-ground gradient + soft specular cyclorama reflection
-    let sky = Vec3::new(0.46, 0.50, 0.56);
-    let ground = Vec3::new(0.22, 0.22, 0.24);
+    let sky = Vec3A::new(0.46, 0.50, 0.56);
+    let ground = Vec3A::new(0.22, 0.22, 0.24);
     let hemi = ground.lerp(sky, n.y * 0.5 + 0.5);
     let refl = Vec3::new(-v.x, -v.y, -v.z) + n * (2.0 * n.dot(v));
     let env_spec = ground.lerp(sky * 1.45, refl.y * 0.5 + 0.5);
-    let fresnel_env = f0 + (Vec3::splat(1.0 - roughness * 0.65) - f0) * (1.0 - n_dot_v).powi(5);
+    let fresnel_env = f0 + (Vec3A::splat(1.0 - roughness * 0.65) - f0) * (1.0 - n_dot_v).powi(5);
     color += (diffuse_albedo * hemi + fresnel_env * env_spec * 0.52) * (ao * ao_ssao);
-    color += Vec3::from_array(mat.emissive);
+    color += Vec3A::from_array(mat.emissive);
 
     // ACES-like filmic tone mapping
-    let mapped = (color * (2.51 * color + Vec3::splat(0.03)))
-        / (color * (2.43 * color + Vec3::splat(0.59)) + Vec3::splat(0.14));
+    let mapped = (color * (2.51 * color + Vec3A::splat(0.03)))
+        / (color * (2.43 * color + Vec3A::splat(0.59)) + Vec3A::splat(0.14));
 
+    let curve = DisplayCurve::get();
     [
-        (linear_to_srgb(mapped.x) * 255.0).round() as u8,
-        (linear_to_srgb(mapped.y) * 255.0).round() as u8,
-        (linear_to_srgb(mapped.z) * 255.0).round() as u8,
+        curve.byte(mapped.x),
+        curve.byte(mapped.y),
+        curve.byte(mapped.z),
         (alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
     ]
 }
@@ -1892,17 +1970,12 @@ fn compute_pixel_ssao(
         for &(off_a, off_b) in offs {
             let z_a = view_z_buf[(ci + off_a) as usize];
             let z_b = view_z_buf[(ci + off_b) as usize];
-            if !z_a.is_finite() || !z_b.is_finite() {
-                continue;
-            }
             let dz_a = z_c - z_a;
             let dz_b = z_c - z_b;
-            let max_abs = dz_a.abs().max(dz_b.abs());
-            if max_abs >= contact_range {
-                continue;
-            }
+            // Flat, convex and missing (+infinity) taps contribute nothing.
+            // Test concavity before calculating the attenuation range.
             let conc = 0.5 * (dz_a + dz_b);
-            if conc > dz_min {
+            if conc > dz_min && dz_a.abs().max(dz_b.abs()) < contact_range {
                 let max_dz = dz_a.max(dz_b).max(0.0);
                 let range_w = (1.0 - max_dz * inv_range).clamp(0.0, 1.0);
                 let strength = ((conc - dz_min) * inv_strength_den).clamp(0.0, 1.0);
@@ -1928,17 +2001,12 @@ fn compute_pixel_ssao(
             }
             let z_a = view_z_buf[(ya as u32 * vp_w + xa as u32) as usize];
             let z_b = view_z_buf[(yb as u32 * vp_w + xb as u32) as usize];
-            if !z_a.is_finite() || !z_b.is_finite() {
-                continue;
-            }
             let dz_a = z_c - z_a;
             let dz_b = z_c - z_b;
-            let max_abs = dz_a.abs().max(dz_b.abs());
-            if max_abs >= contact_range {
-                continue;
-            }
+            // Flat, convex and missing (+infinity) taps contribute nothing.
+            // Test concavity before calculating the attenuation range.
             let conc = 0.5 * (dz_a + dz_b);
-            if conc > dz_min {
+            if conc > dz_min && dz_a.abs().max(dz_b.abs()) < contact_range {
                 let max_dz = dz_a.max(dz_b).max(0.0);
                 let range_w = (1.0 - max_dz * inv_range).clamp(0.0, 1.0);
                 let strength = ((conc - dz_min) * inv_strength_den).clamp(0.0, 1.0);
@@ -2045,9 +2113,7 @@ fn render_viewport(
     for y in 0..vp_h {
         let bg = viewport_backdrop_rgb(y, vp_h, pass);
         let row = &mut pixels[(y * vp_w * 4) as usize..((y + 1) * vp_w * 4) as usize];
-        for px in row.chunks_exact_mut(4) {
-            px.copy_from_slice(&bg);
-        }
+        row.as_chunks_mut::<4>().0.fill(bg);
     }
 
     let mut stats = RenderCullStats {
@@ -2827,7 +2893,7 @@ fn blit_quadrant(
     }
 }
 
-fn compute_bounds_from_chunks(chunks: &[TriChunkBound]) -> (Vec3, f32) {
+fn chunk_center_half(chunks: &[TriChunkBound]) -> Option<(Vec3, Vec3)> {
     let mut mn = Vec3::splat(f32::INFINITY);
     let mut mx = Vec3::splat(f32::NEG_INFINITY);
     let mut any = false;
@@ -2838,11 +2904,14 @@ fn compute_bounds_from_chunks(chunks: &[TriChunkBound]) -> (Vec3, f32) {
             mx = mx.max(cb.max);
         }
     }
-    if !any {
+    any.then(|| ((mn + mx) * 0.5, (mx - mn) * 0.5))
+}
+
+fn compute_bounds_from_chunks(chunks: &[TriChunkBound]) -> (Vec3, f32) {
+    let Some((center, half)) = chunk_center_half(chunks) else {
         return (Vec3::ZERO, 1.0);
-    }
-    let center = (mn + mx) * 0.5;
-    let radius = ((mx - mn) * 0.5).length();
+    };
+    let radius = half.length();
     let radius = if radius.is_finite() { radius.max(0.02) } else { 1.0 };
     (center, radius)
 }
@@ -2925,6 +2994,18 @@ fn refuse_unsupported_imported_preview(view:&ExportSceneView<'_>, full_material:
     Ok(())
 }
 
+// Viewport and sheet row offsets are measured in RGBA bytes using u32.
+// Check the full image before allocating a quadrant or preparing any scene data.
+fn check_rgba_extent(width: u32, height: u32) -> RezeResult<()> {
+    let bytes = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(4));
+    if bytes.is_none_or(|n| isize::try_from(n).is_err()) {
+        return Err(RezeError::invalid(format!(
+            "picture {width}x{height} is too large for the RGBA buffer"
+        )));
+    }
+    Ok(())
+}
+
 pub fn render_preview(
     view: &ExportSceneView<'_>,
     out_path: &Path,
@@ -2970,6 +3051,7 @@ pub fn render_preview_with_options(
             "Sheet2x2 preview requires width >= 2 and height >= 2",
         ));
     }
+    check_rgba_extent(width, height)?;
     refuse_unsupported_imported_preview(view, matches!(mode, RenderMode::Pbr | RenderMode::Sheet2x2))?;
     let t0 = Instant::now();
 
@@ -3290,6 +3372,26 @@ pub fn render_preview_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_bytes_match_every_srgb_rounding_boundary() {
+        let curve = DisplayCurve::get();
+        let check = |x: f32| {
+            assert_eq!(curve.byte(x), (linear_to_srgb(x) * 255.0).round() as u8, "{x}");
+        };
+        for &edge in &curve.next[..255] {
+            assert!(edge.is_finite());
+            for i in edge.to_bits() - 2..=edge.to_bits() + 2 {
+                check(f32::from_bits(i));
+            }
+        }
+        for i in 0..=65536 {
+            check(i as f32 / 65536.0);
+        }
+        for x in [f32::NEG_INFINITY, -0.2, 0.0031308, 1.1, f32::INFINITY, f32::NAN] {
+            check(x);
+        }
+    }
 
     #[test]
     fn bilinear_sampling_interpolates_smoothly() {

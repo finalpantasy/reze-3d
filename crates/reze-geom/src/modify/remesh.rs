@@ -1,7 +1,7 @@
 //! Fewer triangles (decimate) and even triangles (remesh).
 
 use super::surface::Bvh;
-use super::topo::{is_watertight, Topo, CREASE_DEG};
+use super::topo::{is_watertight, Deform, Topo, CREASE_DEG};
 use super::{bad, budget};
 use crate::csg::{each_edge_has_two_sides, equal_points, Edges, FastMap};
 use crate::normals_uv::{apply_crease_normals, apply_project_uv};
@@ -18,15 +18,80 @@ pub(super) fn decimate(
     triangles: Option<u32>,
     warnings: &mut Vec<String>,
 ) -> RezeResult<MeshData> {
-    let topo = Topo::of(base);
+    if !base.mat_slots.is_empty() && base.mat_slots.len() != base.indices.len() {
+        return Err(bad(format!(
+            "decimate received {} material slots for {} triangles",
+            base.mat_slots.len(), base.indices.len()
+        )));
+    }
+    let start = warnings.len();
+    let (mut out, want, mut missing) = reduced(base, ratio, triangles, warnings)?;
+    // Some imported surfaces have inward winding despite the flag.
+    // Only carry the closed flag when the input meets its volume contract.
+    let solid = base.closed && base.signed_volume() > 0.0;
+    let usable = |m: &MeshData| {
+        if m.indices.is_empty() {
+            return base.indices.is_empty();
+        }
+        if solid {
+            return m.signed_volume() > 0.0 && is_watertight(m);
+        }
+        is_watertight(m) || !is_watertight(base)
+    };
+    if missing.is_none() && usable(&out) {
+        out.closed = solid;
+        return Ok(out);
+    }
+    let reason = |slot| match slot {
+        Some(s) => format!("preserve material slot {s} on a retained piece"),
+        None => "keep the surface intact".to_owned(),
+    };
+    drop(out);
+    warnings.truncate(start);
+
+    // An aggressive target can flatten a solid into two coincident sheets,
+    // or remove every piece. Retry halfway back on a logarithmic scale.
+    let more = (want as f64 * base.indices.len() as f64).sqrt().ceil() as usize;
+    if want < more && more < base.indices.len() {
+        let (mut safer, _, retry_missing) = reduced(base, None, Some(more as u32), warnings)?;
+        if retry_missing.is_none() && usable(&safer) {
+            safer.closed = solid;
+            warnings.push(format!(
+                "decimate kept {} triangles to {} (requested {want})", safer.indices.len(), reason(missing)
+            ));
+            return Ok(safer);
+        }
+        missing = missing.or(retry_missing);
+        warnings.truncate(start);
+    }
+    base.validate()?;
+    warnings.push(format!(
+        "decimate kept the original to {} (requested {want} triangles)", reason(missing)
+    ));
+    Ok(base.clone())
+}
+
+fn reduced(
+    base: &MeshData,
+    ratio: Option<f64>,
+    triangles: Option<u32>,
+    warnings: &mut Vec<String>,
+) -> RezeResult<(MeshData, usize, Option<u16>)> {
+    let (mut buf, mut corner) = Deform::new(base)?.for_reduction();
     let want = match (ratio, triangles) {
-        (Some(r), None) if r > 0.0 && r <= 1.0 => (topo.t.len() as f64 * r).round() as usize,
+        (Some(r), None) if r > 0.0 && r <= 1.0 => (buf.indices.len() as f64 * r).round() as usize,
         (None, Some(n)) if n > 0 => n as usize,
         _ => return Err(bad("decimate needs a ratio in (0, 1] or a triangle count")),
     }
-    .clamp(4, topo.t.len().max(4));
-    let buf = topo.buffers();
-    drop(topo);
+    .clamp(4, buf.indices.len().max(4));
+    if buf.indices.len() < base.indices.len() && !base.mat_slots.is_empty() {
+        let retained: HashSet<_> = buf.mat_slots.iter().copied().collect();
+        if let Some(slot) = base.mat_slots.iter().find(|&s| !retained.contains(s)) {
+            return Err(bad(format!("decimate: the initial weld would erase material slot {slot}")));
+        }
+    }
+    let first = buf.mat_slots.first().copied().unwrap_or(0);
+    let slots = split_materials(&mut buf, &mut corner);
     let mut out = unfolded(&buf.positions, &buf.indices, want, fewer(&buf.positions, &buf.indices, want, PART)?)?;
     if out.len() > want + want / 10 {
         // many loose pieces (bolts, chain links) can't each go below a few triangles: leave out the smallest
@@ -35,11 +100,26 @@ pub(super) fn decimate(
             out = less;
         }
     }
-    let piece = pieces(buf.positions.len(), &buf.indices);
+    let piece = pieces(corner, &buf.indices);
     out = unpressed(&buf.positions, &buf.indices, &piece, want, out)?;
-    let all = pieces_in(&piece, &buf.indices);
-    let gone = all - pieces_in(&piece, &out);
-    drop(piece);
+    let all = pieces_in(&piece, &buf.indices).0;
+    let (kept, alive) = pieces_in(&piece, &out);
+    let gone = all - kept;
+    // Removed loose parts are reported below. On each retained part,
+    // preserve at least one face of every assigned material.
+    let check_labels = !slots.is_empty() || kept > 1;
+    let mut needed = FastMap::default();
+    if check_labels {
+        let mut previous = None;
+        for (t, &slot) in buf.indices.iter().zip(&buf.mat_slots) {
+            let p = piece[t[0] as usize];
+            if previous != Some((p, slot)) && alive[p as usize] {
+                needed.insert((p, slot), ());
+                previous = Some((p, slot));
+            }
+        }
+    }
+    drop(alive);
     if gone > 0 {
         warnings.push(format!(
             "decimate left out {gone} of {all} loose pieces to come down to {} triangles; ask for more to keep them",
@@ -48,7 +128,14 @@ pub(super) fn decimate(
     }
     let mut remap = vec![u32::MAX; buf.positions.len()];
     let mut m = MeshData::default();
+    let mut labels = Vec::new();
     for tri in out {
+        if !slots.is_empty() {
+            let [a, b, c] = tri.map(|v| slots[v as usize]);
+            if a != b || b != c {
+                return Err(bad("decimate would cross a material seam; ask for more triangles"));
+            }
+        }
         let t = [0, 1, 2].map(|k| {
             let i = tri[k] as usize;
             if remap[i] == u32::MAX {
@@ -56,14 +143,18 @@ pub(super) fn decimate(
                 m.positions.push(buf.positions[i]);
                 m.normals.push(buf.normals[i]);
                 m.uvs.push(buf.uvs[i]);
+                if !buf.colors.is_empty() {
+                    m.colors.push(buf.colors[i]);
+                }
+                if check_labels {
+                    labels.push((piece[i], slots.get(i).copied().unwrap_or(first)));
+                }
             }
             remap[i]
         });
         m.indices.push(t);
     }
-    // one look per piece; keep the first
-    m.mat_slots = vec![buf.mat_slots.first().copied().unwrap_or(0); m.indices.len()];
-    drop((buf, remap));
+    drop((buf, remap, slots, piece));
     if m.indices.len() > want + want / 10 {
         warnings.push(format!(
             "decimate stopped at {} triangles; the shape can't go down to {want}",
@@ -73,18 +164,68 @@ pub(super) fn decimate(
     let full = m.indices.clone();
     if drop_slivers(&mut m) && !(each_edge_has_two_sides(base, &equal_points(base)) && m.indices.len() >= 4) {
         // parts that touch along an edge came with the shape
-        m.mat_slots = vec![m.mat_slots.first().copied().unwrap_or(0); full.len()];
         m.indices = full;
     }
-    let m = apply_crease_normals(&m, CREASE_DEG)?;
-    if !is_watertight(&m) && is_watertight(base) {
-        warnings.push("decimate could not keep the surface closed; ask for more triangles".into());
+    if check_labels {
+        // Sliver cleanup may have removed the last face of a material or
+        // an entire small piece after the loose-piece count was taken.
+        m.mat_slots = m.indices.iter().map(|t| {
+            let label = labels[t[0] as usize];
+            if !needed.is_empty() {
+                needed.remove(&label);
+            }
+            label.1
+        }).collect();
+        if let Some(missing) = needed.keys().map(|k| k.1).min() {
+            return Ok((m, want, Some(missing)));
+        }
+    } else {
+        m.mat_slots = vec![first; m.indices.len()];
     }
-    Ok(m)
+    let m = apply_crease_normals(&m, CREASE_DEG)?;
+    Ok((m, want, None))
+}
+
+/// The reducer respects attribute seams represented by distinct indices.
+/// Give each vertex one material, splitting only vertices on a boundary.
+/// A uniform material needs no per-vertex table.
+fn split_materials(m: &mut MeshData, corner: &mut Vec<u32>) -> Vec<u16> {
+    let first = m.mat_slots.first().copied().unwrap_or(0);
+    if m.mat_slots.iter().all(|&s| s == first) {
+        return Vec::new();
+    }
+    let mut slots = vec![0; m.positions.len()];
+    for (t, &slot) in m.indices.iter().zip(&m.mat_slots) {
+        for &i in t {
+            slots[i as usize] = slot;
+        }
+    }
+    let mut extra = FastMap::default();
+    for (t, &slot) in m.indices.iter_mut().zip(&m.mat_slots) {
+        for v in t {
+            let i = *v as usize;
+            if slots[i] == slot {
+                continue;
+            }
+            *v = *extra.entry((*v, slot)).or_insert_with(|| {
+                let next = m.positions.len() as u32;
+                m.positions.push(m.positions[i]);
+                m.normals.push(m.normals[i]);
+                m.uvs.push(m.uvs[i]);
+                if !m.colors.is_empty() {
+                    m.colors.push(m.colors[i]);
+                }
+                slots.push(slot);
+                corner.push(corner[i]);
+                next
+            });
+        }
+    }
+    slots
 }
 
 /// The lowest corner of the piece each corner belongs to. Pieces share no corner.
-fn pieces(corners: usize, tris: &[[u32; 3]]) -> Vec<u32> {
+fn pieces(mut piece: Vec<u32>, tris: &[[u32; 3]]) -> Vec<u32> {
     fn top(piece: &mut [u32], mut c: u32) -> u32 {
         while piece[c as usize] != c {
             piece[c as usize] = piece[piece[c as usize] as usize];
@@ -92,20 +233,23 @@ fn pieces(corners: usize, tris: &[[u32; 3]]) -> Vec<u32> {
         }
         c
     }
-    let mut piece: Vec<u32> = (0..corners as u32).collect();
     for t in tris {
         for (a, b) in [(t[0], t[1]), (t[1], t[2])] {
             let (a, b) = (top(&mut piece, a), top(&mut piece, b));
             piece[a.max(b) as usize] = a.min(b);
         }
     }
-    (0..corners as u32).map(|c| top(&mut piece, c)).collect()
+    for c in 0..piece.len() {
+        piece[c] = top(&mut piece, c as u32);
+    }
+    piece
 }
 
-/// How many pieces have triangles here.
-fn pieces_in(piece: &[u32], tris: &[[u32; 3]]) -> usize {
+/// Count and mark the pieces that have triangles here.
+fn pieces_in(piece: &[u32], tris: &[[u32; 3]]) -> (usize, Vec<bool>) {
     let mut seen = vec![false; piece.len()];
-    tris.iter().filter(|t| !std::mem::replace(&mut seen[piece[t[0] as usize] as usize], true)).count()
+    let count = tris.iter().filter(|t| !std::mem::replace(&mut seen[piece[t[0] as usize] as usize], true)).count();
+    (count, seen)
 }
 
 /// Taking an edge from a small solid can press it flat: two triangles back to back, which flicker.

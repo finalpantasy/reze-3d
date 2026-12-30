@@ -482,6 +482,7 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
     if let Some(p) = out {
         let failed = |e: String| format!("failed on '{p}': {e}");
         let mut check_input = None;
+        let mut plain_on_disk = false;
         let usd = reze_export::is_usda_path(Path::new(p));
         if !made.models.is_empty() && (usd || emit.is_some() || reze_io::is_print(Path::new(p))) {
             return Err(format!("{script}: line {}: model(..) goes into .glb files only, without --emit", made.models[0].line));
@@ -510,10 +511,12 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
             lods,
             notes: notes.as_ref(),
             check: check && !print,
+            stream_plain: made.models.is_empty(),
         };
         let saved = save(&store, finished.as_ref(), place.path(), plan, &mut clock)
             .map_err(|e| format!("{script}: {}", e.replace(&*place.path().to_string_lossy(), p)))?;
         check_input = saved.plain;
+        plain_on_disk = saved.plain_on_disk;
         stats["glb_bytes"] = json!(saved.size);
         stats["total_triangles"] = json!(stats["total_triangles"].as_u64().unwrap_or(0) + saved.more as u64);
         if !made.models.is_empty() {
@@ -578,13 +581,34 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
             if round.is_none() { eprint!("{told}") }
             stats["check"] = json!({});
         } else if check {
+            enum PlainBytes {
+                Owned(Vec<u8>),
+                Mapped(reze_io::Mmap),
+            }
+            impl std::ops::Deref for PlainBytes {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] {
+                    match self {
+                        PlainBytes::Owned(v) => v,
+                        PlainBytes::Mapped(m) => m,
+                    }
+                }
+            }
             // The checker always sees the unpacked model, even with a different delivery format.
             let plain = match check_input {
-                Some(bytes) => bytes,
+                Some(bytes) => PlainBytes::Owned(bytes),
+                None if plain_on_disk => match reze_io::map_readonly(Path::new(p)) {
+                    Ok(mapped) => PlainBytes::Mapped(mapped),
+                    Err(_) => {
+                        let bytes = crate::check::plain(&store, notes.as_ref())?;
+                        clock.lap("check_input", " separate plain model");
+                        PlainBytes::Owned(bytes)
+                    }
+                },
                 None => {
                     let bytes = crate::check::plain(&store, notes.as_ref())?;
                     clock.lap("check_input", " separate plain model");
-                    bytes
+                    PlainBytes::Owned(bytes)
                 }
             };
             if round.is_some() {
@@ -942,13 +966,15 @@ struct SavePlan<'a> {
     lods: usize,
     notes: Option<&'a Value>,
     check: bool,
+    stream_plain: bool,
 }
 
 struct Saved {
     size: usize,
     more: usize,
-    // Present only when the file is exactly the input to the checker.
+    // Present only when the file is exactly the input to the checker and kept in memory.
     plain: Option<Vec<u8>>,
+    plain_on_disk: bool,
 }
 
 fn save(
@@ -959,7 +985,7 @@ fn save(
     clock: &mut Clock,
 ) -> Result<Saved, String> {
     use rayon::prelude::*;
-    let SavePlan { pack, optimize, lods, notes, check } = plan;
+    let SavePlan { pack, optimize, lods, notes, check, stream_plain } = plan;
     if store.state.has_shape_keys() && (optimize || lods > 1 || pack.quantize || pack.compress) {
         return Err("this model has shape keys, which need every vertex as it is. Leave out --quantize, --compress, --optimize and --lods".into());
     }
@@ -1012,40 +1038,46 @@ fn save(
         clock.lap("courses", " of brick");
     }
     let pack = reze_export::Options { lods: (lods > 1).then_some(&levels), ..pack };
-    let glb = reze_export::layout_glb(&view, true, Default::default(), None, &pack).map_err(|e| e.to_string())?;
+    let mut glb = reze_export::layout_glb(&view, true, Default::default(), None, &pack).map_err(|e| e.to_string())?;
+    let extras = store.state.has_glb_extras();
+    if let Some(n) = notes.filter(|_| !extras) {
+        glb.patch_json(|json| reze_check::attach_json(json, n))?;
+    }
     clock.lap("layout", " of the file");
-    // A plain checked build already needs the whole GLB in memory. Write those
-    // exact bytes once, including motion notes, instead of running a second
-    // export (texture encoding, tangent generation and all) for validation.
+    // Stream directly to disk whenever possible; plain checked builds without
+    // extra post-export morph/clip edits can be memory-mapped for validation
+    // without allocating a second copy of large PNG payloads in memory.
     let plain = check && finished.is_none() && laid.is_empty() && !optimize
         && lods == 1 && !pack.instancing && !pack.quantize && !pack.compress
-        && !store.state.has_glb_extras();
+        && !extras;
     let failed = |e: std::io::Error| format!("failed writing '{}': {e}", path.display());
-    let saved = if plain {
+    let saved = if plain && !stream_plain {
         reze_export::reject_usd_glb_target(path).map_err(|e| e.message)?;
         let bytes = glb.to_vec();
         drop(glb);
-        let bytes = match notes {
-            Some(n) => reze_check::attach(&bytes, n)?,
-            None => bytes,
-        };
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             fs::create_dir_all(dir).map_err(failed)?;
         }
         reze_files::write(path, &bytes).map_err(failed)?;
-        Saved { size: bytes.len(), more, plain: Some(bytes) }
+        Saved { size: bytes.len(), more, plain: Some(bytes), plain_on_disk: false }
+    } else if plain {
+        let size = store.state.write_glb(glb, path)
+            .map_err(|e| format!("failed writing '{}': {}", path.display(), e.message))?;
+        Saved { size, more, plain: None, plain_on_disk: true }
     } else {
         // Stream large unchecked builds. Finished geometry may differ from
         // the original model and still needs an independent checker export.
         let mut size = store.state.write_glb(glb, path)
             .map_err(|e| format!("failed writing '{}': {}", path.display(), e.message))?;
-        if let Some(n) = notes {
-            let bytes = fs::read(path).map_err(failed)?;
-            let bytes = reze_check::attach(&bytes, n)?;
-            size = bytes.len();
-            fs::write(path, bytes).map_err(failed)?;
+        if extras {
+            if let Some(n) = notes {
+                let bytes = fs::read(path).map_err(failed)?;
+                let bytes = reze_check::attach(&bytes, n)?;
+                size = bytes.len();
+                fs::write(path, bytes).map_err(failed)?;
+            }
         }
-        Saved { size, more, plain: None }
+        Saved { size, more, plain: None, plain_on_disk: false }
     };
     clock.lap("write", "");
     Ok(saved)

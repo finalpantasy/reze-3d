@@ -41,7 +41,7 @@ pub enum CreatureItem {
     Clip {
         name: String,
         skeleton: Option<String>,
-        seconds: Expr,
+        seconds: Option<Expr>,
         /// It plays one time and may end somewhere else.
         once: bool,
         layers: Vec<LayerText>,
@@ -149,21 +149,22 @@ impl Parser {
             Tok::Num(n, unit) if unit == "s" || unit == "ms" => {
                 self.at += 1;
                 let n = if unit == "s" { n } else { n / 1000.0 };
-                Expr {
+                Some(Expr {
                     kind: super::Kind::Num(n, PLAIN),
                     line,
-                }
+                })
             }
-            Tok::Sym("=") => {
-                return Err(format!("line {line}: say how long clip '{name}' lasts, for example clip {name} 1.2s = .."))
-            }
-            _ => self.binary(1)?,
+            Tok::Sym("=") => None,
+            _ => Some(self.binary(1)?),
         };
         let once = self.word("once");
         self.need("=")?;
         let mut layers = vec![self.layer()?];
         while self.sym("+") {
             layers.push(self.layer()?);
+        }
+        if seconds.is_none() && !(layers.len() == 1 && layers[0].kind == "mocap") {
+            return Err(format!("line {line}: say how long clip '{name}' lasts, for example clip {name} 1.2s = .."));
         }
         Ok(CreatureItem::Clip {
             name,
@@ -200,6 +201,12 @@ impl Parser {
         let mut first = true;
         while !self.sym(")") {
             let line = self.line();
+            if first && matches!(self.peek(), Tok::Text(_)) {
+                layer.args.push(("file".into(), self.expr()?));
+                first = false;
+                self.comma()?;
+                continue;
+            }
             let word = self.name()?;
             if self.sym(":") {
                 if word == "arms" {

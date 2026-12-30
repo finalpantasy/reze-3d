@@ -182,14 +182,50 @@ mod tests {
         assert!(p.iter().all(|v| (0.0..=1.0).contains(v)));
     }
 
-    #[test]
-    fn cpu_fallback_succeeds_when_reze_gpu_off() {
-        use serde_json::json;
+    fn test_quad() -> MeshData {
         let mut m = MeshData::default();
         m.positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
         m.normals = vec![[0.0, 0.0, 1.0]; 4];
         m.uvs = vec![[0.1, 0.9], [0.9, 0.9], [0.9, 0.1], [0.1, 0.1]];
         m.indices = vec![[0, 1, 2], [0, 2, 3]];
+        m
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan, including a software adapter"]
+    fn lacquer_keeps_its_normal_until_a_coat_adds_depth() {
+        use serde_json::json;
+        let gpu = GpuBakeContext::init_with_backends(wgpu::Backends::VULKAN, true).unwrap();
+        let mesh = test_quad();
+        let leaning = |base: &str, depth: f32| {
+            let recipe = json!({
+                "kind": "finish",
+                "base": {"kind": "mat", "name": base, "repeat": 0.5, "colors": [[0.1, 0.1, 0.8]]},
+                "layers": [{"kind": "coat", "coat": {
+                    "mask": {"stripe": {"width": 0.2, "soft": 0.0, "taper": 0.0, "rough": 0.0,
+                        "path": {"level": {"dir": [0.0, 1.0, 0.0], "at": 0.5}}}},
+                    "look": {"kind": "mat", "name": "paint", "repeat": 0.5, "colors": [[0.9, 0.1, 0.1]]},
+                    "depth_m": depth
+                }}]
+            });
+            let opts = MeshBakeOptions {
+                base_recipe: serde_json::from_value(recipe).unwrap(),
+                size: 256,
+                ..Default::default()
+            };
+            let maps = gpu.bake_mesh_raw_maps_gpu(&mesh, &opts).unwrap();
+            maps.normal_rgb.chunks_exact(3)
+                .filter(|p| p[0].abs_diff(128) > 1 || p[1].abs_diff(128) > 1).count()
+        };
+        assert_eq!(leaning("lacquer", 0.0), 0);
+        assert!(leaning("lacquer", 0.002) > 0);
+        assert!(leaning("paint", 0.0) > 0);
+    }
+
+    #[test]
+    fn cpu_fallback_succeeds_when_reze_gpu_off() {
+        use serde_json::json;
+        let m = test_quad();
         let recipe: reze_types::TextureRecipe = serde_json::from_value(json!({
             "kind": "finish",
             "base": {"kind": "mat", "name": "paint", "repeat": 1.0, "colors": [[0.2, 0.4, 0.7]]},

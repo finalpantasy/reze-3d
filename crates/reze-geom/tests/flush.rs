@@ -60,6 +60,24 @@ fn half_a_turned_box() {
 }
 
 #[test]
+fn a_fine_chamfer_keeps_the_other_faces_flush() {
+    let d = 5e-6;
+    let points = [[-1., -0.5], [1., -0.5], [1., 0.5], [-1. + d, 0.5], [-1., 0.5 - d]];
+    let outline = points.map(|p| p.map(reze_types::ScalarInput::Number));
+    let a = reze_geom::extrude_lathe::make_extrude(&outline, &[], 1.).unwrap();
+    let b = cube([1.; 3], [0.5, 0., 0.]);
+    // A stray double wall can leave the volume correct and add to the area.
+    let volume = 1. - d * d / 2.;
+    let surface = 6. - d * d - (2. - 2f64.sqrt()) * d;
+    for turn in turns() {
+        let m = boolean_csg(Difference, &put(a.clone(), turn), &put(b.clone(), turn)).unwrap();
+        assert!(reze_geom::modify::is_watertight(&m), "{turn:?}");
+        assert!((m.signed_volume() - volume).abs() < 1e-5, "{turn:?}");
+        assert!((area(&m) - surface).abs() < 1e-5, "{turn:?}");
+    }
+}
+
+#[test]
 fn a_slot_and_a_step() {
     let a = cube([0.2, 0.1, 0.1], [0.0; 3]);
     all_turns("slot", Difference, &a, &cube([0.04, 0.04, 0.1], [0.0, 0.03, 0.0]), (0.1048, 0.00184));

@@ -108,6 +108,8 @@ struct SharpEdge {
     f_vu: u32,
 }
 
+mod skin;
+
 // Geometry welds split vertices. Keep a separate index for the color at each triangle
 // corner until UV projection and shading have finished splitting the geometry.
 struct BevelPaint<'a> {
@@ -121,6 +123,8 @@ struct BevelPaint<'a> {
     // Directed edges of the holes between strips, with paint in cap winding order.
     rim: csg::FastMap<(u32, u32), [u32; 2]>,
 }
+
+mod charts;
 
 impl BevelPaint<'_> {
     fn validate(base: &MeshData) -> RezeResult<()> {
@@ -307,10 +311,24 @@ pub fn bevel_mesh(
     angle_threshold_deg: f64,
     warnings: &mut Vec<String>,
 ) -> RezeResult<MeshData> {
+    bevel_with_charts(base, requested_width, segments, angle_threshold_deg, false, warnings)
+}
+
+pub(crate) fn bevel_with_charts(
+    base: &MeshData,
+    requested_width: f64,
+    segments: u32,
+    angle_threshold_deg: f64,
+    keep_charts: bool,
+    warnings: &mut Vec<String>,
+) -> RezeResult<MeshData> {
     base.refuse_uv1("bevel")?;
     BevelPaint::validate(base)?;
+    if !base.joints.is_empty() || !base.weights.is_empty() {
+        base.validate()?;
+    }
     let at_width = |w: f64, narrows: bool, notes: &mut Vec<String>| -> RezeResult<(MeshData, f64, Option<DVec3>)> {
-        let (m, got) = bevel_at(base, w, segments, angle_threshold_deg, narrows, true, notes)?;
+        let (m, got) = bevel_at((base, keep_charts), w, segments, angle_threshold_deg, narrows, true, notes)?;
         // corners move up to 2.2 widths
         let at = fold::worse(&m, &[base], fold::Step::Moves(got * 2.2));
         Ok((m, got, at))
@@ -353,7 +371,7 @@ pub fn bevel_mesh(
 /// The beveled shape and the largest width it really got. With `narrows` the width may differ from
 /// corner to corner, else the tightest place sets it for all.
 fn bevel_at(
-    base: &MeshData,
+    (base, keep_charts): (&MeshData, bool),
     requested_width: f64,
     segments: u32,
     angle_threshold_deg: f64,
@@ -517,6 +535,8 @@ fn bevel_at(
         return Ok((base.clone(), 0.0));
     }
 
+    let mut skin = skin::Skin::bind(base, &orig_to_v, n_verts)?;
+
     // 4. Group faces into smooth surface patches via O(1) array-indexed BFS
     let mut patch_of_face = vec![u32::MAX; n_tris];
     let mut num_patches = 0u32;
@@ -608,19 +628,22 @@ fn bevel_at(
     }
 
     let segs = segments as usize;
-    let mut paint = (!base.colors.is_empty()).then(|| {
+    let source = || {
         let mut kept = std::borrow::Cow::Borrowed(base.indices.as_slice());
         if n_tris != base.indices.len() {
             kept.to_mut().retain(|t| welded(t).is_some());
         }
-        BevelPaint {
-            source: &base.colors,
-            kept,
-            fresh: None,
-            colors: Vec::with_capacity(sharp_edges.len() * (segs - 1) * 2),
-            faces: Vec::with_capacity(sharp_edges.len() * segs * 2),
-            rim: csg::FastMap::default(),
-        }
+        kept
+    };
+    let mut charts = (keep_charts && base.uvs.len() == n_pos && base.uvs.iter().any(|uv| *uv != [0.; 2]))
+        .then(|| charts::Charts::new(base, source()));
+    let mut paint = (!base.colors.is_empty()).then(|| BevelPaint {
+        source: &base.colors,
+        kept: source(),
+        fresh: None,
+        colors: Vec::with_capacity(sharp_edges.len() * (segs - 1) * 2),
+        faces: Vec::with_capacity(sharp_edges.len() * segs * 2),
+        rim: csg::FastMap::default(),
     });
 
     // How far each triangle that touches a sharp edge can go, as a share of the widths at its corners
@@ -679,7 +702,12 @@ fn bevel_at(
         }
         for (pid, (least, faces)) in thin {
             let Some(flat) = refill::Flat::new(pid, &faces, &tris, &v_pos, &face_sharp, reach) else { continue };
-            if paint.as_ref().is_some_and(|p| !p.even(&faces, &tris, &v_pos)) {
+            if paint.as_ref().is_some_and(|p| !p.even(&faces, &tris, &v_pos))
+                || skin.as_ref().is_some_and(|s| !s.uniform(&faces, &tris))
+            {
+                continue;
+            }
+            if charts.as_mut().is_some_and(|c| !c.can_refill(pid, &faces)) {
                 continue;
             }
             let step = |v: u32| corner_step.get(&(pid, v)).copied().unwrap_or(DVec3::ZERO);
@@ -816,7 +844,7 @@ fn bevel_at(
             let place = |v: u32| DVec3::from_array(pos3(corner_pos[&(flat.patch, v)]).map(f64::from));
             let Some(new) = flat.fill(&place, reach) else {
                 warnings.truncate(told);
-                return bevel_at(base, requested_width, segments, angle_threshold_deg, narrows, false, warnings);
+                return bevel_at((base, keep_charts), requested_width, segments, angle_threshold_deg, narrows, false, warnings);
             };
             p.resize(p.len() + new.len(), flat.patch);
             n.resize(n.len() + new.len(), flat.normal);
@@ -832,6 +860,9 @@ fn bevel_at(
             let mut fresh: Vec<[u32; 3]> = old.iter().map(|&f| paint.kept[f]).collect();
             fresh.extend((old.len()..t.len()).map(|i| t[i].map(|v| at[&(p[i], v)])));
             paint.fresh = Some(fresh);
+        }
+        if let Some(c) = &mut charts {
+            c.refilled(&old, &p[old.len()..]);
         }
         (left, left_patch, left_normal) = (t.into(), p.into(), n.into());
     }
@@ -871,6 +902,10 @@ fn bevel_at(
         out_indices.push([a, b, c]);
     }
 
+    if let Some(s) = &mut skin {
+        s.faces(out_positions.len(), &left, &out_indices);
+    }
+
     // The shading of each point made: for what is left of a face its own normal, by angle where the
     // face is curved.
     let mut shade = vec![DVec3::ZERO; out_positions.len()];
@@ -883,6 +918,9 @@ fn bevel_at(
         }
     }
     shade.iter_mut().for_each(|n| *n = n.normalize_or_zero());
+    if let Some(c) = &mut charts {
+        c.panels(&out_indices, &out_positions);
+    }
 
     // Rounded strips along the sharp edges, each a true arc touching both faces.
     let mut sharp_at: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
@@ -955,6 +993,9 @@ fn bevel_at(
                 let (i, j, k) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * weight, t * t);
                 let idx = out_positions.len() as u32;
                 out_positions.push(pos3((pa * i + tip * j + pb * k) / (i + j + k)));
+                if let Some(s) = &mut skin {
+                    s.push(vi);
+                }
                 row_normal.insert(idx, turn_toward(na, nb, f));
                 shade.push(turn_toward(sa, sb, f));
                 row.push(idx);
@@ -966,6 +1007,9 @@ fn bevel_at(
             row
         };
         let (ru, rv) = (row(u), row(v));
+        if let Some(c) = &mut charts {
+            c.strip(&tris, se, [&ru, &rv], &out_positions, p_uv < p_vu, [runs_on(u), runs_on(v)]);
+        }
         if let Some(p) = &mut paint {
             p.strip(&tris, se, &ru, &rv, [runs_on(u), runs_on(v)]);
         }
@@ -993,6 +1037,9 @@ fn bevel_at(
             }
             if ring.len() == 3 {
                 out_indices.push([ring[0], ring[1], ring[2]]);
+                if let Some(c) = &mut charts {
+                    c.cap(&ring, 1);
+                }
                 if let Some(p) = &mut paint {
                     p.cap(&ring, 1);
                 }
@@ -1018,6 +1065,9 @@ fn bevel_at(
             if let Some(p) = &mut paint {
                 p.cap(&ring, rings);
             }
+            if let Some(c) = &mut charts {
+                c.cap(&ring, rings);
+            }
             let mut outer = ring.clone();
             for j in 1..rings {
                 let t = j as f64 / rings as f64;
@@ -1027,6 +1077,9 @@ fn bevel_at(
                     let leftover = at[k] - center - ns[k] * radius;
                     let p = center + turn_toward(ns[k], top, t) * radius + leftover * (1.0 - t);
                     out_positions.push(pos3(p));
+                    if let Some(s) = &mut skin {
+                        s.push(vi);
+                    }
                 }
                 let inner: Vec<u32> = (base..base + m as u32).collect();
                 for k in 0..m {
@@ -1039,6 +1092,9 @@ fn bevel_at(
             let c_idx = out_positions.len() as u32;
             shade.push(top);
             out_positions.push(pos3(center + top * radius));
+            if let Some(s) = &mut skin {
+                s.push(vi);
+            }
             for k in 0..m {
                 out_indices.push([c_idx, outer[k], outer[(k + 1) % m]]);
             }
@@ -1059,7 +1115,7 @@ fn bevel_at(
     };
     if local.is_some() && (0..left.len()).any(turned) {
         warnings.truncate(told);
-        return bevel_at(base, requested_width, segments, angle_threshold_deg, false, refill, warnings);
+        return bevel_at((base, keep_charts), requested_width, segments, angle_threshold_deg, false, refill, warnings);
     }
 
     let uvs = vec![[0.0, 0.0]; out_positions.len()];
@@ -1075,12 +1131,20 @@ fn bevel_at(
         closed: true,
         ..Default::default()
     };
-    crate::normals_uv::apply_project_uv(&mut mesh, reze_ops::UvMode::Box, 1.0)?;
+    if charts.is_none() {
+        crate::normals_uv::apply_project_uv(&mut mesh, reze_ops::UvMode::Box, 1.0)?;
+    }
     let crease = angle_threshold_deg.max(50.0);
     let mut mesh = crate::normals_uv::apply_weighted_normals(&mesh, crease, true)?;
     set_shading(&mut mesh, &made, left.len(), &shade, crease.to_radians().cos());
+    if let Some(c) = charts {
+        c.attach(&mut mesh);
+    }
     if let Some(p) = paint {
         p.attach(&mut mesh);
+    }
+    if let Some(s) = skin {
+        s.attach(&mut mesh, &made);
     }
     Ok((mesh, eff_width))
 }

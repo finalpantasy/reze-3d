@@ -88,6 +88,34 @@ fn moving_one_model_builds_no_other_and_a_changed_one_is_built_again() {
 }
 
 #[test]
+fn commands_side_by_side_build_a_model_once() {
+    let d = Desk::new("side");
+    d.write("post.rz", POST);
+    for i in 0..6 {
+        d.write(&format!("s{i}.rz"), &format!("part a = model(\"post.rz\") |> move({i}m, 0m, 0m)\n"));
+    }
+    let all: Vec<Output> = std::thread::scope(|s| {
+        let d = &d;
+        let run: Vec<_> = (0..6).map(|i| s.spawn(move || d.reze(&["make", &format!("s{i}.rz"), "-o", &format!("s{i}.glb"), "--no-check"]))).collect();
+        run.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    for o in &all {
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let built: usize = all.iter().map(|o| String::from_utf8_lossy(&o.stderr).matches("building the model").count()).sum();
+    assert_eq!(built, 1);
+}
+
+#[test]
+fn a_model_that_contains_itself_is_refused() {
+    let d = Desk::new("circle");
+    d.write("one.rz", "part a = model(\"two.rz\")\n");
+    d.write("two.rz", "part a = model(\"one.rz\")\n");
+    let said = d.fails("part a = model(\"one.rz\")\n");
+    assert!(said.contains("this model contains itself"), "{said}");
+}
+
+#[test]
 fn contact_and_scatter_know_the_real_shape() {
     let d = Desk::new("contact");
     d.write("post.rz", "show box(40cm, 1m, 40cm) |> move(0m, 20cm, 0m)\n");
@@ -283,4 +311,47 @@ fn a_picture_read_by_a_placed_model_builds_it_again_when_it_changes() {
     draw([30, 200, 30]);
     let (built, green) = make();
     assert!(built && green != red && green != blue, "a picture was not noted when its maps were kept");
+}
+
+/// No output of a scene may replace a file one of its placed models comes from or reads,
+/// whether the model is built on this run or taken from the cache.
+#[test]
+fn no_output_replaces_what_a_placed_model_is_made_from() {
+    let d = Desk::new("guard");
+    let mut pic = reze_eyes::image::Img::new(8, 8, [128, 96, 64, 255]);
+    pic.px[0] = [0, 0, 0, 255];
+    pic.save(&d.0.join("skin.png")).unwrap();
+    d.write("seat.rz", "show box(20cm, 20cm, 20cm)\n");
+    d.make("seat.rz", "seat.glb");
+    d.write("bench.rz", "part a = import(\"seat.glb\")\npart b = box(1m, 1m, 1m) |> move(2m, 0m, 0m) |> paint(\"#808080\") |> decal(\"skin.png\", 12cm, \"front\")\nshow a\nshow b\n");
+    d.make("bench.rz", "bench.glb");
+    d.write("placed_glb.rz", "part a = model(\"bench.glb\")\n");
+    d.write("placed_rz.rz", "part a = model(\"bench.rz\")\n");
+    d.make("placed_rz.rz", "warm.glb");
+    let files = ["seat.rz", "seat.glb", "bench.rz", "bench.glb", "skin.png", "placed_glb.rz", "placed_rz.rz"];
+    let read = || files.map(|f| std::fs::read(d.0.join(f)).unwrap());
+    let before = read();
+    let mut wrong = Vec::new();
+    for extra in [&[][..], &["--no-cache"]] {
+        for (scene, outputs) in [
+            ("placed_glb.rz", &["-o", "bench.glb"][..]),
+            ("placed_glb.rz", &["-o", "./bench.glb"]),
+            ("placed_rz.rz", &["-o", "seat.glb"]),
+            ("placed_rz.rz", &["-o", "bench.rz"]),
+            ("placed_rz.rz", &["-o", "fine.glb", "--sheet", "skin.png"]),
+            ("placed_glb.rz", &["-o", "fine.glb", "--emit", "bench.glb"]),
+            ("placed_rz.rz", &["-o", "fine.glb", "--emit", "skin.png"]),
+        ] {
+            let args: Vec<&str> = ["make", scene, "--no-check"].iter().chain(outputs).chain(extra)
+                .filter(|a| !(**a == "--no-check" && outputs.contains(&"--sheet"))).copied().collect();
+            let o = d.reze(&args);
+            if o.status.success() || read() != before {
+                wrong.push(format!("{args:?}: worked={} {}", o.status.success(), String::from_utf8_lossy(&o.stderr)));
+                for (f, old) in files.iter().zip(&before) {
+                    std::fs::write(d.0.join(f), old).unwrap();
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

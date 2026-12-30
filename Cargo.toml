@@ -98,6 +98,7 @@ reze-sim = { path = "crates/reze-sim" }
 reze-arch = { path = "crates/reze-arch" }
 reze-svg = { path = "crates/reze-svg" }
 reze-thread = { path = "crates/reze-thread" }
+reze-mocap = { path = "crates/reze-mocap" }
 
 [profile.dev]
 debug = "line-tables-only"

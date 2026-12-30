@@ -4,6 +4,20 @@ Reze has no numbered releases yet. The language can still change before version 
 
 ## December 2026
 
+### Newest
+- `worn(0.5)` makes paint look used: rust that starts at real edges, chips, leaks, dust and scratches. Name the places hands touch and they rub through first.
+- `mocap("walk.bvh")` puts a recorded motion on your own skeleton, with two or four legs, and keeps planted feet in place.
+- `reze one-sheet` packs a model with many materials onto one set of pictures.
+- `unseen()` marks faces nobody will see, so the visible ones get more of the picture.
+- Finished parts get about 5,000 pixels a meter, up to a 4096 picture.
+- Smoothing keeps bones, colors, material borders and texture seams. Rounded edges keep bones and imported textures.
+- Cuts stay exact when one shape also reaches far away.
+- Walls, roofs, bark and stone: many texture seams and wrongly lit faces are fixed.
+- `make`, `ship`, `vary` and `compare` finish and check the new files before replacing old ones, and never replace a file a model is made from.
+- Two commands that need the same placed model build it once. A model that contains itself is refused with a message.
+- The usual sky is included, so the first picture skips making one.
+- Smoothing, large pictures and material splits use less memory at their peak.
+
 ### Scenes
 - One short script places many finished models with lamps, camera and light: `model("lamp.glb")`, `scatter` for models, and `film ..` lines. Copies share shapes and pictures. See `reze guide scenefile`.
 

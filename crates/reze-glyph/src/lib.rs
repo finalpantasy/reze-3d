@@ -32,6 +32,83 @@ pub fn text_geometry(text:&str,em_m:f64,depth:f64,tolerance_m:f64)->Result<TextG
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub enum Align { Left,Center,Right }
 
+// Canonical Latin two-character decompositions ending in a mark, restricted to
+// the original ASCII/Latin scope (through U+024F). Consecutive pairs are base,
+// composed character. Font coverage and shaping equivalence are checked below;
+// merely being present in this table does not grant unsupported glyphs.
+fn compose_latin_pair(base: char, mark: char) -> Option<char> {
+    let pairs = match mark {
+        '\u{300}' => "AÀEÈIÌOÒUÙaàeèiìoòuùÜǛüǜNǸnǹ",
+        '\u{301}' => "AÁEÉIÍOÓUÚYÝaáeéiíoóuúyýCĆcćLĹlĺNŃnńRŔrŕSŚsśZŹzźÜǗüǘGǴgǵÅǺåǻÆǼæǽØǾøǿ",
+        '\u{302}' => "AÂEÊIÎOÔUÛaâeêiîoôuûCĈcĉGĜgĝHĤhĥJĴjĵSŜsŝWŴwŵYŶyŷ",
+        '\u{303}' => "AÃNÑOÕaãnñoõIĨiĩUŨuũ",
+        '\u{304}' => "AĀaāEĒeēIĪiīOŌoōUŪuūÜǕüǖÄǞäǟȦǠȧǡÆǢæǣǪǬǫǭÖȪöȫÕȬõȭȮȰȯȱYȲyȳ",
+        '\u{306}' => "AĂaăEĔeĕGĞgğIĬiĭOŎoŏUŬuŭ",
+        '\u{307}' => "CĊcċEĖeėGĠgġIİZŻzżAȦaȧOȮoȯ",
+        '\u{308}' => "AÄEËIÏOÖUÜaäeëiïoöuüyÿYŸ",
+        '\u{30a}' => "AÅaåUŮuů",
+        '\u{30b}' => "OŐoőUŰuű",
+        '\u{30c}' => "CČcčDĎdďEĚeěLĽlľNŇnňRŘrřSŠsšTŤtťZŽzžAǍaǎIǏiǐOǑoǒUǓuǔÜǙüǚGǦgǧKǨkǩƷǮjǰHȞhȟ",
+        '\u{30f}' => "AȀaȁEȄeȅIȈiȉOȌoȍRȐrȑUȔuȕ",
+        '\u{311}' => "AȂaȃEȆeȇIȊiȋOȎoȏRȒrȓUȖuȗ",
+        '\u{31b}' => "OƠoơUƯuư",
+        '\u{326}' => "SȘsșTȚtț",
+        '\u{327}' => "CÇcçGĢgģKĶkķLĻlļNŅnņRŖrŗSŞsşTŢtţEȨeȩ",
+        '\u{328}' => "AĄaąEĘeęIĮiįUŲuųOǪoǫ",
+        _ => return None,
+    };
+    let mut chars = pairs.chars();
+    while let (Some(a), Some(b)) = (chars.next(), chars.next()) {
+        if a == base { return Some(b); }
+    }
+    None
+}
+
+fn v1_latin(c: char) -> bool {
+    c.is_ascii() || matches!(c as u32, 0x00a0..=0x024f)
+}
+
+// Admit only alternate encodings of already-supported Latin letters, not
+// arbitrary combining sequences. Shape the full runs so kerning, mark
+// placement and tracking cannot differ. Geometry still uses the original text.
+fn validate_latin_scope(text: &str, face: &Face<'_>) -> Result<(), String> {
+    if text.chars().all(v1_latin) { return Ok(()); }
+    let bad = || "V1 supports ASCII and Latin only; complex/mixed scripts require segmentation".to_owned();
+    let mut canonical = String::with_capacity(text.len());
+    for c in text.chars() {
+        if v1_latin(c) {
+            canonical.push(c);
+        } else {
+            let base = canonical.pop().ok_or_else(bad)?;
+            let composed = compose_latin_pair(base, c).ok_or_else(bad)?;
+            if face.glyph_index(c).is_none() || face.glyph_index(composed).is_none() {
+                return Err(bad());
+            }
+            canonical.push(composed);
+        }
+    }
+    let sf = rustybuzz::Face::from_slice(FONT, 0).ok_or("shaping face")?;
+    let shape = |s: &str| {
+        let mut buf = rustybuzz::UnicodeBuffer::new();
+        buf.push_str(s);
+        buf.guess_segment_properties();
+        if buf.direction() != rustybuzz::Direction::LeftToRight { return Err(bad()); }
+        Ok(rustybuzz::shape(&sf, &[], buf))
+    };
+    let a = shape(text)?;
+    let b = shape(&canonical)?;
+    let signature = |g: &rustybuzz::GlyphBuffer| -> Vec<_> {
+        g.glyph_infos().iter().zip(g.glyph_positions()).map(|(i,p)|
+            (i.glyph_id,p.x_advance,p.y_advance,p.x_offset,p.y_offset)
+        ).collect()
+    };
+    let original = signature(&a);
+    if original.iter().any(|s| s.0 == 0) || original != signature(&b) {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 /// Validate user-side native text lengths and character scope without building geometry.
 pub fn validate_native_inputs(text:&str,height:f64,depth:f64,spacing:f64)->Result<(),String>{
  if !height.is_finite() || !(0.001..=10.).contains(&height) ||
@@ -42,7 +119,7 @@ pub fn validate_native_inputs(text:&str,height:f64,depth:f64,spacing:f64)->Resul
  if text.is_empty()||text.chars().count()>256||text.chars().any(|c|c.is_control()){return Err("single-line printable text, 1..256 chars required".into());}
  if text.chars().all(char::is_whitespace){return Err("text has no geometry".into());}
  let face=Face::parse(FONT,0).map_err(|_|"font parse")?;
- if text.chars().any(|c|!c.is_ascii()&&!matches!(c as u32,0x00a0..=0x024f)){return Err("V1 supports ASCII and Latin only; complex/mixed scripts require segmentation".into());}
+ validate_latin_scope(text,&face)?;
  for c in text.chars(){if face.glyph_index(c).is_none(){return Err(format!("missing glyph U+{:04X}",c as u32));}}
  Ok(())
 }
@@ -64,7 +141,7 @@ fn text_geometry_impl(text:&str,em_m:f64,depth:f64,tolerance_m:f64,spacing_m:f64
  if text.is_empty()||text.chars().count()>256||text.chars().any(|c|c.is_control()){return Err("single-line printable text, 1..256 chars required".into());}
  if ![em_m,depth,tolerance_m].iter().all(|x|x.is_finite()&&*x>0.)||em_m<0.001||em_m>100.||depth<1e-6||depth>100. {return Err("invalid em/depth/tolerance".into());}
  let face=Face::parse(FONT,0).map_err(|_|"font parse")?;for c in text.chars(){if face.glyph_index(c).is_none(){return Err(format!("missing glyph U+{:04X}",c as u32));}}
- if text.chars().any(|c|!c.is_ascii()&&!matches!(c as u32,0x00a0..=0x024f)){return Err("V1 supports ASCII and Latin only; complex/mixed scripts require segmentation".into());}
+ validate_latin_scope(text,&face)?;
  let sf=rustybuzz::Face::from_slice(FONT,0).ok_or("shaping face")?;let mut buf=rustybuzz::UnicodeBuffer::new();buf.push_str(text);buf.guess_segment_properties();
  if buf.direction()!=rustybuzz::Direction::LeftToRight{return Err("V1 supports single LTR run only".into());}
  let glyphs=rustybuzz::shape(&sf,&[],buf);let scale=em_m/f64::from(face.units_per_em());let tol=tolerance_m/scale;if !(0.01..=5.0).contains(&tol){return Err("curve tolerance must be 0.01..5 font units".into());}

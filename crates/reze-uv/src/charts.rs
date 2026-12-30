@@ -93,23 +93,26 @@ fn prepare(positions: &[[f32; 3]], indices: &[[u32; 3]]) -> Mesh {
 }
 
 /// Connected groups of `tris` under `join`.
-fn groups(m: &Mesh, tris: &[u32], seen: &mut [u32], stamp: u32, join: impl Fn(u32, u32) -> bool) -> Vec<Vec<u32>> {
-    let mut member: HashMap<u32, bool> = tris.iter().map(|&t| (t, false)).collect();
+fn groups(m: &Mesh, tris: &[u32], pending: &mut [bool], join: impl Fn(u32, u32) -> bool) -> Vec<Vec<u32>> {
+    // Each call drains its subset. A neighbor across the boundary must
+    // stay out of this group, even when its normal also satisfies join.
+    for &t in tris {
+        pending[t as usize] = true;
+    }
     let mut out = Vec::new();
     for &s in tris {
-        if member[&s] {
+        if !pending[s as usize] {
             continue;
         }
-        member.insert(s, true);
-        seen[s as usize] = stamp;
+        pending[s as usize] = false;
         let mut g = vec![s];
         let mut at = 0;
         while at < g.len() {
             let t = g[at];
             at += 1;
             for n in m.adj[t as usize] {
-                if n != NONE && member.get(&n) == Some(&false) && join(t, n) {
-                    member.insert(n, true);
+                if n != NONE && pending[n as usize] && join(t, n) {
+                    pending[n as usize] = false;
                     g.push(n);
                 }
             }
@@ -157,38 +160,53 @@ fn overlap(a: &[DVec2; 3], b: &[DVec2; 3]) -> bool {
 struct Grid {
     cell: f64,
     cells: HashMap<(i64, i64), Vec<u32>>,
+    // Very wide triangles are checked separately, never cut off partway.
+    wide: Vec<u32>,
     tris: Vec<[DVec2; 3]>,
 }
 
 impl Grid {
     fn new(cell: f64) -> Grid {
-        Grid { cell: cell.max(1e-4), cells: HashMap::default(), tris: Vec::new() }
+        Grid { cell: cell.max(1e-4), cells: HashMap::default(), wide: Vec::new(), tris: Vec::new() }
     }
-    fn range(&self, t: &[DVec2; 3]) -> (i64, i64, i64, i64) {
-        let lo = t[0].min(t[1]).min(t[2]) / self.cell;
-        let hi = t[0].max(t[1]).max(t[2]) / self.cell;
-        let (x, y) = (lo.x.floor() as i64, lo.y.floor() as i64);
-        (x, y, (hi.x.floor() as i64).min(x + 64), (hi.y.floor() as i64).min(y + 64))
-    }
+
     /// Adds the triangle unless it would cover another one.
     fn add(&mut self, t: [DVec2; 3]) -> bool {
-        let (x0, y0, x1, y1) = self.range(&t);
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                if let Some(c) = self.cells.get(&(x, y)) {
-                    if c.iter().any(|&o| overlap(&self.tris[o as usize], &t)) {
+        let lo = t[0].min(t[1]).min(t[2]);
+        let hi = t[0].max(t[1]).max(t[2]);
+        let (x0, y0) = ((lo.x / self.cell).floor() as i64, (lo.y / self.cell).floor() as i64);
+        let (x1, y1) = ((hi.x / self.cell).floor() as i64, (hi.y / self.cell).floor() as i64);
+        let hits = |other: &[DVec2; 3]| {
+            // Most triangles in a common cell only share a corner or an edge.
+            let min = other[0].min(other[1]).min(other[2]);
+            let max = other[0].max(other[1]).max(other[2]);
+            min.cmplt(hi).all() && max.cmpgt(lo).all() && overlap(other, &t)
+        };
+        let id = self.tris.len() as u32;
+        if x1.saturating_sub(x0) > 64 || y1.saturating_sub(y0) > 64 {
+            if self.tris.iter().any(hits) {
+                return false;
+            }
+            self.wide.push(id);
+        } else {
+            let intersects = |&o: &u32| hits(&self.tris[o as usize]);
+            if self.wide.iter().any(intersects) {
+                return false;
+            }
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    if self.cells.get(&(x, y)).is_some_and(|c| c.iter().any(intersects)) {
                         return false;
                     }
                 }
             }
-        }
-        let id = self.tris.len() as u32;
-        self.tris.push(t);
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                self.cells.entry((x, y)).or_default().push(id);
+            for x in x0..=x1 {
+                for y in y0..=y1 {
+                    self.cells.entry((x, y)).or_default().push(id);
+                }
             }
         }
+        self.tris.push(t);
         true
     }
 }
@@ -198,8 +216,74 @@ fn cell_size(m: &Mesh, tris: &[u32]) -> f64 {
     (a / tris.len() as f64).sqrt() * 2.0
 }
 
+/// In a finished strip all the triangles are known. Sweep across narrow
+/// horizontal bands so a face leaves consideration as soon as its right
+/// edge is behind the next face. Use the incremental grid for sparse strips.
+fn strip_overlap(m: &Mesh, c: &Chart, cell: f64) -> Option<bool> {
+    struct Span {
+        lo: DVec2,
+        hi: DVec2,
+        index: usize,
+    }
+    let mut spans = Vec::with_capacity(c.tris.len());
+    let (mut bottom, mut top) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (index, (&ti, uv)) in c.tris.iter().zip(&c.uv).enumerate() {
+        let [a, b, d] = uv.map(DVec2::from);
+        let area2 = (b - a).perp_dot(d - a).abs();
+        let area = m.area[ti as usize];
+        if area > 0.0 && area2 <= area * 1e-4 {
+            return Some(true);
+        }
+        if area2 > 1e-18 {
+            let (lo, hi) = (a.min(b).min(d), a.max(b).max(d));
+            if hi.y - lo.y > 32.0 * cell {
+                return None;
+            }
+            bottom = bottom.min(lo.y);
+            top = top.max(hi.y);
+            spans.push(Span { lo, hi, index });
+        }
+    }
+    let row = |v: f64| ((v - bottom) / cell) as usize;
+    let last = row(top);
+    if last > spans.len() {
+        return None;
+    }
+    spans.sort_unstable_by(|a, b| a.lo.x.total_cmp(&b.lo.x));
+    let mut rows = vec![Vec::<usize>::new(); last + 1];
+    for (i, s) in spans.iter().enumerate() {
+        let first = row(s.lo.y);
+        for y in first..=row(s.hi.y) {
+            let active = &mut rows[y];
+            let mut j = 0;
+            while j < active.len() {
+                let other = &spans[active[j]];
+                if other.hi.x <= s.lo.x {
+                    active.swap_remove(j);
+                    continue;
+                }
+                // Compare only in the first common row, excluding shared borders.
+                if s.lo.y < other.hi.y && other.lo.y < s.hi.y && y == first.max(row(other.lo.y))
+                    && overlap(&c.uv[s.index].map(DVec2::from), &c.uv[other.index].map(DVec2::from))
+                {
+                    return Some(true);
+                }
+                j += 1;
+            }
+            active.push(i);
+        }
+    }
+    Some(false)
+}
+
 fn covers_itself(m: &Mesh, c: &Chart) -> bool {
-    let mut g = Grid::new(cell_size(m, &c.tris));
+    let cell = cell_size(m, &c.tris).max(1e-4);
+    if c.tris.len() >= 512 {
+        if let Some(found) = strip_overlap(m, c, cell) {
+            return found;
+        }
+    }
+    let mut g = Grid::new(cell);
     c.tris.iter().zip(&c.uv).any(|(&ti, t)| {
         let t = t.map(|p| DVec2::new(p[0], p[1]));
         let area2 = (t[1] - t[0]).perp_dot(t[2] - t[0]).abs();
@@ -294,6 +378,8 @@ fn eigenvectors(mut a: [[f64; 3]; 3]) -> [DVec3; 3] {
 fn spin_axis(m: &Mesh, tris: &[u32]) -> Option<(DVec3, DVec3)> {
     let mut cov = [[0.0; 3]; 3];
     let (mut mid, mut total) = (DVec3::ZERO, 0.0);
+    // Reuse the same contiguous set of faces for all six trial axes.
+    let mut faces = Vec::with_capacity(tris.len());
     for &t in tris {
         let (n, a) = (m.nor[t as usize].to_array(), m.area[t as usize]);
         for i in 0..3 {
@@ -301,7 +387,9 @@ fn spin_axis(m: &Mesh, tris: &[u32]) -> Option<(DVec3, DVec3)> {
                 cov[i][j] += a * n[i] * n[j];
             }
         }
-        mid += a * m.weld[t as usize].iter().map(|&i| m.pts[i as usize]).sum::<DVec3>() / 3.0;
+        let sum = m.weld[t as usize].iter().map(|&i| m.pts[i as usize]).sum::<DVec3>();
+        mid += a * sum / 3.0;
+        faces.push((sum / 3.0, m.nor[t as usize], a));
         total += a;
     }
     mid /= total.max(1e-12);
@@ -311,10 +399,9 @@ fn spin_axis(m: &Mesh, tris: &[u32]) -> Option<(DVec3, DVec3)> {
         let (u, v) = basis(axis);
         // every normal line meets the axis: (n x a) . (c - o) = 0, two unknowns across the axis
         let (mut s, mut r) = ([0.0f64; 3], [0.0f64; 2]);
-        for &t in tris {
-            let c = m.weld[t as usize].iter().map(|&i| m.pts[i as usize]).sum::<DVec3>() / 3.0;
-            let g = m.nor[t as usize].cross(axis);
-            let (x, y, z, a) = (g.dot(u), g.dot(v), g.dot(c - mid), m.area[t as usize]);
+        for &(c, normal, a) in &faces {
+            let g = normal.cross(axis);
+            let (x, y, z) = (g.dot(u), g.dot(v), g.dot(c - mid));
             s[0] += a * x * x;
             s[1] += a * x * y;
             s[2] += a * y * y;
@@ -326,15 +413,19 @@ fn spin_axis(m: &Mesh, tris: &[u32]) -> Option<(DVec3, DVec3)> {
         let det = a * d - b * b;
         let o = mid + u * ((d * r[0] - b * r[1]) / det) + v * ((a * r[1] - b * r[0]) / det);
         let mut err = 0.0;
-        for &t in tris {
-            let c = m.weld[t as usize].iter().map(|&i| m.pts[i as usize]).sum::<DVec3>() / 3.0;
+        for &(c, normal, a) in &faces {
             let out = (c - o) - axis * (c - o).dot(axis);
             let tangent = axis.cross(out).normalize_or_zero();
-            err += m.area[t as usize] * m.nor[t as usize].dot(tangent).powi(2);
+            err += a * normal.dot(tangent).powi(2);
         }
         err /= total.max(1e-12);
         if best.is_none_or(|b| err < b.0 - 1e-9) {
             best = Some((err, axis, o));
+            // The residual is a sum of squares. No later candidate can
+            // improve by more than the tie tolerance once we are below it.
+            if err <= 1e-9 {
+                break;
+            }
         }
     }
     best.filter(|b| b.0 < 0.004).map(|b| (b.1, b.2))
@@ -345,7 +436,7 @@ fn wrap(a: f64) -> f64 {
     a - t * (a / t).round()
 }
 
-fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, seen: &mut [u32], cos_sharp: f64, out: &mut Vec<Chart>) {
+fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, pending: &mut [bool], cos_sharp: f64, out: &mut Vec<Chart>) {
     const CAP: f64 = 0.8;
     let cap = |t: u32| {
         let d = m.nor[t as usize].dot(axis);
@@ -355,13 +446,21 @@ fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, seen: &mut [u32], cos_sha
     let hidden = if axis.y.abs() < 0.7 { -DVec3::Y } else { -DVec3::Z };
     let e1 = (hidden - axis * hidden.dot(axis)).normalize_or_zero();
     let e2 = axis.cross(e1);
-    let polar = |p: DVec3| {
+    let project = |p: DVec3| {
         let d = p - o;
         let h = d.dot(axis);
         let across = d - axis * h;
         (across.length(), h, across.dot(e2).atan2(across.dot(e1)))
     };
-    for g in groups(m, tris, seen, 1, |a, b| cap(a) == cap(b)) {
+    // Repeated corners of a large spun surface use the same projection.
+    // A small region in a larger mesh must not scan every unrelated vertex.
+    let projected = (tris.len() >= 128 && m.pts.len() <= 2 * tris.len())
+        .then(|| m.pts.iter().copied().map(project).collect::<Vec<_>>());
+    let polar = |i: u32| match &projected {
+        Some(coords) => coords[i as usize],
+        None => project(m.pts[i as usize]),
+    };
+    for g in groups(m, tris, pending, |a, b| cap(a) == cap(b)) {
         let side = cap(g[0]);
         if side != 0 {
             out.push(planar(m, g, axis * side as f64));
@@ -372,7 +471,7 @@ fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, seen: &mut [u32], cos_sha
             (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
         for &t in &g {
             for i in m.weld[t as usize] {
-                let (r, h, _) = polar(m.pts[i as usize]);
+                let (r, h, _) = polar(i);
                 (r_min, r_max) = (r_min.min(r), r_max.max(r));
                 (h_min, h_max) = (h_min.min(h), h_max.max(h));
             }
@@ -381,7 +480,7 @@ fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, seen: &mut [u32], cos_sha
         let grid_scale = (4000.0 / span).clamp(2000.0, 2e8);
         let tick = (span * 1e-7).max(1e-12);
         let key = |i: u32| {
-            let (r, h, _) = polar(m.pts[i as usize]);
+            let (r, h, _) = polar(i);
             (((r - r_min) * grid_scale).round() as i64, ((h - h_min) * grid_scale).round() as i64)
         };
         let mut links: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::default();
@@ -389,8 +488,19 @@ fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, seen: &mut [u32], cos_sha
             let w = m.weld[t as usize];
             for k in 0..3 {
                 let (a, b) = (key(w[k]), key(w[(k + 1) % 3]));
-                links.entry(a).or_default().push(b);
-                links.entry(b).or_default().push(a);
+                if a == b {
+                    // Even an isolated key can be the lowest point of the profile.
+                    links.entry(a).or_default();
+                    continue;
+                }
+                // A ring repeats the same link at every step around the axis.
+                // Limit the duplicate search for irregular, high-valence hubs.
+                for (from, to) in [(a, b), (b, a)] {
+                    let neighbors = links.entry(from).or_default();
+                    if neighbors.len() > 8 || !neighbors.contains(&to) {
+                        neighbors.push(to);
+                    }
+                }
             }
         }
         let start = *links.keys().min_by_key(|k| (k.1, k.0)).unwrap_or(&(0, 0));
@@ -411,20 +521,20 @@ fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, seen: &mut [u32], cos_sha
                 }
             }
         }
-        let radius = |t: u32| m.weld[t as usize].iter().map(|&i| polar(m.pts[i as usize]).0).sum::<f64>() / 3.0;
+        let radius = |t: u32| m.weld[t as usize].iter().map(|&i| polar(i).0).sum::<f64>() / 3.0;
         let low = g.iter().map(|&t| radius(t)).fold(f64::INFINITY, f64::min).max(span * 1e-3).max(1e-9);
         let band = |t: u32| ((radius(t).max(low) / low).ln() / 1.3f64.ln() + 1e-6).floor() as i64;
-        for part in groups(m, &g, seen, 2, |a, b| band(a) == band(b)) {
+        for part in groups(m, &g, pending, |a, b| band(a) == band(b)) {
             let (mut r, mut a) = (0.0, 0.0);
-            let mut angles = Vec::new();
+            let mut angles = Vec::with_capacity(3 * part.len());
             for &t in &part {
                 r += radius(t) * m.area[t as usize];
                 a += m.area[t as usize];
-                angles.extend(m.weld[t as usize].map(|i| polar(m.pts[i as usize]).2));
+                angles.extend(m.weld[t as usize].map(|i| polar(i).2));
             }
             r /= a.max(1e-18);
             // a part that does not go all the way round is cut in its gap
-            angles.sort_by(f64::total_cmp);
+            angles.sort_unstable_by(f64::total_cmp);
             let tau = std::f64::consts::TAU;
             let (mut gap, mut cut) = (angles[0] + tau - angles[angles.len() - 1], angles[0]);
             for w in angles.windows(2) {
@@ -438,7 +548,7 @@ fn spun(m: &Mesh, tris: &[u32], axis: DVec3, o: DVec3, seen: &mut [u32], cos_sha
             let uv = part
                 .iter()
                 .map(|&t| {
-                    let p = m.weld[t as usize].map(|i| polar(m.pts[i as usize]));
+                    let p = m.weld[t as usize].map(|i| polar(i));
                     let mean = (p.iter().map(|q| q.2.sin()).sum::<f64>()).atan2(p.iter().map(|q| q.2.cos()).sum::<f64>());
                     let base = (mean - cut + 1e-7).rem_euclid(tau);
                     let w = m.weld[t as usize];
@@ -482,7 +592,7 @@ fn hull(mut p: Vec<DVec2>) -> Vec<DVec2> {
 /// Turns the chart to its smallest box, long side along u, corner at zero.
 fn settle(c: &mut Chart) {
     let pts: Vec<DVec2> = c.uv.iter().flatten().map(|p| DVec2::new(p[0], p[1])).collect();
-    let h = hull(pts.clone());
+    let h = hull(pts);
     let span = |d: DVec2| {
         let n = DVec2::new(-d.y, d.x);
         let mut lo = DVec2::splat(f64::INFINITY);
@@ -553,16 +663,16 @@ pub fn charts(positions: &[[f32; 3]], indices: &[[u32; 3]], opt: &ChartOptions) 
     let m = prepare(positions, indices);
     let cos_sharp = opt.sharp_deg.clamp(1.0, 89.0).to_radians().cos();
     let cos_flat = 30f64.to_radians().cos();
-    let mut seen = vec![0; m.weld.len()];
+    let mut pending = vec![false; m.weld.len()];
     let all: Vec<u32> = (0..m.weld.len() as u32).filter(|&t| m.area[t as usize] > 0.0).collect();
     let mut out = Vec::new();
     let smooth = |a: u32, b: u32| m.nor[a as usize].dot(m.nor[b as usize]) >= cos_sharp;
-    for region in groups(&m, &all, &mut seen, 1, smooth) {
+    for region in groups(&m, &all, &mut pending, smooth) {
         let n = region.iter().map(|&t| m.nor[t as usize] * m.area[t as usize]).sum::<DVec3>().normalize_or_zero();
         if n != DVec3::ZERO && region.iter().all(|&t| m.nor[t as usize].dot(n) >= cos_flat) {
             out.push(planar(&m, region, n));
         } else if let Some((axis, o)) = spin_axis(&m, &region) {
-            spun(&m, &region, axis, o, &mut seen, cos_sharp, &mut out);
+            spun(&m, &region, axis, o, &mut pending, cos_sharp, &mut out);
         } else {
             unfold(&m, &region, cos_sharp, &mut out);
         }
@@ -781,4 +891,99 @@ fn pack_impl(boxes: &[[u32; 2]], size: u32, sheets: u32, pad: u32, rotate: bool)
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod strip_tests {
+    use super::*;
+
+    #[test]
+    fn a_group_cannot_cross_an_omitted_neighbor_or_keep_a_previous_call_alive() {
+        let m = prepare(
+            &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.], [2., 1., 0.]],
+            &[[0, 1, 2], [1, 3, 2], [1, 4, 3]],
+        );
+        let mut pending = vec![false; 3];
+        for (set, expected) in [
+            (&[2, 1, 0][..], vec![vec![2, 1, 0]]),
+            (&[2, 0], vec![vec![2], vec![0]]),
+            (&[1], vec![vec![1]]),
+        ] {
+            assert_eq!(groups(&m, set, &mut pending, |_, _| true), expected);
+            assert!(!pending.contains(&true));
+        }
+    }
+
+    #[test]
+    fn a_long_strip_distinguishes_shared_edges_from_interior_contacts() {
+        let mut m = prepare(&[], &[]);
+        let mut uv = Vec::new();
+        for i in -256..256 {
+            let x = i as f64;
+            let (a, b, c, d) = ([x, -1.5], [x + 1., -1.5], [x + 1., 2.5], [x, 2.5]);
+            uv.extend([[a, b, c], [c, d, a]]);
+        }
+        m.area = vec![2.; uv.len()];
+        let mut chart = Chart { tris: (0..uv.len() as u32).rev().collect(), uv, size: [0.; 2] };
+        let check = |c: &Chart, expected| {
+            let mut grid = Grid::new(0.5);
+            let hit = c.uv.iter().any(|t| !grid.add(t.map(DVec2::from)));
+            assert_eq!(hit, expected);
+            assert_eq!(strip_overlap(&m, c, 0.5), Some(hit));
+            assert_eq!(covers_itself(&m, c), expected);
+        };
+        check(&chart, false);
+        chart.uv.reverse();
+        check(&chart, false);
+        chart.uv[0] = [[-10., 2.49], [-9., 2.49], [-9.5, 3.]];
+        check(&chart, true);
+        chart.uv[0] = [[-10., 2.5], [-9., 2.5], [-9.5, 3.]];
+        check(&chart, false);
+        chart.uv[0] = [[0., 0.]; 3];
+        assert!(covers_itself(&m, &chart));
+        chart.uv[0] = [[0., 0.], [1., 0.], [1., 40.]];
+        assert_eq!(strip_overlap(&m, &chart, 0.5), None);
+        assert!(covers_itself(&m, &chart));
+    }
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::*;
+
+    #[test]
+    fn find_overlaps_beyond_the_first_sixty_four_cells_in_both_orders() {
+        for scale in [DVec2::ONE, DVec2::new(-1.0, 1.0)] {
+            let wide = [[0., 0.], [200., 0.], [0., 20.]].map(|v| DVec2::from(v) * scale);
+            let tip = [[170., 1.], [171., 1.], [170., 2.]].map(|v| DVec2::from(v) * scale);
+            let start = [[3., 1.], [4., 1.], [3., 2.]].map(|v| DVec2::from(v) * scale);
+            for small in [start, tip] {
+                assert!(overlap(&wide, &small));
+                for [a, b] in [[wide, small], [small, wide]] {
+                    let mut grid = Grid::new(1.);
+                    assert!(grid.add(a));
+                    assert!(!grid.add(b), "accepted overlapping triangle {b:?} after {a:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grid_matches_pairwise_overlap_with_outsize_triangles_and_touching_edges() {
+        let mut grid = Grid::new(0.5);
+        let mut accepted = Vec::new();
+        for i in 0..256 {
+            let a = DVec2::new((i * 13 % 89) as f64 - 44., (i * 23 % 73) as f64 - 36.);
+            let u = if i % 13 == 0 { 60.0 } else { 1. };
+            let v = if i % 17 == 0 { 75.0 } else { 1. };
+            let (b, c) = (a + DVec2::X * u, a + DVec2::Y * v);
+            for t in [[a, b, c], [b, b + c - a, c]] {
+                let keep = !accepted.iter().any(|other| overlap(other, &t));
+                assert_eq!(grid.add(t), keep, "mismatch at {t:?}");
+                if keep {
+                    accepted.push(t);
+                }
+            }
+        }
+    }
 }

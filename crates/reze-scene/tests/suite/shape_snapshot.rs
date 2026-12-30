@@ -56,6 +56,46 @@ fn told(r: &reze_protocol::Response) -> bool {
     r.warnings.iter().any(|w| w.contains("'m'") && w.contains("shape key") && w.contains('k'))
 }
 
+fn animation(s: &SceneStore, id: &str) -> serde_json::Value {
+    let base = reze_export::export_glb_bytes(&s.state.as_export_view(), true).unwrap();
+    let bytes = s.state.finish_glb(base).unwrap();
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let root: serde_json::Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+    root["animations"].as_array().unwrap().iter().find(|a| a["name"] == id).unwrap().clone()
+}
+
+#[test]
+fn reusing_a_deleted_clip_id_cannot_revive_its_shape_keys_or_speed() {
+    let mut s = keyed();
+    ok(&mut s, r#"{"op":"rig","cmd":{"clip":{"clip_id":"c","times":[0,1],"keys":[{"name":"k","values":[0,1]}],"ground_speed":3}}}"#);
+    ok(&mut s, r#"{"op":"delete_clip","id":"c"}"#);
+    ok(&mut s, r#"{"op":"create_clip","id":"c","duration_s":1,"tracks":[{"node_id":"n","path":"translation","keyframes":[{"time_s":0,"value":[0,0,0]},{"time_s":1,"value":[0,1,0]}]}]}"#);
+    let a = animation(&s, "c");
+    assert_eq!(a["channels"].as_array().unwrap().len(), 1, "{a}");
+    assert_eq!(a["channels"][0]["target"]["path"], "translation");
+    assert!(a["extras"]["ground_speed_mps"].is_null());
+    assert!(!s.state.to_snapshot().shape_tracks.contains_key("c"));
+    reopens(&s);
+}
+
+#[test]
+fn undo_restores_only_the_deleted_shape_track_and_redo_forgets_it() {
+    let mut s = keyed();
+    ok(&mut s, r#"{"op":"create_clip","id":"keep","duration_s":1,"tracks":[]}"#);
+    ok(&mut s, r#"{"op":"rig","cmd":{"clip":{"clip_id":"keep","times":[0,1],"keys":[{"name":"k","values":[1,0]}]}}}"#);
+    let before = s.state.to_snapshot();
+    ok(&mut s, r#"{"op":"delete_clip","id":"c"}"#);
+    ok(&mut s, r#"{"op":"undo"}"#);
+    assert_eq!(s.state.to_snapshot().shape_tracks, before.shape_tracks);
+    ok(&mut s, r#"{"op":"redo"}"#);
+    ok(&mut s, r#"{"op":"create_clip","id":"c","duration_s":1,"tracks":[]}"#);
+    let after = s.state.to_snapshot();
+    assert_eq!(after.shape_tracks["keep"], before.shape_tracks["keep"]);
+    assert!(!after.shape_tracks.contains_key("c"));
+    assert_eq!(after.shape_keys, before.shape_keys);
+    reopens(&s);
+}
+
 #[test]
 fn a_mesh_with_new_points_drops_its_shape_keys_and_says_so() {
     for raw in [

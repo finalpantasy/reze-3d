@@ -44,11 +44,12 @@ pub struct Mesh {
     nodes: Vec<Node>,
     order: Vec<u32>,
     topo: std::sync::OnceLock<(Vec<u32>, bool)>,
+    representatives: std::sync::OnceLock<Vec<u32>>,
 }
 
 impl Mesh {
     pub fn new(v: Vec<DVec3>, t: Vec<[u32; 3]>) -> Mesh {
-        let mut m = Mesh { order: (0..t.len() as u32).collect(), v, t, nodes: Vec::new(), topo: Default::default() };
+        let mut m = Mesh { order: (0..t.len() as u32).collect(), v, t, ..Default::default() };
         if !m.t.is_empty() {
             let cent: Vec<DVec3> = m.t.iter().map(|t| t.iter().map(|&i| m.v[i as usize]).sum::<DVec3>() / 3.0).collect();
             let mut order = std::mem::take(&mut m.order);
@@ -97,7 +98,10 @@ impl Mesh {
     /// The same triangles with vertices elsewhere: the tree is kept and only its boxes are refitted.
     pub fn moved(&self, v: Vec<DVec3>) -> Mesh {
         let nodes = self.nodes.iter().map(|n| Node { bb: n.bb, first: n.first, count: n.count }).collect();
-        let mut m = Mesh { v, t: self.t.clone(), nodes, order: self.order.clone(), topo: self.topo.clone() };
+        let mut m = Mesh {
+            v, t: self.t.clone(), nodes, order: self.order.clone(), topo: self.topo.clone(),
+            representatives: self.representatives.clone(),
+        };
         for i in (0..m.nodes.len()).rev() {
             let n = &m.nodes[i];
             let mut bb = Aabb::EMPTY;
@@ -255,7 +259,7 @@ impl Mesh {
         }
         let dirs = [DVec3::new(0.8017, 0.5345, 0.2673), DVec3::new(-0.3015, 0.9045, -0.3017), DVec3::new(0.1826, -0.3651, 0.9129)];
         let mut votes = 0;
-        for d in dirs {
+        for (i, d) in dirs.into_iter().enumerate() {
             let (mut o, mut n) = (p, 0u32);
             while let Some((h, _)) = self.ray(o, d) {
                 o += d * (h + 1e-7);
@@ -265,6 +269,10 @@ impl Mesh {
                 }
             }
             votes += n % 2;
+            // A third ray cannot overturn two agreeing classifications.
+            if i == 1 && votes != 1 {
+                break;
+            }
         }
         votes >= 2
     }
@@ -272,27 +280,37 @@ impl Mesh {
     pub fn distance_to_point(&self, p: DVec3, upto: f64) -> f64 {
         let mut best = upto;
         let pb = Aabb { min: p, max: p };
-        let mut stack = vec![0u32];
-        while let Some(i) = stack.pop() {
-            let Some(n) = self.nodes.get(i as usize) else { continue };
-            if n.bb.dist(&pb) >= best {
+        let mut stack = vec![(0u32, self.bb().dist(&pb))];
+        while let Some((i, d)) = stack.pop() {
+            if d >= best {
                 continue;
             }
+            let Some(n) = self.nodes.get(i as usize) else { continue };
             if n.count > 0 {
                 for &t in self.leaf(n) {
                     best = best.min(p.distance(closest_on_tri(p, self.tri(t))));
                 }
             } else {
-                stack.push(i + 1);
-                stack.push(n.first);
+                // A near hit can prune the far subtree, including when the
+                // starting distance is infinite.
+                let child = |j: u32| (j, self.nodes[j as usize].bb.dist(&pb));
+                let (l, r) = (child(i + 1), child(n.first));
+                let (near, far) = if l.1 < r.1 { (l, r) } else { (r, l) };
+                if far.1 < best {
+                    stack.push(far);
+                }
+                if near.1 < best {
+                    stack.push(near);
+                }
             }
         }
         best
     }
 
-    /// Connected components (welded vertices): triangle lists.
-    pub fn components(&self) -> Vec<Vec<u32>> {
-        let n = self.weld().iter().max().map_or(0, |&m| m as usize + 1);
+    /// One connected component root per triangle, in input order.
+    fn component_roots(&self) -> impl Iterator<Item = u32> + '_ {
+        let weld = self.weld();
+        let n = weld.iter().max().map_or(0, |&m| m as usize + 1);
         let mut up: Vec<u32> = (0..n as u32).collect();
         fn find(up: &mut [u32], mut i: u32) -> u32 {
             while up[i as usize] != i {
@@ -302,16 +320,32 @@ impl Mesh {
             i
         }
         for t in &self.t {
-            let a = find(&mut up, self.weld()[t[0] as usize]);
+            let a = find(&mut up, weld[t[0] as usize]);
             for &v in &t[1..] {
-                let b = find(&mut up, self.weld()[v as usize]);
+                let b = find(&mut up, weld[v as usize]);
                 up[b as usize] = a;
             }
         }
+        self.t.iter().map(move |t| find(&mut up, weld[t[0] as usize]))
+    }
+
+    /// Only retain one vertex index per component. Posed meshes reuse
+    /// connectivity but must look up the point in their own vertex array.
+    fn component_vertices(&self) -> &[u32] {
+        self.representatives.get_or_init(|| {
+            let mut seen = vec![false; self.v.len()];
+            self.t.iter().zip(self.component_roots()).filter_map(|(t, root)| {
+                let first = !std::mem::replace(&mut seen[root as usize], true);
+                first.then_some(t[0])
+            }).collect()
+        })
+    }
+
+    /// Connected components (welded vertices): triangle lists.
+    pub fn components(&self) -> Vec<Vec<u32>> {
         let mut out: Vec<Vec<u32>> = Vec::new();
         let mut slot: HashMap<u32, usize> = HashMap::new();
-        for (i, t) in self.t.iter().enumerate() {
-            let r = find(&mut up, self.weld()[t[0] as usize]);
+        for (i, r) in self.component_roots().enumerate() {
             let s = *slot.entry(r).or_insert_with(|| {
                 out.push(Vec::new());
                 out.len() - 1
@@ -364,7 +398,9 @@ impl Mesh {
         self.query(&o.bb(), 0.0, &mut near);
         let mut other = Vec::new();
         let mut hits = 0;
+        let mut sampled_b = std::collections::HashSet::new();
         for &i in &near {
+            let mut sampled_a = false;
             let a = self.tri(i);
             other.clear();
             o.query(&self.tri_bb(i), 0.0, &mut other);
@@ -376,16 +412,26 @@ impl Mesh {
                 }
                 hits += 1;
                 if self.closed() || o.closed() {
-                    for (tri, solid) in [(a, o), (b, self)] {
-                        if !solid.closed() {
-                            continue;
-                        }
+                    // The samples and the other solid stay the same whichever
+                    // of its faces the triangle crossed. Keep the first visit.
+                    let mut inspect = |tri, solid: &Mesh| {
+                        let bb = solid.bb();
                         for p in samples(tri) {
+                            if p.cmplt(bb.min).any() || p.cmpgt(bb.max).any() {
+                                continue;
+                            }
                             let d = solid.distance_to_point(p, f64::INFINITY);
                             if d > best.0 && solid.inside(p) {
                                 best = (d, p);
                             }
                         }
+                    };
+                    if !sampled_a && o.closed() {
+                        inspect(a, o);
+                        sampled_a = true;
+                    }
+                    if self.closed() && sampled_b.insert(j) {
+                        inspect(b, self);
                     }
                 } else {
                     let d = plane_depth(a, b).min(plane_depth(b, a));
@@ -398,14 +444,25 @@ impl Mesh {
                 }
             }
         }
-        if hits == 0 {
-            // One wholly inside the other.
-            for (inner, solid) in [(self, o), (o, self)] {
-                let p = inner.v[inner.t[0][0] as usize];
-                if solid.closed() && solid.inside(p) {
+        // An entire part can lie inside the solid without crossing its
+        // boundary, even when a different part produced a crossing above.
+        for (inner, solid) in [(self, o), (o, self)] {
+            if !solid.closed() {
+                continue;
+            }
+            let vertices = inner.component_vertices();
+            if hits > 0 && vertices.len() == 1 {
+                continue;
+            }
+            for &v in vertices {
+                let p = inner.v[v as usize];
+                if solid.inside(p) {
                     let d = solid.distance_to_point(p, f64::INFINITY);
                     if d > best.0 {
                         best = (d, p);
+                        if d > stop_at {
+                            return best;
+                        }
                     }
                 }
             }

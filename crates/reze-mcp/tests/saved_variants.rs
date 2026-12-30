@@ -168,3 +168,115 @@ fn a_selector_counts_an_earlier_function_but_a_setting_only_counts_lets() {
     assert!(report.contains("size 1.3 0.2 0.2"), "{report}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn measuring_a_cooled_variant_cannot_revert_the_artists_file() {
+    let dir = sandbox("outside");
+    let mut s = Server::default();
+    let saved = dir.join("chosen.rz");
+    let out = dir.join("chosen.glb");
+    let source = "let w = 1m\nshow box(w, 20cm, 20cm)";
+    call(&mut s, "make", json!({"model":"chosen","script":source,"save":saved,"out":out}), false);
+    for name in ["cup", "jar", "can", "lid"] {
+        call(&mut s, "make", json!({"model":name,"script":source,"out":dir.join(format!("{name}.glb"))}), false);
+    }
+    let model = fs::read(&out).unwrap();
+    let artist = source.replace("1m", "2m");
+    fs::write(&saved, &artist).unwrap();
+    let why = call(&mut s, "measure", json!({"model":"chosen"}), true);
+    assert!(why.contains("chosen.rz") && why.contains("changed"), "{why}");
+    assert_eq!(fs::read_to_string(&saved).unwrap(), artist);
+    assert_eq!(fs::read(&out).unwrap(), model);
+
+    // Explicitly load the artist's revision and continue following it.
+    call(&mut s, "make", json!({"model":"chosen","file":saved,"save":saved,"out":out}), false);
+    let text = call(&mut s, "measure", json!({"model":"chosen"}), false);
+    assert!(text.contains("size 2 0.2 0.2"), "{text}");
+    call(&mut s, "edit", json!({"model":"chosen","name":"w","code":"3m"}), false);
+    assert_eq!(fs::read_to_string(&saved).unwrap(), source.replace("1m", "3m"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_changed_script_blocks_rebuilds_without_consuming_undo() {
+    let dir = sandbox("changed");
+    let mut s = Server::default();
+    let saved = dir.join("chosen.rz");
+    let out = dir.join("chosen.glb");
+    let piece = dir.join("piece.rz");
+    let input = dir.join("template.rz");
+    let source = "let w = 1m\nuse \"piece.rz\" (width: w)\nshow piece";
+    fs::write(&input, source).unwrap();
+    fs::write(&piece, "let width = 1m\nshow box(width,20cm,20cm)").unwrap();
+    call(&mut s, "make", json!({"file":input,"save":saved,"out":out}), false);
+    call(&mut s, "edit", json!({"name":"w","code":"2m"}), false);
+    let before = fs::read(&out).unwrap();
+    let latest = fs::read_to_string(&saved).unwrap();
+    let artist = latest.replace("2m", "9m");
+    fs::write(&saved, &artist).unwrap();
+    fs::write(&piece, "let width = 1m\nshow box(width,50cm,20cm)").unwrap();
+    for (tool, args) in [
+        ("check", json!({})),
+        ("make", json!({})),
+        ("edit", json!({"name":"w","code":"4m"})),
+        ("edit", json!({"undo":1})),
+    ] {
+        let why = call(&mut s, tool, args, true);
+        assert!(why.contains("chosen.rz") && why.contains("changed"), "{why}");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), artist);
+        assert_eq!(fs::read(&out).unwrap(), before);
+    }
+    fs::write(&saved, latest).unwrap();
+    call(&mut s, "edit", json!({"undo":1}), false);
+    assert_eq!(fs::read_to_string(&saved).unwrap(), source);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_second_spelling_of_the_followed_script_keeps_an_artists_edit() {
+    let dir = sandbox("save-spelling");
+    let mut server = Server::default();
+    let save = dir.join("chosen.rz");
+    let out = dir.join("chosen.glb");
+    let script = "let w = 1m\nshow box(w,20cm,10cm)";
+    call(&mut server, "make", json!({"script":script,"save":save,"out":out}), false);
+    let before = fs::read(&out).unwrap();
+    let edited = script.replace("1m", "2m");
+    fs::write(&save, &edited).unwrap();
+    fs::create_dir_all(dir.join("parts")).unwrap();
+    let other = dir.join("parts/../chosen.rz");
+    let why = call(&mut server, "make", json!({"set":{"w":"3m"},"save":other}), true);
+    assert!(why.contains("changed"), "{why}");
+    assert_eq!(fs::read(&out).unwrap(), before);
+    assert_eq!(fs::read_to_string(&save).unwrap(), edited);
+    #[cfg(unix)]
+    {
+        let link = dir.join("alias.rz");
+        std::os::unix::fs::symlink(&save, &link).unwrap();
+        call(&mut server, "make", json!({"set":{"w":"3m"},"save":link}), true);
+        assert_eq!(fs::read_to_string(&save).unwrap(), edited);
+        assert_eq!(fs::read(&out).unwrap(), before);
+    }
+    call(&mut server, "make", json!({"set":{"w":"3m"},"save":dir.join("copy.rz")}), false);
+    assert_eq!(fs::read_to_string(&save).unwrap(), edited);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reloading_an_edited_script_into_itself_accepts_new_settings() {
+    let dir = sandbox("reload-set");
+    let mut server = Server::default();
+    let live = dir.join("live.rz");
+    let out = dir.join("live.glb");
+    let script = "let w = 1m\nlet h = 1m\nshow box(w, h, 10cm)";
+    call(&mut server, "make", json!({"script":script,"save":live,"out":out}), false);
+    fs::write(&live, script.replace("w = 1m", "w = 3m")).unwrap();
+    call(&mut server, "make", json!({"file":live,"save":live,"out":out,"set":{"h":"2m"}}), false);
+    let text = fs::read_to_string(&live).unwrap();
+    assert!(text.contains("let w = 3m") && text.contains("let h = 2m"), "{text}");
+    // the check is back for the next build
+    fs::write(&live, text.replace("3m", "4m")).unwrap();
+    let why = call(&mut server, "make", json!({"set":{"h":"5m"}}), true);
+    assert!(why.contains("changed"), "{why}");
+    fs::remove_dir_all(dir).unwrap();
+}

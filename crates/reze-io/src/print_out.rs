@@ -153,7 +153,7 @@ pub(crate) fn write_stl(model: &Model, path: &Path) -> Result<Vec<String>, Strin
             data.extend_from_slice(&[0, 0]);
         }
     }
-    std::fs::write(path, data).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    reze_files::write(path, data).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
     Ok(remarks(model, &parts, false))
 }
 
@@ -183,7 +183,10 @@ fn hex(c: [f32; 4]) -> String {
 /// 3MF: every part by name and color, held together as one model. Returns remarks for the reader.
 pub(crate) fn write_3mf(model: &Model, path: &Path) -> Result<Vec<String>, String> {
     let parts = solids(model)?;
-    pack(model, &parts, path).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    let fail = |e: std::io::Error| format!("cannot write '{}': {e}", path.display());
+    let output = reze_files::Out::new(path).map_err(fail)?;
+    pack(model, &parts, output.path()).map_err(fail)?;
+    output.done().map_err(fail)?;
     Ok(remarks(model, &parts, true))
 }
 

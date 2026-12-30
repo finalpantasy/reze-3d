@@ -17,6 +17,12 @@ pub struct Shape {
     points: u64,
 }
 
+impl Shape {
+    pub(crate) fn bounds(&self) -> ([f64; 3], [f64; 3], usize) {
+        (self.lo, self.hi, self.triangles)
+    }
+}
+
 pub type Shapes = BTreeMap<String, Shape>;
 
 pub fn shapes(store: &SceneStore) -> Shapes {

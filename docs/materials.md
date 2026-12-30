@@ -53,6 +53,7 @@ Put these after the part is moved and turned into its final pose; layers added l
 `plate + (text3d("RAISED", 7cm, 2cm) |> move(0m,0m,1.5cm))`, `plate - (text3d("CUT", 6cm, 2cm) |> move(0m,0m,1.5cm))`
 Font: DejaVu Sans Bold, Arial Bold or Segoe Bold found on this PC, or set `REZE_FONT=file.ttf`.
 ## Glow and glass
+`|> worn(0.5, touch: mask)` on paint: knocks, rubbed edges and scratches that look used, see `reze guide paint`.
 `|> weathered(0.45)` on paint: uneven gloss, small edge chips and grime in one word. Join the parts first.
 `|> clear_glass()` or `clear_glass("#e8f4f0")`: real clear glass (light passes through, reflections stay). `glass()` is a see-through film: every wall adds haze, so a closed bowl of it turns milky.
 `|> dark_glass()` or `dark_glass("#203040")`: opaque, dark, mirror-like window glass for shops and vehicles.

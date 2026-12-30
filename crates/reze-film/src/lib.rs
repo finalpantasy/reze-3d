@@ -489,11 +489,12 @@ fn save_exr(to: &Path, w: u32, h: u32, px: &[Vec3]) -> Res<()> {
 
 pub fn save_png(to: &Path, w: u32, h: u32, rgb: &[u8]) -> Res<()> {
     let bad = |e: String| format!("cannot write {}: {e}", to.display());
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(rgb.len() / 2);
     let mut e = png::Encoder::new(&mut data, w, h);
     e.set_color(png::ColorType::Rgb);
     e.set_depth(png::BitDepth::Eight);
     e.set_compression(png::Compression::Fast);
+    e.set_filter(png::Filter::Sub);
     e.write_header().and_then(|mut wr| wr.write_image_data(rgb)).map_err(|e| bad(e.to_string()))?;
     reze_files::write(to, data).map_err(|e| bad(e.to_string()))
 }

@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::history::{Export, History};
 use crate::picture::{self, View};
 use crate::publish::{protect_inputs, Failure, Follow};
+use crate::several::output_key;
 use crate::tools::Answer;
 use crate::whose::{whose, Spot};
 
@@ -26,8 +27,6 @@ pub struct Server {
     pub(crate) textures: Option<u64>,
     /// Where `use "file.rz"` looks: the script's folder, or the current one.
     pub(crate) dir: PathBuf,
-    /// The file the current script came from, when `make` was given one.
-    pub(crate) script_file: Option<PathBuf>,
     pub(crate) history: History,
     /// The last scene that built, which `look` and `measure` read.
     store: Option<SceneStore>,
@@ -60,8 +59,6 @@ struct Built {
     /// Compressed sheets only, scoped to this exact build.
     previews: Previews,
     shapes: crate::changes::Shapes,
-    /// Every outside file the build read, and what it held.
-    files: reze_files::Read,
 }
 
 #[derive(PartialEq)]
@@ -388,37 +385,42 @@ fn reads_files(source: &str, dir: &Path) -> bool {
 
 /// The active cache and file log are process-wide. Hold the same guard from
 /// before installing the pack through closing it, including on early errors.
-struct Cache {
+struct Cache<'a> {
     _exclusive: std::sync::MutexGuard<'static, ()>,
-    logging: bool,
+    /// While set, the file log is on: a build that fails leaves what it read here.
+    failed: Option<&'a mut reze_files::Read>,
 }
 
-impl Cache {
-    fn open(dir: &Path) -> Self {
+impl<'a> Cache<'a> {
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
         static ACTIVE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let exclusive = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let script = dir.join("mcp-session.rz");
-        disk_cache::set(disk_cache::default_folder().and_then(|f| disk_cache::DiskCache::open(&f, &script, Default::default())));
-        Self { _exclusive: exclusive, logging: false }
+        ACTIVE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn for_build(dir: &Path) -> Self {
+    fn open(dir: &Path) -> Self {
+        let exclusive = Self::exclusive();
+        let script = dir.join("mcp-session.rz");
+        disk_cache::set(disk_cache::default_folder().and_then(|f| disk_cache::DiskCache::open(&f, &script, Default::default())));
+        Self { _exclusive: exclusive, failed: None }
+    }
+
+    fn for_build(dir: &Path, failed: &'a mut reze_files::Read) -> Self {
         let mut cache = Self::open(dir);
         reze_files::start_log();
-        cache.logging = true;
+        cache.failed = Some(failed);
         cache
     }
 
     fn finish(mut self) -> reze_files::Read {
-        self.logging = false;
+        self.failed = None;
         reze_files::take_log()
     }
 }
 
-impl Drop for Cache {
+impl Drop for Cache<'_> {
     fn drop(&mut self) {
-        if self.logging {
-            reze_files::take_log();
+        if let Some(failed) = self.failed.as_mut() {
+            failed.extend(reze_files::take_log());
         }
         // a thread of the shared pool works for other builds next
         if rayon::current_thread_index().is_some() {
@@ -453,6 +455,10 @@ impl Server {
             self.build(false)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn built_shapes(&self) -> Option<&crate::changes::Shapes> {
+        self.built.as_ref().map(|b| &b.shapes)
     }
 
     pub(crate) fn scene(&self) -> Result<&SceneStore, String> {
@@ -520,17 +526,12 @@ impl Server {
         let mut prior = None;
         if let Some(s) = source {
             let to = args["out"].as_str().map(PathBuf::from).or_else(|| file.map(|f| PathBuf::from(f).with_extension("glb")));
-            // The caller can follow the source with save, but neither binary
-            // destination should ever replace the script we just read.
-            if let (Some(input), Some(out)) = (file, &to) {
-                protect_inputs([Path::new(input)], out, None, small.as_deref())?;
-            }
             // without a file it goes to the temporary folder, and the one before is replaced all the same
             *previous = self.stage_previous(&to.unwrap_or_default());
             // a new script starts with its own parameters and file name
             self.out = file.map(|f| PathBuf::from(f).with_extension("glb"));
-            prior = Some((self.source.take(), std::mem::take(&mut self.dir), self.script_file.take()));
-            self.script_file = file.map(PathBuf::from);
+            prior = Some((self.source.take(), std::mem::take(&mut self.dir), self.history.template.take()));
+            self.history.template = file.map(PathBuf::from);
             self.dir = file.and_then(|f| Some(PathBuf::from(f).parent()?.into())).unwrap_or_default();
             self.source = Some(s);
             self.settings = settings;
@@ -555,29 +556,40 @@ impl Server {
         if let Some(p) = args["save"].as_str() {
             self.history.live = Some(p.into());
         }
+        // make(file: F, save: F) reloads an outside edit: what was read is what gets replaced.
+        self.history.reloaded = file.zip(args["save"].as_str())
+            .filter(|(f, s)| args["script"].is_null() && output_key(Path::new(f)) == output_key(Path::new(s)))
+            .and(self.source.as_deref())
+            .map(|read| reze_files::digest_bytes(read.as_bytes()));
         let prev_textures = std::mem::replace(&mut self.textures, textures);
         // a new folder is made at once: found out only when writing, the whole build was for nothing
         let ready = [Some(self.out_path()), small.clone()].iter().flatten().try_for_each(|p| folder_for(p));
         let ready = ready.map_err(|e| if self.history.live.is_some() { Failure::Save(e) } else { Failure::Build(e) });
-        match ready.and_then(|()| self.build_with_small(args["picture"].as_bool().unwrap_or(true), small.as_deref())) {
-            Ok(mut answer) => {
-                if let Some(small) = small {
-                    answer.text += &self.pack(&small)?;
-                }
-                Ok(answer)
-            }
+        let prev_inputs = std::mem::take(&mut self.history.draft_inputs);
+        let built = ready.and_then(|()| self.build_with_small(args["picture"].as_bool().unwrap_or(true), small.as_deref()));
+        self.history.reloaded = None;
+        match built {
+            Ok(answer) => Ok(answer),
             Err(e) => {
                 // Never leave a broken `save` target armed or poison an existing script's `set` parameters.
                 if !had_new_source || matches!(&e, Failure::Save(_) | Failure::Input(_)) {
                     self.history.live = prev_live;
-                    if let Some((source, dir, script_file)) = prior {
+                    let changed_settings = self.settings != prev_settings;
+                    if let Some((source, dir, template)) = prior {
+                        self.history.template = template;
                         self.source = source;
                         self.dir = dir;
-                        self.script_file = script_file;
                     }
                     self.settings = prev_settings;
                     self.out = prev_out;
                     self.textures = prev_textures;
+                    if had_new_source || (changed_settings && self.current_was_kept()) {
+                        self.history.draft_inputs = prev_inputs;
+                    } else {
+                        // A retry may reach new imports even if its settings
+                        // are rolled back and the same broken draft stays.
+                        self.history.draft_inputs.extend(prev_inputs);
+                    }
                 } else {
                     // The broken replacement stays editable. Fixing it must
                     // not write to a previous model's followed script.
@@ -594,7 +606,7 @@ impl Server {
         self.verify_previous()?;
         let current = self.built.as_ref().filter(|b| b.out == self.out_path());
         let now = current.is_some_and(|b| b.source == source && b.settings == self.settings
-            && b.textures == self.textures && reze_files::unchanged(&b.files));
+            && b.textures == self.textures && reze_files::unchanged(&self.history.reads));
         if !now {
             self.build(false)?;
         }
@@ -606,13 +618,8 @@ impl Server {
         self.built.as_ref().map_or_else(String::new, |b| b.report.lines().take(3).collect::<Vec<_>>().join("; "))
     }
 
-    pub(crate) fn default_out(name: &str) -> PathBuf {
-        let name = if name.is_empty() { "model" } else { name };
-        std::env::temp_dir().join(format!("reze-mcp-{}", std::process::id())).join(format!("{name}.glb"))
-    }
-
     pub(crate) fn out_path(&self) -> PathBuf {
-        self.out.clone().unwrap_or_else(|| Self::default_out(&self.several.name))
+        self.out.clone().unwrap_or_else(|| self.default_out(&self.several.name))
     }
 
     pub(crate) fn build(&mut self, want_picture: bool) -> Result<Answer, Failure> {
@@ -620,28 +627,35 @@ impl Server {
     }
 
     fn build_with_small(&mut self, want_picture: bool, small: Option<&Path>) -> Result<Answer, Failure> {
-        let answer = self.build_once(want_picture, small)?;
+        let mut files = reze_files::Read::new();
+        let answer = self.build_once(want_picture, small, &mut files).inspect_err(|_| {
+            // Only reserve existing imports. Artists may still need to
+            // create missing files before retrying this draft.
+            self.history.draft_inputs.extend(files.into_iter().filter_map(|(path, digest)| digest.map(|_| path)));
+        })?;
+        self.history.draft_inputs.clear();
         self.keep()?;
         self.claim_output();
         Ok(answer)
     }
 
-    fn build_once(&mut self, want_picture: bool, small: Option<&Path>) -> Result<Answer, Failure> {
+    fn build_once(&mut self, want_picture: bool, small: Option<&Path>, files: &mut reze_files::Read) -> Result<Answer, Failure> {
         let start = Instant::now();
         let mut source = self.source.clone().unwrap_or_default();
         let out = self.out_path();
-        // no GLB may replace the script this model came from, or the one it follows
-        let scripts = self.script_file.iter().chain(&self.history.live).map(PathBuf::as_path);
-        protect_inputs(scripts, &out, None, small)?;
+        // An explicit save can follow the input script. A binary destination
+        // must never replace it, including on a warm build, edit or undo.
+        // The followed save file counts too: it is protected by file identity.
+        protect_inputs(self.history.template.iter().chain(&self.history.live).map(PathBuf::as_path), &out, None, small)?;
         // a file an earlier build read holds something else now, or is gone
-        let stale = self.built.as_ref().is_some_and(|b| !reze_files::unchanged(&b.files));
+        let stale = self.built.is_some() && !reze_files::unchanged(&self.history.reads);
         if let Some(b) = self.built.as_mut().filter(|_| !stale) {
             let same = b.source == source && b.settings == self.settings && b.textures == self.textures && b.out == out
                 && b.dir == self.dir && b.saved == self.history.live
                 && b.saved.as_ref().is_none_or(|p| fs::read_to_string(p).ok().as_deref() == Some(source.as_str()));
             // a script that reads other .rz files is compiled again: they may have changed on disk
             if same && !reads_files(&source, &self.dir) {
-                protect_inputs(b.files.keys().map(PathBuf::as_path), &out, self.history.live.as_deref(), small)?;
+                protect_inputs(self.history.reads.keys().map(PathBuf::as_path), &out, self.history.live.as_deref(), small)?;
                 let current = match &self.history.export {
                     Some(export) if want_picture && b.png.is_none() => match export.matching_bytes()? {
                         Some(bytes) => {
@@ -654,13 +668,18 @@ impl Server {
                     None => false,
                 };
                 if current {
-                    let text = format!("unchanged, {:.1} ms\n{}", ms(start), b.report);
+                    let mut text = format!("unchanged, {:.1} ms\n{}", ms(start), b.report);
+                    if let Some(small) = small {
+                        let out_file = reze_files::Out::new(small).map_err(|e| Failure::Save(format!("'{}': {e}", small.display())))?;
+                        let staged = crate::program::stage_small(&out, &out, small, out_file).map_err(Failure::Save)?;
+                        text += &staged.commit().map_err(Failure::Save)?;
+                    }
                     return Ok(Answer { text, png: if want_picture { b.png.clone() } else { None } });
                 }
             }
         }
         // shapes and textures of earlier runs, kept on disk as `reze make` keeps them
-        let cache = Cache::for_build(&self.dir);
+        let cache = Cache::for_build(&self.dir, files);
         let mut made = reze_script::compile_shared_in(&source, &self.settings, &self.dir, Share::Auto, false)?;
         if let Some(m) = made.models.first() {
             return Err(format!("line {}: a scene with model(..) is written by the command reze make SCENE.rz -o SCENE.glb and drawn by reze film SCENE.rz, not by this tool", m.line).into());
@@ -670,7 +689,7 @@ impl Server {
         let pair = if let Some(save) = &self.history.live {
             let given = (&self.settings[..], &*self.dir, (Share::Auto, false, false));
             source = reze_script::materialize(&source, given, save, &made).map_err(Failure::Save)?;
-            Some(Follow::prepare(&out, save, &source)?)
+            Some(Follow::prepare(&out, save, &source, self.history.followed_revision())?)
         } else {
             None
         };
@@ -678,7 +697,8 @@ impl Server {
         // Imports may be discovered while building geometry. Always export to
         // a sibling temporary file until the complete read log is available.
         let model = reze_files::Out::new(&out).map_err(|e| Failure::Save(format!("'{}': {e}", out.display())))?;
-        let artifact = model.path();
+        let small_out = small.map(|p| reze_files::Out::new(p).map_err(|e| Failure::Save(format!("'{}': {e}", p.display())))).transpose()?;
+        let artifact = model.path().to_path_buf();
         let mut store = SceneStore::new();
         // what is warm in memory may come from the files as they were
         store.keep_warm(self.store.as_mut().filter(|_| !stale));
@@ -705,7 +725,7 @@ impl Server {
         }
         let detail = made.detail;
         let lights = made.commands.iter().filter(|c| c["op"] == "attach_light").count();
-        let done = run(&mut store, &source, made, &out, artifact);
+        let done = run(&mut store, &source, made, &out, &artifact);
         let (warnings, glb) = match done {
             Ok(w) => w,
             Err(e) => {
@@ -769,8 +789,9 @@ impl Server {
         if let Some(b) = self.built.as_ref().filter(|b| b.shapes.keys().any(|n| shapes.contains_key(n))) {
             text = format!("{text}{}{}", if text.ends_with('\n') { "" } else { "\n" }, crate::changes::between(&b.shapes, &shapes));
         }
-        let mut files = cache.finish();
-        if let Ok(path) = std::path::absolute(artifact) {
+        let read = cache.finish();
+        *files = read;
+        if let Ok(path) = std::path::absolute(&artifact) {
             files.remove(&path);
         }
         if let Err(e) = protect_inputs(files.keys().map(PathBuf::as_path), &out, self.history.live.as_deref(), small) {
@@ -779,17 +800,43 @@ impl Server {
             }
             return Err(e);
         }
-        if let Some(pair) = pair {
-            pair.commit(model)?;
+        let staged_small = match (small, small_out) {
+            (Some(small), Some(out_file)) => match crate::program::stage_small(&artifact, &out, small, out_file) {
+                Ok(staged) => Some(staged),
+                Err(e) => {
+                    if let Some(old) = self.store.as_mut().filter(|_| !stale) {
+                        old.keep_warm(Some(&mut store));
+                    }
+                    return Err(Failure::Save(e));
+                }
+            },
+            _ => None,
+        };
+        let committed = if let Some(pair) = pair {
+            pair.commit(model).map(|()| true)
+        } else {
+            model.done().map(|()| false).map_err(|e| Failure::Save(format!("'{}': {e}", out.display())))
+        };
+        let clear_settings = match committed {
+            Ok(clear) => clear,
+            Err(e) => {
+                if let Some(old) = self.store.as_mut().filter(|_| !stale) {
+                    old.keep_warm(Some(&mut store));
+                }
+                return Err(e);
+            }
+        };
+        if let Some(staged_small) = staged_small {
+            text += &staged_small.commit().map_err(Failure::Save)?;
+        }
+        if clear_settings {
             self.source = Some(source.clone());
             self.settings.clear();
-        } else {
-            model.done().map_err(|e| Failure::Save(format!("'{}': {e}", out.display())))?;
         }
         self.store = Some(store);
+        self.history.reads = std::mem::take(files);
         self.built = Some(Built {
             shapes,
-            files,
             source,
             saved: self.history.live.clone(),
             dir: self.dir.clone(),
@@ -822,7 +869,7 @@ impl Server {
         // the shapes `make` left on disk
         let cache = Cache::open(&self.dir);
         match &self.built {
-            Some(b) if b.out == self.out_path() && b.source == source && b.settings == self.settings && b.textures == self.textures && reze_files::unchanged(&b.files) => {
+            Some(b) if b.out == self.out_path() && b.source == source && b.settings == self.settings && b.textures == self.textures && reze_files::unchanged(&self.history.reads) => {
                 // read once: the marks name what flickers; only a script with mistakes is read again, to list them
                 let commands = reze_script::marked(&source, (&self.settings, &self.dir, (Share::Off, false, false)), b.detail);
                 if commands.is_empty() {
@@ -854,6 +901,7 @@ impl Server {
     }
 
     pub(crate) fn look(&mut self, args: &Value) -> Result<Answer, String> {
+        self.protect_refreshed("look", args)?;
         let store = self.scene()?;
         let list = args["views"].as_str().unwrap_or("iso");
         let mut views = list.split(',').map(View::parse).collect::<Result<Vec<_>, _>>()?;
@@ -896,7 +944,7 @@ impl Server {
         let store = self.scene()?;
         let mut zoom = None;
         if let Some(part) = args["part"].as_str() {
-            let (focus, is_part) = crate::measure::focus_for_look(store, part)?;
+            let (focus, is_part) = crate::measure::focus_for_look(store, part, self.built_shapes())?;
             views.iter_mut().for_each(|v| v.focus = Some(focus));
             // the film finds parts by name; anything else goes to it as a place
             let ([x, y, z], r) = focus;
@@ -934,7 +982,7 @@ impl Server {
         }
         if let Some(o) = args["out"].as_str() {
             folder_for(Path::new(o))?;
-            fs::write(o, &png).map_err(|e| format!("can't write '{o}': {e}"))?;
+            reze_files::write(o, &png).map_err(|e| format!("can't write '{o}': {e}"))?;
             text += &format!("\nsaved as {o}");
         }
         Ok(Answer { text, png: Some(png) })
@@ -970,19 +1018,36 @@ fn run(
     // uses. We already need the entire GLB for checks, identity and previews.
     // Finish it once, including rig data and joint notes, before publishing.
     reze_export::reject_usd_glb_target(destination).map_err(|e| refused(e.message))?;
-    let bytes = {
+    let extras = store.state.has_glb_extras();
+    let glb = if !extras {
         let laid = store.state.laid();
-        reze_export::export_glb_bytes(&store.state.laid_view(&laid), true)
-            .map_err(|e| refused(e.message))?
-    };
-    let glb = {
+        let mut laid_glb = reze_export::layout_glb(
+            &store.state.laid_view(&laid),
+            true,
+            Default::default(),
+            None,
+            &Default::default(),
+        )
+        .map_err(|e| refused(e.message))?;
+        if let Some(notes) = &made.motion {
+            laid_glb.patch_json(|json| reze_check::attach_json(json, notes))?;
+        }
+        laid_glb.to_vec()
+    } else {
+        let bytes = {
+            let laid = store.state.laid();
+            reze_export::export_glb_bytes(&store.state.laid_view(&laid), true)
+                .map_err(|e| refused(e.message))?
+        };
         let bytes = store.state.finish_glb(bytes).map_err(|e| refused(e.message))?;
         match &made.motion {
             Some(notes) => reze_check::attach(&bytes, notes)?,
             None => bytes,
         }
     };
-    crate::history::write_atomic(artifact, &glb).map_err(refused)?;
+    // The private file reserved by build_once. Its public rename follows the
+    // final checks on all inputs.
+    std::fs::write(artifact, &glb).map_err(|e| refused(e.to_string()))?;
     warnings.extend(store.glow_warnings().into_iter().map(|w| format!(": {w}")));
     let warnings = reze_script::brief(made.notes.into_iter().chain(warnings).collect());
     Ok((warnings, glb))
@@ -1167,6 +1232,9 @@ mod raw_mesh_tests {
 
     #[test]
     fn generated_mesh_build_matches_wire_warnings_export_and_reuse() {
+        // Compiling height_grid records its CSV in any active build's process-wide
+        // input log: Cache::open below keeps this direct compiler call out of parallel MCP builds,
+        // and takes the build lock, so it must be taken only once.
         let dir = std::env::temp_dir().join(format!("reze-raw-grid-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("grid.csv"), "0 3 2\n1 0 4\n0 1 2\n").unwrap();
@@ -1326,6 +1394,8 @@ mod preview_tests {
         let saved = server.history.export.as_ref().unwrap();
         assert_eq!(saved.len, bytes.len() as u64);
         assert_eq!(saved.digest, reze_files::digest_bytes(&bytes));
+        let files = &server.history.reads;
+        assert!(files.is_empty(), "unexpected inputs for two boxes: {:?}", files.keys());
         assert!(first.png.is_some());
         let again = server.make(&json!({"picture":true})).unwrap();
         assert!(again.text.starts_with("unchanged"));

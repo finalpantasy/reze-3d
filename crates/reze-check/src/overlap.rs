@@ -74,8 +74,8 @@ pub fn check(model: &Model, parts: &[Part], o: &Options) -> Overlaps {
             Some(Found::Told(Finding {
                 kind: "overlap",
                 warning: true,
-                what: format!("{a} and {b} cut into each other, at least {:.1} mm deep{}", h.depth * 1e3, pieces(&pair, h.at, a, b)),
-                fix: format!("move them {:.1} mm apart, or if one is welded, bolted or sunk into the other on purpose write 'touch {a} {b}'", h.depth * 1e3),
+                what: format!("{a} and {b} cut into each other, at least {} mm deep{}", crate::report::mm(h.depth * 1e3, 1), pieces(&pair, h.at, a, b)),
+                fix: format!("move them {} mm apart, or if one is welded, bolted or sunk into the other on purpose write 'touch {a} {b}'", crate::report::mm(h.depth * 1e3, 1)),
                 a: a.into(),
                 b: Some(b.into()),
                 depth_mm: h.depth * 1e3,
@@ -106,7 +106,7 @@ fn pieces(pair: &Pair, at: DVec3, a: &str, b: &str) -> String {
             (lo, hi) = (lo.min(*p), hi.max(*p));
         }
         let size = (hi - lo) * 1e3;
-        Some(format!("the {:.0} x {:.0} x {:.0} mm piece of {name}", size.x, size.y, size.z))
+        Some(format!("the {} mm piece of {name}", crate::report::dimensions(size, 0)))
     };
     if pair.a.first.len() < 2 && pair.b.first.len() < 2 {
         return String::new();

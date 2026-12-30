@@ -145,6 +145,18 @@ fn scan_or_proc(
     (generate_textures(&def).expect("procedural fallback tex"), false)
 }
 
+// Keep the long weather gradient while easing it into a periodic boundary.
+fn awning_weather(v: f32) -> f32 {
+    let base = 1.0 - 0.12 * v;
+    let distance = v.min(1.0 - v);
+    if distance >= 0.10 {
+        return base;
+    }
+    let t = (distance / 0.10).clamp(0.0, 1.0);
+    let blend = t * t * (3.0 - 2.0 * t);
+    0.94 + (base - 0.94) * blend
+}
+
 /// Generate a striped woven canvas awning texture (red & cream vertical stripes over
 /// scanned `rough_linen` or `reze-tex` woven cloth normal/ORM relief).
 fn generate_striped_awning(size: u32, seed: u64) -> (GeneratedTextureMaps, bool) {
@@ -192,7 +204,7 @@ fn generate_striped_awning(size: u32, seed: u64) -> (GeneratedTextureMaps, bool)
                 + raw.albedo_rgb[idx + 2] as f32 * 0.20)
                 / 255.0;
             let weave = (0.88 + (lum - 0.5) * 0.36).clamp(0.76, 1.08);
-            let weather = 1.0 - 0.12 * (y as f32 / s as f32);
+            let weather = awning_weather(y as f32 / s as f32);
             let base = if stripe_idx % 2 == 0 {
                 [0.74f32, 0.16, 0.14]
             } else {
@@ -715,4 +727,99 @@ pub fn encode_textured_glb(name: &str, md: &MeshData, suite: &[ArchMaterialSlot]
     bytes.extend_from_slice(&0x004E_4942u32.to_le_bytes());
     bytes.extend_from_slice(&bin);
     bytes
+}
+
+#[cfg(test)]
+mod awning_weather_tests {
+    use super::*;
+    use crate::block::{generate_main_street_block, KitAssetKind};
+    use reze_tex::picture::Picture;
+
+    fn row_difference(p: &Picture, a: usize, b: usize) -> f64 {
+        let mut sum = 0u64;
+        for x in 0..p.w {
+            let aa = p.rgba[a * p.w + x];
+            let bb = p.rgba[b * p.w + x];
+            sum += (0..3).map(|c| aa[c].abs_diff(bb[c]) as u64).sum::<u64>();
+        }
+        sum as f64 / (p.w * 3) as f64
+    }
+
+    #[test]
+    fn striped_awning_adds_no_weather_jump_to_repeat_boundary() {
+        let (maps, scan) = generate_striped_awning(512, 7);
+        let p = Picture::decode(&maps.albedo_png, "generated awning").unwrap();
+        assert_eq!((p.w, p.h), (512, 512));
+        // The underlying weave can itself have a phase discontinuity. Compare
+        // the generated edge against that same weave with neutral weathering,
+        // not a false assumption that the input texture is perfectly periodic.
+        if !scan {
+            let recipe = proc_mat_def(
+                "arch_awning_cloth", 512, "cloth",
+                vec![[0.78, 0.22, 0.18], [0.56, 0.14, 0.12]],
+                0.16, Some(0.84), Some(0.0), 7,
+            ).recipe;
+            let raw = recipes::generate_raw_maps(512, &recipe);
+            let neutral_edge = |y: usize, x: usize, c: usize| -> u8 {
+                let idx = (y * 512 + x) * 3;
+                let lum = (raw.albedo_rgb[idx] as f32 * 0.35
+                    + raw.albedo_rgb[idx + 1] as f32 * 0.45
+                    + raw.albedo_rgb[idx + 2] as f32 * 0.20) / 255.0;
+                let weave = (0.88 + (lum - 0.5) * 0.36).clamp(0.76, 1.08);
+                let color = if ((x * 8) / 512) % 2 == 0 {
+                    [0.74f32, 0.16, 0.14]
+                } else {
+                    [0.91f32, 0.87, 0.78]
+                };
+                (color[c] * weave * 0.94 * 255.0).clamp(0.0, 255.0) as u8
+            };
+            let mut neutral_sum = 0u64;
+            for x in 0..512 {
+                for c in 0..3 {
+                    neutral_sum += neutral_edge(0, x, c).abs_diff(neutral_edge(511, x, c)) as u64;
+                }
+            }
+            let neutral = neutral_sum as f64 / (512.0 * 3.0);
+            let seam = row_difference(&p, 0, 511);
+            eprintln!("awning 512 repeat edge: actual={seam:.5}, neutral weave={neutral:.5}");
+            assert!((seam - neutral).abs() <= 0.1,
+                "weather gradient adds a repeat jump: {seam} vs {neutral}");
+        }
+    }
+
+    #[test]
+    fn weather_field_is_periodic_and_preserves_interior() {
+        assert_eq!(awning_weather(0.0).to_bits(), awning_weather(1.0).to_bits());
+        let samples: Vec<_> = (0..4096).map(|y| {
+            let v = y as f32 / 4096.0;
+            let value = awning_weather(v);
+            if v.min(1.0 - v) >= 0.10 {
+                assert_eq!(value.to_bits(), (1.0f32 - 0.12 * v).to_bits());
+            }
+            value
+        }).collect();
+        assert!((samples[0] - samples[4095]).abs() < 0.000002);
+        let mean = samples.iter().map(|&v| v as f64).sum::<f64>() / 4096.0;
+        assert!((mean - 0.94).abs() < 0.00001);
+        let lo = samples.iter().copied().fold(f32::MAX, f32::min);
+        let hi = samples.iter().copied().fold(f32::MIN, f32::max);
+        assert!(lo >= 0.88 && hi <= 1.0 && hi - lo > 0.095);
+    }
+
+    #[test]
+    fn actual_awning_kit_crosses_the_v_repeat_boundary() {
+        let block = generate_main_street_block(1, 7).unwrap();
+        let kit = &block.kit_meshes.iter()
+            .find(|(kind, _)| *kind == KitAssetKind::AwningKit)
+            .unwrap().1;
+        let max_span = kit.indices.iter().zip(&kit.mat_slots)
+            .filter(|(_, slot)| **slot == MAT_AWNING)
+            .map(|(tri, _)| {
+                let v = tri.map(|i| kit.uvs[i as usize][1]);
+                v.into_iter().fold(f32::MIN, f32::max)
+                    - v.into_iter().fold(f32::MAX, f32::min)
+            }).fold(0.0f32, f32::max);
+        eprintln!("actual awning canvas maximum V triangle span {max_span:.6}");
+        assert!(max_span > 1.0, "fixture must cross a repeat boundary on actual canvas geometry");
+    }
 }

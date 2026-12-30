@@ -1,4 +1,5 @@
 use rayon::prelude::*;
+use crate::to_u8;
 use crate::noise::{
     derive_calibrated_ao, ensure_metal_srgb_luminance, height_to_normals, linear_luminance,
     srgb_luminance, srgb_to_linear,
@@ -11,11 +12,6 @@ pub struct RawMaps {
     pub normal_rgb: Vec<u8>,
     pub orm_rgb: Vec<u8>,
     pub stats: TextureStats,
-}
-
-#[inline]
-fn to_u8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 #[inline]
@@ -53,8 +49,7 @@ fn sanitize_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 }
 
 pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
-    // Self-contained generators don't use the procedural recipe scratch maps
-    // (21 bytes per texel, including those of any nested bases).
+    // Self-contained generators do not use the procedural scratch maps.
     match recipe {
         TextureRecipe::Mat { name, .. } if name == "scan" => return crate::scan::maps(size, recipe),
         TextureRecipe::Mat { .. } => return crate::finish::mat_maps(size, recipe),
@@ -67,21 +62,48 @@ pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
         }
         _ => {}
     }
+    // These recipes never participate in the metallic luminance correction.
+    // Other recipes keep float colors until that decision has been made.
+    let direct = matches!(recipe,
+        TextureRecipe::WovenFabric { .. } | TextureRecipe::MoldedRubber { .. }
+        | TextureRecipe::TintedGlass { .. } | TextureRecipe::EmissiveLens { .. }
+        | TextureRecipe::InteriorUpholstery { .. } | TextureRecipe::Surface { .. });
+    procedural(size, recipe, direct)
+}
+
+fn pack_row(colors: &[[f32; 3]], rgb: &mut [u8]) {
+    for (color, out) in colors.iter().zip(rgb.chunks_exact_mut(3)) {
+        out.copy_from_slice(&color.map(to_u8));
+    }
+}
+
+fn procedural(size: u32, recipe: &TextureRecipe, direct: bool) -> RawMaps {
     let s = size as usize;
     let n = s * s;
-    let mut albedo_f = vec![[0.5f32; 3]; n];
+    let mut albedo_f = if direct { Vec::new() } else { vec![[0.5f32; 3]; n] };
+    let mut albedo_rgb = if direct { vec![0; n * 3] } else { Vec::new() };
     let mut height = vec![0.5f32; n];
     let mut rough = vec![0.5f32; n];
     let mut metal_bin = vec![0u8; n];
     let normal_strength;
     let seed_used;
-    // Fills the maps one row of pixels at a time, on all cores.
     let mut rows = |row: &(dyn Fn(usize, &mut [f32], &mut [[f32; 3]], &mut [f32], &mut [u8]) + Sync)| {
-        (height.par_chunks_mut(s), albedo_f.par_chunks_mut(s))
-            .into_par_iter()
-            .zip((rough.par_chunks_mut(s), metal_bin.par_chunks_mut(s)))
-            .enumerate()
-            .for_each(|(y, ((h, a), (r, m)))| row(y, h, a, r, m));
+        let planes = (height.par_chunks_mut(s), rough.par_chunks_mut(s), metal_bin.par_chunks_mut(s))
+            .into_par_iter().enumerate();
+        if direct {
+            // Each worker only needs one full-precision color row.
+            planes.zip(albedo_rgb.par_chunks_mut(s * 3)).for_each_init(
+                || vec![[0.5; 3]; s],
+                |scratch, ((y, (h, r, m)), rgb)| {
+                    row(y, h, scratch, r, m);
+                    debug_assert!(m.iter().all(|&v| v == 0));
+                    pack_row(scratch, rgb);
+                },
+            );
+        } else {
+            planes.zip(albedo_f.par_chunks_mut(s))
+                .for_each(|((y, (h, r, m)), a)| row(y, h, a, r, m));
+        }
     };
 
     match recipe {
@@ -809,7 +831,7 @@ pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
     }
 
     // Check metallic texel linear luminance >= 0.20 (pbrcheck METAL_ALBEDO_MIN = 0.18)
-    if metal_bin.iter().any(|&m| m > 127) {
+    if !direct && metal_bin.iter().any(|&m| m > 127) {
         // Skip three sRGB conversions for every non-metal pixel. Keep the
         // original summation order so the threshold decision cannot change.
         let lum: Vec<f32> = albedo_f.par_iter().zip(&metal_bin)
@@ -826,7 +848,22 @@ pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
         }
     }
 
-    let normal_rgb = height_to_normals(&height, size, normal_strength);
+    if !direct {
+        albedo_rgb = vec![0; n * 3];
+        albedo_rgb.par_chunks_mut(3 * s).zip(albedo_f.par_chunks(s))
+            .for_each(|(out, colors)| pack_row(colors, out));
+    }
+    drop(albedo_f);
+
+    // Finish roughness and metal before allocating any AO or normal scratch.
+    let mut orm_rgb = vec![0u8; n * 3];
+    orm_rgb.par_chunks_exact_mut(3).enumerate().for_each(|(i, orm)| {
+        orm[1] = to_u8(rough[i]);
+        orm[2] = metal_bin[i];
+    });
+    drop(rough);
+    drop(metal_bin);
+
     // Plain rubber: the shared AO pass adds broad patches, so use the fine grain instead.
     let plain_rubber = matches!(recipe, TextureRecipe::MoldedRubber { tread_depth, .. } if *tread_depth <= 0.0);
     let ao_u8 = if plain_rubber {
@@ -838,13 +875,11 @@ pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
         derive_calibrated_ao(&height, size, seed_used)
     };
 
-    let mut albedo_rgb = vec![0u8; n * 3];
-    let mut orm_rgb = vec![0u8; n * 3];
-    let pixels = albedo_rgb.par_chunks_exact_mut(3).zip(orm_rgb.par_chunks_exact_mut(3));
-    pixels.enumerate().for_each(|(i, (albedo, orm))| {
-        albedo.copy_from_slice(&albedo_f[i].map(to_u8));
-        orm.copy_from_slice(&[ao_u8[i], to_u8(rough[i]), metal_bin[i]]);
-    });
+    orm_rgb.par_chunks_exact_mut(3).zip(ao_u8.par_iter())
+        .for_each(|(orm, &ao)| orm[0] = ao);
+    drop(ao_u8);
+    let normal_rgb = height_to_normals(&height, size, normal_strength);
+    drop(height);
 
     let stats = compute_stats(&albedo_rgb, &normal_rgb, &orm_rgb);
     RawMaps {
@@ -911,5 +946,24 @@ pub fn compute_stats(albedo_rgb: &[u8], normal_rgb: &[u8], orm_rgb: &[u8]) -> Te
         ao_mean: ao_mean as f32,
         ao_std: (ao_var / nf).sqrt() as f32,
         normal_b_mean: (nb_sum / nf) as f32,
+    }
+}
+
+#[test]
+fn immediate_rows_match_full_precision_color_planes() {
+    let mut recipes = crate::tests::all_recipes();
+    for pattern in ["brick", "wood", "checker", "stone", "roof_tile"] {
+        let r = serde_json::json!({"kind":"surface", "pattern":pattern, "seed":41, "scale":0.31});
+        recipes.push((pattern, serde_json::from_value(r).unwrap()));
+    }
+    for (name, recipe) in recipes {
+        for size in [64, 79] {
+            let actual = generate_raw_maps(size, &recipe);
+            let reference = procedural(size, &recipe, false);
+            assert!(actual.albedo_rgb == reference.albedo_rgb, "{name} color at {size}");
+            assert!(actual.normal_rgb == reference.normal_rgb, "{name} normals at {size}");
+            assert!(actual.orm_rgb == reference.orm_rgb, "{name} ORM at {size}");
+            assert_eq!(actual.stats, reference.stats, "{name} statistics at {size}");
+        }
     }
 }

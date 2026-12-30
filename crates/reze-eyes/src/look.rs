@@ -1240,6 +1240,20 @@ fn close_up(m: &Model, i: &Issue) -> crate::image::Img {
     o
 }
 
+const KINDS: [&str; 9] = ["ripple", "shading", "flicker", "floating", "hidden", "repeat", "stretch", "blank", "symmetry"];
+const PICTURES: usize = 16;
+
+fn picture_name(n: usize, kind: &str) -> String {
+    format!("{:02}-{kind}.png", n + 1)
+}
+
+/// All possible reports and close-ups. The MCP host reserves these destinations
+/// before starting the child, which chooses the actual findings and their order.
+pub fn output_names() -> impl Iterator<Item = String> {
+    ["look.json".into(), "look.txt".into()].into_iter()
+        .chain((0..PICTURES).flat_map(|n| KINDS.map(|kind| picture_name(n, kind))))
+}
+
 pub fn run(a: &[String]) -> i32 {
     display(go(a))
 }
@@ -1248,29 +1262,30 @@ pub fn go(a: &[String]) -> Result<Output, String> {
     let t0 = Instant::now();
     let a = args(a, &["--only"], &["--json"], HELP)?;
     let only: Vec<String> = a.map.get("only").map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
-    let kinds = ["ripple", "shading", "flicker", "floating", "hidden", "repeat", "stretch", "blank", "symmetry"];
-    if let Some(k) = only.iter().find(|k| !kinds.contains(&k.as_str())) {
-        return Err(format!("--only {k}: the kinds are {}", kinds.join(", ")));
+    if let Some(k) = only.iter().find(|k| !KINDS.contains(&k.as_str())) {
+        return Err(format!("--only {k}: the kinds are {}", KINDS.join(", ")));
     }
     let m = scene::load(&a.file)?;
     let found = look(&m, &only);
-    const PICTURES: usize = 16;
     let mut files = vec![None; found.len()];
+    let mut staged = Vec::new();
     if let Some(o) = a.map.get("out") {
         let dir = Path::new(o);
         std::fs::create_dir_all(dir).map_err(|e| format!("cannot make folder {o}: {e}"))?;
-        let made: Vec<Result<String, String>> = found
+        let made: Vec<Result<_, String>> = found
             .par_iter()
             .take(PICTURES)
             .enumerate()
             .map(|(n, i)| {
-                let f = dir.join(format!("{:02}-{}.png", n + 1, i.kind));
-                close_up(&m, i).save(&f)?;
-                Ok(f.display().to_string())
+                let f = dir.join(picture_name(n, i.kind));
+                let picture = close_up(&m, i).stage(&f)?;
+                Ok((f.display().to_string(), picture))
             })
             .collect();
         for (i, f) in made.into_iter().enumerate() {
-            files[i] = Some(f?);
+            let (path, picture) = f?;
+            files[i] = Some(path);
+            staged.push(picture);
         }
     }
     let grade = |w: f32| if w >= SERIOUS { "serious" } else if w >= 0.25 { "visible" } else { "minor" };
@@ -1296,9 +1311,14 @@ pub fn go(a: &[String]) -> Result<Output, String> {
         .collect();
     let v = json!({"found": rows, "notes": m.notes, "fine_print": m.fine_print, "ms": (t0.elapsed().as_secs_f64() * 1000.0).round()});
     if let Some(o) = a.map.get("out") {
-        let save = |n: &str, s: &str| reze_files::write(Path::new(o).join(n), s).map_err(|e| format!("cannot write {n}: {e}"));
-        save("look.txt", &t)?;
-        save("look.json", &serde_json::to_string_pretty(&v).unwrap_or_default())?;
+        // A partial set of close-ups could make earlier findings point
+        // at the wrong geometry. Prepare both reports before publishing.
+        let stage = |n: &str, s: &str| reze_files::staged(Path::new(o).join(n), s).map_err(|e| format!("cannot write {n}: {e}"));
+        staged.push(stage("look.txt", &t)?);
+        staged.push(stage("look.json", &serde_json::to_string_pretty(&v).unwrap_or_default())?);
+        for file in staged {
+            file.done().map_err(|e| format!("cannot publish close-ups in {o}: {e}"))?;
+        }
     }
     let text = (!a.map.contains_key("json")).then(|| format!("{t}Took {:.2} s\n", t0.elapsed().as_secs_f64()));
     Ok(Output { code: if bad { 3 } else { 0 }, json: v, text })

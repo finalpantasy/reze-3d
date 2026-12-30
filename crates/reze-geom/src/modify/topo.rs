@@ -159,19 +159,48 @@ impl Deform {
         Ok(Self { topo, mesh, point, corner_paint })
     }
 
-    pub fn mesh(mut self) -> RezeResult<MeshData> {
+    fn positioned(mut self) -> (MeshData, Vec<[f32; 4]>) {
         self.mesh.positions = self
             .point
             .iter()
             .map(|&i| self.topo.v[i as usize].as_vec3().to_array())
             .collect();
-        drop((self.topo, self.point));
-        let mut out = apply_crease_normals(&self.mesh, CREASE_DEG)?;
-        if !self.corner_paint.is_empty() {
-            drop(self.mesh);
-            Self::paint_seams(&mut out, self.corner_paint);
+        (self.mesh, self.corner_paint)
+    }
+
+    pub fn mesh(self) -> RezeResult<MeshData> {
+        let (mesh, paint) = self.positioned();
+        let mut out = apply_crease_normals(&mesh, CREASE_DEG)?;
+        if !paint.is_empty() {
+            drop(mesh);
+            Self::paint_seams(&mut out, paint);
         }
         Ok(out)
+    }
+
+    /// Give the reducer distinct indices for the two sides of a paint
+    /// seam. Crease normals are computed once after the reduction.
+    pub fn for_reduction(mut self) -> (MeshData, Vec<u32>) {
+        let points = self.topo.v.len();
+        let welded = std::mem::take(&mut self.topo.t);
+        let (mut mesh, paint) = self.positioned();
+        mesh.normals.resize(mesh.positions.len(), [0.0, 1.0, 0.0]);
+        if !paint.is_empty() {
+            Self::paint_seams(&mut mesh, paint);
+        }
+        // A texture or paint boundary does not split the solid into loose parts.
+        let mut first = vec![u32::MAX; points];
+        let mut corner = vec![0; mesh.positions.len()];
+        for (tri, t) in mesh.indices.iter().zip(welded) {
+            for (&i, p) in tri.iter().zip(t) {
+                let v = &mut first[p as usize];
+                if *v == u32::MAX {
+                    *v = i;
+                }
+                corner[i as usize] = *v;
+            }
+        }
+        (mesh, corner)
     }
 
     /// Split an already shaded vertex only where its corners disagree on RGBA.
@@ -401,6 +430,13 @@ pub fn is_watertight(m: &MeshData) -> bool {
     const SEAM_EPS: f64 = 1e-6;
     let inv = 1.0 / SEAM_EPS;
     let n = unique.len();
+    // A loose point between two open edges must not bridge the gap in
+    // this transitive weld. Only surface points can join the search.
+    let mut used = vec![false; n];
+    for &i in m.indices.iter().flatten() {
+        used[at[i as usize] as usize] = true;
+    }
+    let surface = || unique.iter().enumerate().filter(|(i, _)| used[*i]);
     let mut parent: Vec<u32> = (0..n as u32).collect();
     fn find(parent: &mut [u32], mut x: u32) -> u32 {
         while parent[x as usize] != x {
@@ -412,7 +448,7 @@ pub fn is_watertight(m: &MeshData) -> bool {
     }
     let mut grid: FastMap<(i64, i64, i64), Vec<u32>> =
         FastMap::with_capacity_and_hasher(n, Default::default());
-    for (u, &p) in unique.iter().enumerate() {
+    for (u, &p) in surface() {
         let cell = (
             (p.x * inv).floor() as i64,
             (p.y * inv).floor() as i64,
@@ -421,7 +457,7 @@ pub fn is_watertight(m: &MeshData) -> bool {
         grid.entry(cell).or_default().push(u as u32);
     }
     let eps2 = SEAM_EPS * SEAM_EPS;
-    for (u, &p) in unique.iter().enumerate() {
+    for (u, &p) in surface() {
         let cx = (p.x * inv).floor() as i64;
         let cy = (p.y * inv).floor() as i64;
         let cz = (p.z * inv).floor() as i64;

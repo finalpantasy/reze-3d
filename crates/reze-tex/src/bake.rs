@@ -433,6 +433,27 @@ impl TriBvh {
     }
 }
 
+/// The Vulkan baker and the bake key follow the CPU finish rule. A plain paint
+/// or lacquer coat preserves the underlying relief, even in an empty finish.
+pub fn level_coat(base: &TextureRecipe, look: Option<&TextureRecipe>) -> bool {
+    let plain = match look {
+        Some(TextureRecipe::Finish { base, layers, marks, .. }) if layers.is_empty() && marks.is_empty() => {
+            Some(base.as_ref())
+        }
+        other => other,
+    };
+    matches!(base, TextureRecipe::Mat { name, .. } if name == "lacquer")
+        && matches!(plain, Some(TextureRecipe::Mat { name, .. }) if name == "paint" || name == "lacquer")
+}
+
+fn uses_level_coat(recipe: &TextureRecipe) -> bool {
+    let TextureRecipe::Finish { base, layers, .. } = recipe else { return false };
+    layers.iter().filter_map(|l| l.coat.as_deref()).any(|coat| {
+        let look = coat.look.as_deref();
+        level_coat(base, look) || look.is_some_and(uses_level_coat)
+    })
+}
+
 pub fn bake_mesh_content_hash(mesh: &MeshData, opts: &MeshBakeOptions) -> RezeResult<String> {
     let mut h = Sha256::new();
     h.update(opts.size.to_le_bytes());
@@ -458,6 +479,10 @@ pub fn bake_mesh_content_hash(mesh: &MeshData, opts: &MeshBakeOptions) -> RezeRe
         }
     }
     h.update(opts.seed.to_le_bytes());
+    // Historical GPU bakes blended paint grain over the relief beneath it.
+    if uses_level_coat(&opts.base_recipe) {
+        h.update(b"lacquer-level-v1");
+    }
     for c in opts.mud_color {
         h.update(c.to_bits().to_le_bytes());
     }
@@ -1204,7 +1229,7 @@ pub fn bake_with_paint_cache(
         if crate::scan::is_scan(&opts.base_recipe) {
             crate::scan::encode_baked(opts.size, &opts.base_recipe, &raw)
         } else {
-            crate::encode_maps(opts.size, &raw)
+            crate::encode_maps(opts.size, &raw, false)
         }
     })?;
     Ok(GeneratedTextureMaps {
@@ -1220,6 +1245,43 @@ pub fn bake_with_paint_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_paint_on_lacquer_stays_level() {
+        use serde_json::json;
+        let mat = |name: &str| json!({"kind": "mat", "name": name, "repeat": 0.5});
+        let lacquer = serde_json::from_value(mat("lacquer")).unwrap();
+        let paint = serde_json::from_value(mat("paint")).unwrap();
+        assert!(level_coat(&lacquer, Some(&paint)));
+        assert!(level_coat(&lacquer, Some(&lacquer)));
+        assert!(!level_coat(&paint, Some(&paint)));
+        assert!(!level_coat(&lacquer, None));
+        let level = |look| level_coat(&lacquer, Some(&serde_json::from_value(look).unwrap()));
+        assert!(!level(mat("enamel_paint")));
+        let finish = |layers, marks| json!({"kind": "finish", "base": mat("paint"), "layers": layers, "marks": marks});
+        assert!(level(finish(json!([]), json!([]))));
+        assert!(!level(finish(json!([{"kind": "rust"}]), json!([]))));
+        assert!(!level(finish(json!([]), json!([{"text": "A", "size_m": 0.1}]))));
+    }
+
+    #[test]
+    fn only_level_coats_refresh_historical_bake_keys() {
+        use serde_json::json;
+        let mat = |name: &str| json!({"kind": "mat", "name": name, "repeat": 0.5});
+        let coated = |name: &str, look| json!({
+            "kind": "finish", "base": mat(name),
+            "layers": [{"kind": "coat", "coat": {"mask": "all", "look": look}}]
+        });
+        let key = |recipe| {
+            let opts = MeshBakeOptions { base_recipe: serde_json::from_value(recipe).unwrap(), ..Default::default() };
+            bake_mesh_content_hash(&MeshData::default(), &opts).unwrap()
+        };
+        // Digests from before the Vulkan normal correction, including a nested coat.
+        let level = coated("lacquer", mat("paint"));
+        assert_ne!(key(level.clone()), "bb8ccb133e9d9aff8fe828e63cee7486adb8ed3a09343b5a7b5eefb520564c27");
+        assert_ne!(key(coated("paint", level)), "2b5aee81bc8666f8f0cfdf85a29ebec43425c6a1c69052f4291494eb5a26d2a3");
+        assert_eq!(key(coated("paint", mat("paint"))), "0355f404d23fa4242dbb0c92ab20d2f9eaaf44e64c0c6ebb9b3a24cf8c990cbc");
+    }
 
     #[test]
     fn baking_twice_gives_the_same_pixels() {

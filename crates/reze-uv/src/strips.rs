@@ -171,6 +171,7 @@ pub(super) fn project(
         }
         let mut chart = ChartProjection {
             follow_u: true,
+            half: false,
             tri_indices: Vec::new(),
             local_tris: Vec::new(),
             orig_verts: Vec::new(),

@@ -1,3 +1,6 @@
+mod fields;
+
+use fields::{Field, Skin};
 use glam::DVec3;
 use rayon::prelude::*;
 use reze_ops::SubdivCrease;
@@ -5,14 +8,59 @@ use reze_types::{MeshData, RezeError, RezeResult, ScalarInput};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct QuantPos([i64; 3]);
+struct QuantPos([u64; 3]);
 
 fn quant_pos_scaled(p: [f32; 3], inv_eps: f64) -> QuantPos {
-    QuantPos([
-        (p[0] as f64 * inv_eps).round() as i64,
-        (p[1] as f64 * inv_eps).round() as i64,
-        (p[2] as f64 * inv_eps).round() as i64,
-    ])
+    // Keep large finite cell numbers distinct instead of saturating to i64.
+    QuantPos(p.map(|v| {
+        let cell = (v as f64 * inv_eps).round();
+        if cell == 0.0 { 0 } else { cell.to_bits() }
+    }))
+}
+
+/// Keep the ordinary seam tolerance unless a weld erases or flips a face.
+/// In the affected cells use the shortest triangle altitude as the local
+/// scale, so that the new tolerance still absorbs roundoff at split seams.
+fn refine_welds(base: &MeshData, welded: &mut [u32], verts: &mut Vec<DVec3>) {
+    let mut scales = HashMap::<u32, f64>::new();
+    for tri in &base.indices {
+        let cells = tri.map(|i| welded[i as usize]);
+        let [a, b, c] = cells.map(|v| verts[v as usize]);
+        let [x, y, z] = tri.map(|i| DVec3::from_array(base.positions[i as usize].map(f64::from)));
+        if x == a && y == b && z == c {
+            continue;
+        }
+        let n = (y - x).cross(z - x);
+        if n == DVec3::ZERO || n.dot((b - a).cross(c - a)) > 0.0 {
+            continue;
+        }
+        let longest = (y - x).length().max((z - x).length()).max((z - y).length());
+        let inv = 1e5 * longest / n.length();
+        for (cell, point) in cells.into_iter().zip([x, y, z]) {
+            if point != verts[cell as usize] {
+                let scale = scales.entry(cell).or_default();
+                *scale = scale.max(inv);
+            }
+        }
+    }
+    if scales.is_empty() {
+        return;
+    }
+    let mut refined = HashMap::new();
+    for (&cell, &inv) in &scales {
+        let key = quant_pos_scaled(pos3(verts[cell as usize]), inv);
+        refined.insert((cell, key), cell);
+    }
+    for (&p, cell) in base.positions.iter().zip(welded) {
+        if let Some(&inv) = scales.get(cell) {
+            let key = quant_pos_scaled(p, inv);
+            *cell = *refined.entry((*cell, key)).or_insert_with(|| {
+                let i = verts.len() as u32;
+                verts.push(DVec3::from_array(p.map(f64::from)));
+                i
+            });
+        }
+    }
 }
 
 #[inline]
@@ -46,6 +94,8 @@ struct CageMesh {
     verts: Vec<DVec3>,
     face_verts: Vec<u32>,
     face_uvs: Vec<[f32; 2]>,
+    colors: Field<[f32; 4]>,
+    skin: Field<Skin>,
     face_offsets: Vec<u32>,
     all_quads: bool,
     creases: HashMap<u64, f32>,
@@ -276,6 +326,7 @@ fn finer_edge_table(cage: &CageMesh, et: &EdgeTable) -> Option<EdgeTable> {
             halves[i][k] = at;
         }
     }
+    drop(place);
     let mut edges: Vec<EdgeRec> = Vec::with_capacity(n_edges * 2 + corners);
     edges.par_extend(half_of.par_iter().map(|&(i, far)| {
         let e = &et.edges[i as usize];
@@ -296,9 +347,11 @@ fn finer_edge_table(cage: &CageMesh, et: &EdgeTable) -> Option<EdgeTable> {
         }
         EdgeRec { u: x, v: edge_offset + i, f0: a.0, f1: b.0, c0: a.1, c1: b.1 }
     }));
+    drop(half_of);
 
-    // Spokes: by face, then by edge.
-    let mut spokes = vec![EdgeRec { u: 0, v: 0, f0: 0, f1: 0, c0: 0, c1: 0 }; corners];
+    // Write the spokes directly into the second part of the edge table.
+    edges.resize(n_edges * 2 + corners, EdgeRec { u: 0, v: 0, f0: 0, f1: 0, c0: 0, c1: 0 });
+    let spokes = &mut edges[n_edges * 2..];
     let mut spoke_at = vec![0u32; corners];
     let fill = |f: usize, out: &mut [EdgeRec], at: &mut [u32]| -> bool {
         let start = cage.face_offsets[f];
@@ -346,7 +399,6 @@ fn finer_edge_table(cage: &CageMesh, et: &EdgeTable) -> Option<EdgeTable> {
     if !sound {
         return None;
     }
-    edges.par_extend(spokes.into_par_iter());
 
     let mut corner_edge = vec![0u32; corners * 4];
     let face_corners = |f: usize, out: &mut [u32]| {
@@ -454,19 +506,14 @@ fn box_uv_for_face_corner(p: DVec3, face_normal: DVec3) -> [f32; 2] {
 }
 
 fn compute_face_normal(verts: &[DVec3], face: &[u32]) -> DVec3 {
+    let origin = verts[face[0] as usize];
     let mut n = DVec3::ZERO;
-    let k = face.len();
-    for i in 0..k {
-        let a = verts[face[i] as usize];
-        let b = verts[face[(i + 1) % k] as usize];
+    for edge in face[1..].windows(2) {
+        let a = verts[edge[0] as usize] - origin;
+        let b = verts[edge[1] as usize] - origin;
         n += a.cross(b);
     }
-    let len = n.length();
-    if len > 1e-12 {
-        n / len
-    } else {
-        DVec3::Y
-    }
+    n.normalize_or(DVec3::Y)
 }
 
 fn catmull_clark_step(
@@ -767,6 +814,8 @@ fn catmull_clark_step(
         verts: new_verts,
         face_verts: new_face_verts,
         face_uvs: new_face_uvs,
+        colors: cage.colors.refine(cage, et),
+        skin: cage.skin.refine(cage, et),
         face_offsets: new_face_offsets,
         all_quads: true,
         creases: new_creases,
@@ -780,103 +829,71 @@ fn catmull_clark_step(
     Ok((finer, table))
 }
 
-fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> RezeResult<MeshData> {
+fn finalize_cage_to_mesh(
+    mut cage: CageMesh,
+    et: EdgeTable,
+    closed: bool,
+    corner_slots: &[u16],
+) -> RezeResult<MeshData> {
     let n_faces = cage.num_faces();
     let n_verts = cage.verts.len();
 
-    // 1. Triangulate (parallel fast path for all-quad subdivided cages)
-    let (mut tris, mut tri_uvs): (Vec<[u32; 3]>, Vec<[[f32; 2]; 3]>) = if cage.all_quads {
-        let mut tris = vec![[0u32; 3]; n_faces * 2];
-        let mut tri_uvs = vec![[[0.0f32; 2]; 3]; n_faces * 2];
-        tris.par_chunks_exact_mut(2)
-            .zip(tri_uvs.par_chunks_exact_mut(2))
-            .enumerate()
-            .for_each(|(fi, (t_out, uv_out))| {
-                let base = fi * 4;
-                let f = &cage.face_verts[base..base + 4];
-                let uvs = &cage.face_uvs[base..base + 4];
-                let p0 = cage.verts[f[0] as usize];
-                let p1 = cage.verts[f[1] as usize];
-                let p2 = cage.verts[f[2] as usize];
-                let p3 = cage.verts[f[3] as usize];
-                if (p0 - p2).length_squared() <= (p1 - p3).length_squared() {
-                    t_out[0] = [f[0], f[1], f[2]];
-                    t_out[1] = [f[0], f[2], f[3]];
-                    uv_out[0] = [uvs[0], uvs[1], uvs[2]];
-                    uv_out[1] = [uvs[0], uvs[2], uvs[3]];
-                } else {
-                    t_out[0] = [f[1], f[2], f[3]];
-                    t_out[1] = [f[1], f[3], f[0]];
-                    uv_out[0] = [uvs[1], uvs[2], uvs[3]];
-                    uv_out[1] = [uvs[1], uvs[3], uvs[0]];
-                }
-            });
-        (tris, tri_uvs)
-    } else {
-        let mut tris = Vec::new();
-        let mut tri_uvs = Vec::new();
-        for fi in 0..n_faces {
-            let f = cage.face_slice(fi);
-            let uvs = cage.face_uv_slice(fi);
-            let k = f.len();
-            if k == 3 {
-                tris.push([f[0], f[1], f[2]]);
-                tri_uvs.push([uvs[0], uvs[1], uvs[2]]);
-            } else if k == 4 {
-                let p0 = cage.verts[f[0] as usize];
-                let p1 = cage.verts[f[1] as usize];
-                let p2 = cage.verts[f[2] as usize];
-                let p3 = cage.verts[f[3] as usize];
-                if (p0 - p2).length_squared() <= (p1 - p3).length_squared() {
-                    tris.push([f[0], f[1], f[2]]);
-                    tris.push([f[0], f[2], f[3]]);
-                    tri_uvs.push([uvs[0], uvs[1], uvs[2]]);
-                    tri_uvs.push([uvs[0], uvs[2], uvs[3]]);
-                } else {
-                    tris.push([f[1], f[2], f[3]]);
-                    tris.push([f[1], f[3], f[0]]);
-                    tri_uvs.push([uvs[1], uvs[2], uvs[3]]);
-                    tri_uvs.push([uvs[1], uvs[3], uvs[0]]);
-                }
-            } else {
-                for c in 1..(k - 1) {
-                    tris.push([f[0], f[c], f[c + 1]]);
-                    tri_uvs.push([uvs[0], uvs[c], uvs[c + 1]]);
-                }
-            }
-        }
-        (tris, tri_uvs)
-    };
+    // The final pass only needs edges, never the edge number of each corner.
+    drop(et.corner_edge);
 
+    // 1. Every subdivision step makes quads. Keep each quad's four UVs
+    // and the diagonal we chose, instead of copying six UVs per triangle pair.
+    debug_assert!(cage.all_quads);
+    cage.face_offsets = Vec::new();
+    let mut tris = vec![[0u32; 3]; n_faces * 2];
+    let splits: Vec<u8> = tris
+        .par_chunks_exact_mut(2)
+        .enumerate()
+        .map(|(fi, pair)| {
+            let f = &cage.face_verts[fi * 4..fi * 4 + 4];
+            let p0 = cage.verts[f[0] as usize];
+            let p1 = cage.verts[f[1] as usize];
+            let p2 = cage.verts[f[2] as usize];
+            let p3 = cage.verts[f[3] as usize];
+            if (p0 - p2).length_squared() <= (p1 - p3).length_squared() {
+                pair[0] = [f[0], f[1], f[2]];
+                pair[1] = [f[0], f[2], f[3]];
+                0
+            } else {
+                pair[0] = [f[1], f[2], f[3]];
+                pair[1] = [f[1], f[3], f[0]];
+                1
+            }
+        })
+        .collect();
+    cage.face_verts = Vec::new();
     if tris.is_empty() {
         return Err(RezeError::geom("subdivision produced zero triangles"));
     }
-    // Each table goes as soon as its last reader is done: they are larger than the mesh itself.
-    cage.face_uvs = Vec::new();
 
     // 2. Signed volume check (parallel)
+    let mut reverse = false;
     if closed {
+        // Work near the surface. World-coordinate products can lose the
+        // sign of a small solid far from zero and reverse a valid mesh.
+        let origin = cage.verts[tris[0][0] as usize];
         let vol6: f64 = tris
             .par_iter()
             .map(|tri| {
                 let a = cage.verts[tri[0] as usize];
                 let b = cage.verts[tri[1] as usize];
                 let c = cage.verts[tri[2] as usize];
-                a.dot(b.cross(c))
+                (a - origin).dot((b - a).cross(c - a))
             })
             .sum();
-        if vol6.abs() < 1e-18 {
+        if vol6 == 0.0 {
             return Err(RezeError::geom(
                 "closed subdivision mesh collapsed to zero signed volume",
             ));
         }
         if vol6 < 0.0 {
-            tris.par_iter_mut()
-                .zip(tri_uvs.par_iter_mut())
-                .for_each(|(tri, uv)| {
-                    tri.swap(1, 2);
-                    uv.swap(1, 2);
-                });
+            reverse = true;
+            tris.par_iter_mut().for_each(|tri| tri.swap(1, 2));
         }
     }
 
@@ -909,13 +926,12 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
             || nk.length_squared() <= 0.5
             || n0.dot(nk) < cos_thresh - 1e-6
     };
-    let by_table = cage.all_quads && !cage.folded;
+    let by_table = !cage.folded;
     if by_table {
         // Which way each quad was split says which of its triangles owns a side.
-        let split_at_1 = |f: usize| tris[f * 2][0] == cage.face_verts[f * 4 + 1];
         let owner = |c: u32| {
             let (f, side) = (c as usize >> 2, c & 3);
-            let second = if split_at_1(f) { side == 0 || side == 3 } else { side >= 2 };
+            let second = if splits[f] == 1 { side == 0 || side == 3 } else { side >= 2 };
             f * 2 + second as usize
         };
         let mut found: Vec<[u32; 2]> = et
@@ -929,8 +945,8 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
             .collect();
         found.par_extend((0..n_faces).into_par_iter().filter(|&f| too_sharp(f * 2, f * 2 + 1)).map(
             |f| {
-                let q = &cage.face_verts[f * 4..f * 4 + 4];
-                if split_at_1(f) { [q[1], q[3]] } else { [q[0], q[2]] }
+                let t = tris[f * 2];
+                [t[0], t[if reverse { 1 } else { 2 }]]
             },
         ));
         any_sharp |= !found.is_empty();
@@ -939,8 +955,7 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
             vert_is_sharp[v as usize] = true;
         }
     }
-    drop(et);
-    cage.face_verts = Vec::new();
+    drop(et.edges);
     let edges_of = |keep: &(dyn Fn(u32) -> bool + Sync)| {
         let mut list: Vec<(u64, u32)> = tris
             .par_iter()
@@ -979,19 +994,32 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
         i = j;
     }
 
-    // Smooth normal, first corner and texture seams of every vertex. Each task reads all the
+    drop(tri_edges);
+
+    // Smooth normal, first corner and attribute seams of every vertex. Each task reads all the
     // triangles and keeps to its own run of vertices, so the sums always add up in one order.
     let mut vert_n_sum = vec![DVec3::ZERO; n_verts];
     let mut vert_first = vec![u32::MAX; n_verts];
-    let mut vert_multi_uv = vec![false; n_verts];
-    let snapped = |uv: [f32; 2]| uv.map(|x| (x * 1e5).round() as i32);
-    let uv_of = |c: u32| tri_uvs[c as usize / 3][c as usize % 3];
+    let mut vert_seam = vec![false; n_verts];
+    let corner_colors = cage.colors.corners();
+    let corner_skin = cage.skin.corners();
+    // Tiled UVs have no fixed range or minimum gap. Match both sides
+    // exactly, treating the two signs of zero as the same coordinate.
+    let uv_key = |uv: [f32; 2]| uv.map(|x| norm_f32(x).to_bits());
+    // Each pair starts on the selected diagonal. Reversing the winding
+    // swaps the last two corners of both triangles.
+    let pattern = if reverse { [0, 2, 1, 0, 3, 2] } else { [0, 1, 2, 0, 2, 3] };
+    let corner_of = |c: u32| {
+        let f = c as usize / 6;
+        let k = (splits[f] + pattern[c as usize % 6]) & 3;
+        f * 4 + k as usize
+    };
     let tasks = if n_tris < 8192 { 1 } else { rayon::current_num_threads().clamp(1, 8) };
     let span = n_verts.div_ceil(tasks);
     vert_n_sum
         .par_chunks_mut(span)
         .zip(vert_first.par_chunks_mut(span))
-        .zip(vert_multi_uv.par_chunks_mut(span))
+        .zip(vert_seam.par_chunks_mut(span))
         .enumerate()
         .for_each(|(task, ((sums, firsts), multi))| {
             let low = (task * span) as u32;
@@ -1006,8 +1034,10 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
                     if firsts[k] == u32::MAX {
                         firsts[k] = corner;
                     } else if !multi[k] {
-                        let (a, b) = (uv_of(firsts[k]), uv_of(corner));
-                        multi[k] = a != b && snapped(a) != snapped(b);
+                        let (a, b) = (corner_of(firsts[k]), corner_of(corner));
+                        multi[k] = cage.face_uvs[a] != cage.face_uvs[b]
+                            || (!corner_colors.is_empty() && corner_colors[a] != corner_colors[b])
+                            || (!corner_skin.is_empty() && corner_skin[a] != corner_skin[b]);
                     }
                 }
             }
@@ -1031,14 +1061,13 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
     } else {
         HashMap::new()
     };
-    drop(tri_edges);
 
     // 5. Output vertices. Each is made by the first corner that needs it and numbered in that
     // order. A corner of a smooth vertex with one texture position needs the vertex's first
     // corner; at creases and texture seams the corners are matched by normal and position.
     let or_flat = |n: DVec3, ti: usize| {
-        if n.length_squared() > 1e-18 {
-            return n.normalize();
+        if let Some(normal) = n.try_normalize() {
+            return normal;
         }
         let flat = unit(ti);
         if flat.length_squared() > 1e-12 { flat } else { DVec3::Y }
@@ -1080,52 +1109,57 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
     let special: Vec<(u32, DVec3)> = corners
         .par_iter()
         .enumerate()
-        .filter(|&(_, &v)| vert_is_sharp[v as usize] || vert_multi_uv[v as usize])
+        .filter(|&(_, &v)| vert_is_sharp[v as usize] || vert_seam[v as usize])
         .map(|(c, &v)| {
             let sum = if vert_is_sharp[v as usize] { fan_normal(c / 3, v) } else { vert_n_sum[v as usize] };
             (c as u32, or_flat(sum, c / 3))
         })
         .collect();
-    let mut maker: Vec<u32> = corners.par_iter().map(|&v| vert_first[v as usize]).collect();
-    drop(vert_first);
-    let mut seam_cache: HashMap<(u32, [i32; 3], [i32; 2]), u32> = HashMap::new();
-    for &(c, n) in &special {
-        let qn = n.to_array().map(|x| (x * 1e4).round() as i32);
-        let key = (corners[c as usize], qn, snapped(uv_of(c)));
-        maker[c as usize] = *seam_cache.entry(key).or_insert(c);
-    }
-    drop(seam_cache);
+    drop(sharp_edge_adj);
 
-    const RUN: usize = 1 << 15;
-    let made = |(start, run): (usize, &[u32])| {
-        run.iter().enumerate().filter(|&(i, &m)| m as usize == start * RUN + i).count() as u32
-    };
-    let mut base: Vec<u32> = maker.par_chunks(RUN).enumerate().map(made).collect();
-    let mut total = 0;
-    for b in &mut base {
-        total += std::mem::replace(b, total);
-    }
-    // The number of the vertex a corner makes; 0 where it makes none.
-    let mut number = vec![0u32; maker.len()];
-    number.par_chunks_mut(RUN).zip(&base).enumerate().for_each(|(r, (run, &first))| {
-        let mut next = first;
-        for (i, slot) in run.iter_mut().enumerate() {
-            if maker[r * RUN + i] as usize == r * RUN + i {
-                *slot = next;
-                next += 1;
+    // The first corner always comes before its copies. Assign its output number
+    // as we go, reusing the triangles and the table of first corners.
+    let mut made = Vec::with_capacity((n_verts + special.len()).min(corners.len()));
+    let mut seam_cache = HashMap::new();
+    let mut skin_ids = HashMap::new();
+    let mut seams = special.iter();
+    for (c, v) in tris.as_flattened_mut().iter_mut().enumerate() {
+        let c = c as u32;
+        let i = *v as usize;
+        let next = made.len() as u32;
+        let id = if vert_is_sharp[i] || vert_seam[i] {
+            let &(at, n) = seams.next().unwrap();
+            debug_assert_eq!(c, at);
+            let qn = n.to_array().map(|x| (x * 1e4).round() as i32);
+            let corner = corner_of(c);
+            let uv = uv_key(cage.face_uvs[corner]);
+            let color = corner_colors.get(corner).map_or([0; 4], |c| c.map(|x| norm_f32(x).to_bits()));
+            // A small ID keeps the common seam key compact on unrigged meshes.
+            let skin = corner_skin.get(corner).map_or(0, |s| {
+                let next = skin_ids.len() as u32;
+                *skin_ids.entry(s.key()).or_insert(next)
+            });
+            *seam_cache.entry((*v, qn, uv, color, skin)).or_insert(next)
+        } else {
+            // The new number is at most c, so no later corner can match it.
+            if vert_first[i] == c {
+                vert_first[i] = next;
             }
+            vert_first[i]
+        };
+        if id == next {
+            made.push((c, *v));
         }
-    });
-    let makers: Vec<u32> =
-        maker.par_iter().enumerate().filter(|&(c, &m)| m as usize == c).map(|(_, &m)| m).collect();
-    debug_assert_eq!(makers.len(), total as usize);
-    let positions: Vec<[f32; 3]> =
-        makers.par_iter().map(|&c| pos3(cage.verts[corners[c as usize] as usize])).collect();
-    let normals: Vec<[f32; 3]> = makers
+        *v = id;
+    }
+    drop((seam_cache, skin_ids, vert_first));
+
+    let positions = made.par_iter().map(|&(_, v)| pos3(cage.verts[v as usize])).collect();
+    let normals = made
         .par_iter()
-        .map(|&c| {
-            let v = corners[c as usize] as usize;
-            let n = if vert_is_sharp[v] || vert_multi_uv[v] {
+        .map(|&(c, v)| {
+            let v = v as usize;
+            let n = if vert_is_sharp[v] || vert_seam[v] {
                 special[special.partition_point(|s| s.0 < c)].1
             } else {
                 or_flat(vert_n_sum[v], c as usize / 3)
@@ -1133,17 +1167,44 @@ fn finalize_cage_to_mesh(mut cage: CageMesh, et: EdgeTable, closed: bool) -> Rez
             n.to_array().map(|x| norm_f32(x as f32))
         })
         .collect();
-    let uvs: Vec<[f32; 2]> = makers.par_iter().map(|&c| uv_of(c).map(norm_f32)).collect();
-    let indices: Vec<[u32; 3]> =
-        maker.par_chunks_exact(3).map(|m| [0, 1, 2].map(|k| number[m[k] as usize])).collect();
+    let uvs = made.par_iter().map(|&(c, _)| cage.face_uvs[corner_of(c)].map(norm_f32)).collect();
+    let colors = match &cage.colors {
+        Field::None => Vec::new(),
+        Field::Vertices(v) => made.par_iter().map(|&(_, i)| v[i as usize].map(norm_f32)).collect(),
+        Field::Corners(v) => made.par_iter().map(|&(c, _)| v[corner_of(c)].map(norm_f32)).collect(),
+    };
+    let (joints, weights) = match &cage.skin {
+        Field::None => (Vec::new(), Vec::new()),
+        Field::Vertices(v) => made.par_iter().map(|&(_, i)| {
+            let p = v[i as usize];
+            (p.joints, p.weights)
+        }).unzip(),
+        Field::Corners(v) => made.par_iter().map(|&(c, _)| {
+            let p = v[corner_of(c)];
+            (p.joints, p.weights)
+        }).unzip(),
+    };
+    let indices = tris;
 
-    drop((maker, number, makers, tri_normals, vert_n_sum, tri_uvs, tris, cage));
-    let mat_slots = vec![0; indices.len()];
+    drop((made, tri_normals, vert_n_sum, splits, cage));
+    let mut mat_slots = vec![0; indices.len()];
+    if !corner_slots.is_empty() {
+        // Each initial corner becomes one quad, then four per level. These
+        // descendants stay together, even when reversing the final winding.
+        let per_corner = indices.len() / corner_slots.len();
+        debug_assert_eq!(per_corner * corner_slots.len(), indices.len());
+        for (faces, &slot) in mat_slots.chunks_exact_mut(per_corner).zip(corner_slots) {
+            faces.fill(slot);
+        }
+    }
     let mesh = MeshData {
         positions,
         indices,
         normals,
         uvs,
+        colors,
+        joints,
+        weights,
         mat_slots,
         closed,
         ..Default::default()
@@ -1238,6 +1299,8 @@ pub fn eval_subdiv_cage(
         verts,
         face_verts,
         face_uvs,
+        colors: Field::None,
+        skin: Field::None,
         face_offsets,
         all_quads,
         creases: crease_map,
@@ -1252,18 +1315,46 @@ pub fn eval_subdiv_cage(
     for _ in 0..levels {
         (cage, et) = catmull_clark_step(&cage, &et, closed)?;
     }
-    finalize_cage_to_mesh(cage, et, closed)
+    finalize_cage_to_mesh(cage, et, closed, &[])
 }
 
 /// Dissolve coplanar triangle pairs into quads when they form clean convex quads,
-/// preserving UVs per corner and topology manifoldness.
+/// preserving UVs per corner, face materials and topology manifoldness.
 fn build_dissolved_cage(
     base: &MeshData,
     creases: &[SubdivCrease],
     preserve_uvs: bool,
-) -> RezeResult<CageMesh> {
+) -> RezeResult<(CageMesh, Vec<u16>)> {
     if base.positions.is_empty() || base.indices.is_empty() {
         return Err(RezeError::geom("subdiv input mesh cannot be empty"));
+    }
+    if !base.mat_slots.is_empty() && base.mat_slots.len() != base.indices.len() {
+        return Err(RezeError::geom(format!(
+            "subdiv received {} material slots for {} triangles", base.mat_slots.len(), base.indices.len()
+        )));
+    }
+    let keep_slots = base.mat_slots.iter().any(|&slot| slot != 0);
+    let samples = Skin::read(base)?;
+    if !base.colors.is_empty() {
+        if base.colors.len() != base.positions.len() {
+            return Err(RezeError::geom(format!(
+                "subdiv received {} colors for {} vertices", base.colors.len(), base.positions.len()
+            )));
+        }
+        if let Some(i) = base.colors.iter().position(|c| c.iter().any(|x| !(0.0..=1.0).contains(x))) {
+            return Err(RezeError::geom(format!("subdiv vertex {i} has an invalid color")));
+        }
+    }
+    let preserve_uvs = preserve_uvs && !base.uvs.is_empty();
+    if preserve_uvs {
+        if base.uvs.len() != base.positions.len() {
+            return Err(RezeError::geom(format!(
+                "subdiv received {} UVs for {} vertices", base.uvs.len(), base.positions.len()
+            )));
+        }
+        if let Some(i) = base.uvs.iter().position(|uv| !uv.iter().all(|v| v.is_finite())) {
+            return Err(RezeError::geom(format!("subdiv vertex {i} has a non-finite UV")));
+        }
     }
 
     let (bmin, bmax) = base.bounds();
@@ -1279,10 +1370,12 @@ fn build_dissolved_cage(
     let mut q_to_v: HashMap<QuantPos, u32> = HashMap::with_capacity(base.positions.len());
     let mut verts: Vec<DVec3> = Vec::with_capacity(base.positions.len());
     let mut orig_to_v: Vec<u32> = Vec::with_capacity(base.positions.len());
+    let mut joined_nearby = false;
 
     for &p in &base.positions {
         let qp = quant_pos_scaled(p, inv_eps);
         let vi = if let Some(&idx) = q_to_v.get(&qp) {
+            joined_nearby |= pos3(verts[idx as usize]) != p;
             idx
         } else {
             let idx = verts.len() as u32;
@@ -1291,6 +1384,10 @@ fn build_dissolved_cage(
             idx
         };
         orig_to_v.push(vi);
+    }
+    drop(q_to_v);
+    if joined_nearby {
+        refine_welds(base, &mut orig_to_v, &mut verts);
     }
 
     let mut crease_map: HashMap<u64, f32> = HashMap::new();
@@ -1323,7 +1420,12 @@ fn build_dissolved_cage(
     let mut tri_uvs: Vec<[[f32; 2]; 3]> = Vec::with_capacity(base.indices.len());
     let mut tri_normals: Vec<DVec3> = Vec::with_capacity(base.indices.len());
 
-    for tri in &base.indices {
+    let mut paint = Field::from_weld(&base.colors, &orig_to_v, verts.len());
+    let mut skin = Field::from_weld(&samples, &orig_to_v, verts.len());
+    let remember_source =
+        keep_slots || matches!(skin, Field::Corners(_)) || matches!(paint, Field::Corners(_));
+    let mut sources = Vec::new();
+    for (ti, tri) in base.indices.iter().enumerate() {
         let a = orig_to_v[tri[0] as usize];
         let b = orig_to_v[tri[1] as usize];
         let c = orig_to_v[tri[2] as usize];
@@ -1331,11 +1433,13 @@ fn build_dissolved_cage(
             continue;
         }
         let n = (verts[b as usize] - verts[a as usize]).cross(verts[c as usize] - verts[a as usize]);
-        if n.length_squared() < 1e-24 {
+        // The cross product is an area. An absolute cutoff discards
+        // entire faces on meshes authored at a small scale.
+        if n == DVec3::ZERO {
             continue;
         }
         let n_unit = n.normalize();
-        let uvs = if preserve_uvs && base.uvs.len() == base.positions.len() {
+        let uvs = if preserve_uvs {
             [
                 base.uvs[tri[0] as usize],
                 base.uvs[tri[1] as usize],
@@ -1351,6 +1455,9 @@ fn build_dissolved_cage(
         tris.push([a, b, c]);
         tri_uvs.push(uvs);
         tri_normals.push(n_unit);
+        if remember_source {
+            sources.push(ti);
+        }
     }
 
     if tris.is_empty() {
@@ -1419,8 +1526,12 @@ fn build_dissolved_cage(
     face_offsets.push(0u32);
     let mut all_quads = true;
 
+    let mut corner_slots = Vec::new();
+    let slot = |i: usize| base.mat_slots[sources[i]];
+    let colors = |i: usize| base.indices[sources[i]].map(|v| base.colors[v as usize]);
+    let influences = |i: usize| base.indices[sources[i]].map(|v| samples[v as usize]);
     for (_, t0, t1, eu, ev) in candidates {
-        if used[t0] || used[t1] {
+        if used[t0] || used[t1] || (keep_slots && slot(t0) != slot(t1)) {
             continue;
         }
         let mut k0_found = None;
@@ -1457,7 +1568,7 @@ fn build_dissolved_cage(
             let a = verts[q[idx] as usize];
             let b = verts[q[(idx + 1) % 4] as usize];
             let c = verts[q[(idx + 2) % 4] as usize];
-            if (b - a).cross(c - b).dot(n_ref) <= 1e-12 {
+            if (b - a).cross(c - b).dot(n_ref) <= 0.0 {
                 convex = false;
                 break;
             }
@@ -1468,13 +1579,41 @@ fn build_dissolved_cage(
 
         let uv_u = tri_uvs[t0][k0];
         let uv_v = tri_uvs[t0][(k0 + 1) % 3];
+        // A quad has only one UV at each endpoint. Dissolving a chart
+        // boundary would discard the two corners on the second triangle.
+        if preserve_uvs && (uv_u != tri_uvs[t1][(k1 + 1) % 3] || uv_v != tri_uvs[t1][k1]) {
+            continue;
+        }
         let uv_opp0 = tri_uvs[t0][(k0 + 2) % 3];
         let uv_opp1 = tri_uvs[t1][(k1 + 2) % 3];
 
+        // Only split bindings can disagree at a welded endpoint.
+        let quad_skin = if matches!(skin, Field::Corners(_)) {
+            let (a, b) = (influences(t0), influences(t1));
+            if a[k0] != b[(k1 + 1) % 3] || a[(k0 + 1) % 3] != b[k1] {
+                continue;
+            }
+            Some([a[k0], b[(k1 + 2) % 3], a[(k0 + 1) % 3], a[(k0 + 2) % 3]])
+        } else {
+            None
+        };
+        if let Field::Corners(face_colors) = &mut paint {
+            let (a, b) = (colors(t0), colors(t1));
+            if a[k0] != b[(k1 + 1) % 3] || a[(k0 + 1) % 3] != b[k1] {
+                continue;
+            }
+            face_colors.extend([a[k0], b[(k1 + 2) % 3], a[(k0 + 1) % 3], a[(k0 + 2) % 3]]);
+        }
+        if let (Field::Corners(dst), Some(q)) = (&mut skin, quad_skin) {
+            dst.extend(q);
+        }
         used[t0] = true;
         used[t1] = true;
         face_verts.extend_from_slice(&q);
         face_uvs.extend_from_slice(&[uv_u, uv_opp1, uv_v, uv_opp0]);
+        if keep_slots {
+            corner_slots.extend([slot(t0); 4]);
+        }
         face_offsets.push(face_verts.len() as u32);
     }
 
@@ -1483,20 +1622,32 @@ fn build_dissolved_cage(
             all_quads = false;
             face_verts.extend_from_slice(tri);
             face_uvs.extend_from_slice(&tri_uvs[ti]);
+            if let Field::Corners(face_colors) = &mut paint {
+                face_colors.extend(colors(ti));
+            }
+            if let Field::Corners(dst) = &mut skin {
+                dst.extend(influences(ti));
+            }
+            if keep_slots {
+                corner_slots.extend([slot(ti); 3]);
+            }
             face_offsets.push(face_verts.len() as u32);
         }
     }
 
-    Ok(CageMesh {
+    let cage = CageMesh {
         verts,
         face_verts,
         face_uvs,
+        colors: paint,
+        skin,
         face_offsets,
         all_quads,
         creases: crease_map,
         point_contacts: Vec::new(),
         folded: false,
-    })
+    };
+    Ok((cage, corner_slots))
 }
 
 pub fn eval_subdiv(
@@ -1521,7 +1672,7 @@ pub fn eval_subdiv(
             )));
         }
     }
-    let mut cage = build_dissolved_cage(base, creases, preserve_uvs)?;
+    let (mut cage, corner_slots) = build_dissolved_cage(base, creases, preserve_uvs)?;
     let mut et = validate_and_build_edge_table(&cage, base.closed)?;
     cage.point_contacts = find_point_contacts(&cage, &et);
     cage.folded = is_folded(&cage, &et);
@@ -1530,7 +1681,7 @@ pub fn eval_subdiv(
     for _ in 0..levels {
         (cage, et) = catmull_clark_step(&cage, &et, base.closed)?;
     }
-    finalize_cage_to_mesh(cage, et, base.closed)
+    finalize_cage_to_mesh(cage, et, base.closed, &corner_slots)
 }
 
 #[cfg(test)]
@@ -1590,6 +1741,8 @@ mod tests {
             CageMesh {
                 verts: (0..verts).map(|i| DVec3::new((i * i % 7) as f64, i as f64, (i % 3) as f64)).collect(),
                 face_uvs: vec![[0.0; 2]; face_verts.len()],
+                colors: Field::None,
+                skin: Field::None,
                 face_verts,
                 face_offsets,
                 all_quads: faces.iter().all(|f| f.len() == 4),

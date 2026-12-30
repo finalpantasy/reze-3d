@@ -53,8 +53,8 @@ fn node_local_mat(n: &reze_types::NodeDef) -> DMat4 {
 pub fn world(store: &SceneStore, from: &str) -> DMat4 {
     let mut id = from;
     let mut m = DMat4::IDENTITY;
-    // the count stops a loop of parents
-    for _ in 0..64 {
+    // A valid chain may span the whole scene. Stop even if a parent loops.
+    for _ in 0..store.state.nodes.len() {
         let Some(n) = store.state.nodes.get(id) else { break };
         m = node_local_mat(n) * m;
         match &n.parent {
@@ -78,6 +78,19 @@ fn owner(node: &reze_types::NodeDef) -> &str {
 fn part_pivot(store: &SceneStore, name: &str) -> DVec3 {
     let pivot = store.state.nodes.get(name).map_or(DVec3::ZERO, |n| DVec3::from(n.pivot));
     world(store, name).transform_point3(pivot)
+}
+
+/// A reflection reverses triangle winding. Keep the outside facing out
+/// so ray crossings of overlapping instances count in the same direction.
+fn placed(data: &reze_types::MeshData, m: DMat4) -> impl Iterator<Item = Tri> + '_ {
+    let reflected = m.determinant() < 0.;
+    data.indices.iter().map(move |t| {
+        let mut tri = t.map(|i| m.transform_point3(DVec3::from(data.positions[i as usize].map(f64::from))));
+        if reflected {
+            tri.swap(1, 2);
+        }
+        tri
+    })
 }
 
 pub fn parts(store: &SceneStore) -> Vec<Part> {
@@ -106,8 +119,7 @@ fn selected_parts(store: &SceneStore, include: impl Fn(&str) -> bool) -> Vec<Par
             at
         };
         let m = world(store, &node.id);
-        let point = |i: u32| m.transform_point3(DVec3::from(mesh.data.positions[i as usize].map(f64::from)));
-        out[at].tris.extend(mesh.data.indices.iter().map(|t| t.map(point)));
+        out[at].tris.extend(placed(&mesh.data, m));
     }
     out.sort_by(|a, b| (a.name != "body", &a.name).cmp(&(b.name != "body", &b.name)));
     out
@@ -193,8 +205,8 @@ fn extent(store: &SceneStore, more: &[([f64; 3], [f64; 3])]) -> Aabb {
                 return Aabb::EMPTY;
             }
             let (mut at, mut m) = (Some(node.id.as_str()), DMat4::IDENTITY);
-            // the count stops a loop of parents
-            for _ in 0..64 {
+            // As in world(), include every ancestor of a valid chain.
+            for _ in 0..nodes.len() {
                 let Some(n) = at.and_then(|id| nodes.get(id)) else { break };
                 m = node_local_mat(n) * m;
                 at = n.parent.as_deref();
@@ -252,9 +264,8 @@ fn visit_named(store: &SceneStore, name: &str, mut visit: impl FnMut(Tri)) -> Re
         if !exact && pivot.is_none() && !mesh.data.indices.is_empty() {
             pivot = Some(m.transform_point3(DVec3::from(node.pivot)));
         }
-        let point = |i: u32| m.transform_point3(DVec3::from(mesh.data.positions[i as usize].map(f64::from)));
-        for t in &mesh.data.indices {
-            visit(t.map(point));
+        for tri in placed(&mesh.data, m) {
+            visit(tri);
         }
     }
     if exact {
@@ -292,13 +303,27 @@ fn named_bounds(store: &SceneStore, name: &str) -> Result<(Aabb, DVec3, usize, b
     Ok((bounds, pivot, count, exact))
 }
 
-/// Center and radius that frame one part, or anything else with a name.
-pub fn focus(store: &SceneStore, name: &str) -> Result<([f32; 3], f32), String> {
-    focus_for_look(store, name).map(|(focus, _)| focus)
+/// A successful build already measured every named part in world space.
+/// Mesh, node and material aliases still need a selection from the scene.
+fn built_bounds(shapes: Option<&crate::changes::Shapes>, name: &str) -> Option<(Aabb, usize)> {
+    let (lo, hi, count) = shapes?.get(name)?.bounds();
+    Some((Aabb { lo: lo.into(), hi: hi.into() }, count))
 }
 
-pub(crate) fn focus_for_look(store: &SceneStore, name: &str) -> Result<(([f32; 3], f32), bool), String> {
-    let (b, _, _, exact) = named_bounds(store, name)?;
+/// Center and radius that frame one part, or anything else with a name.
+pub fn focus(store: &SceneStore, name: &str) -> Result<([f32; 3], f32), String> {
+    focus_for_look(store, name, None).map(|(focus, _)| focus)
+}
+
+pub(crate) fn focus_for_look(
+    store: &SceneStore, name: &str, shapes: Option<&crate::changes::Shapes>,
+) -> Result<(([f32; 3], f32), bool), String> {
+    let (b, exact) = if let Some((bounds, _)) = built_bounds(shapes, name) {
+        (bounds, true)
+    } else {
+        let (bounds, _, _, exact) = named_bounds(store, name)?;
+        (bounds, exact)
+    };
     let center = (b.lo + b.hi) / 2.0;
     let radius = ((b.hi - b.lo).length() / 2.0) as f32 * 1.1;
     Ok(((center.as_vec3().to_array(), radius), exact))
@@ -515,7 +540,9 @@ fn closest_on_tri(p: DVec3, t: &Tri) -> DVec3 {
         return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
     }
     let all = va + vb + vc;
-    if all.abs() < 1e-30 {
+    // Face weights scale with the fourth power of the edge length.
+    // A small, valid face can have arbitrarily small positive weights.
+    if all <= 0.0 {
         return a;
     }
     a + ab * (vb / all) + ac * (vc / all)
@@ -526,11 +553,11 @@ fn closest_segments(p: DVec3, q: DVec3, r: DVec3, s: DVec3) -> (DVec3, DVec3) {
     let (a, e, f) = (u.length_squared(), v.length_squared(), v.dot(w));
     let (c, b) = (u.dot(w), u.dot(v));
     let den = a * e - b * b;
-    let mut x = if den > 1e-30 { ((b * f - c * e) / den).clamp(0.0, 1.0) } else { 0.0 };
-    let mut y = if e > 1e-30 { (b * x + f) / e } else { 0.0 };
+    let mut x = if den > 0.0 { ((b * f - c * e) / den).clamp(0.0, 1.0) } else { 0.0 };
+    let mut y = if e > 0.0 { (b * x + f) / e } else { 0.0 };
     if !(0.0..=1.0).contains(&y) {
         y = y.clamp(0.0, 1.0);
-        x = if a > 1e-30 { ((b * y - c) / a).clamp(0.0, 1.0) } else { 0.0 };
+        x = if a > 0.0 { ((b * y - c) / a).clamp(0.0, 1.0) } else { 0.0 };
     }
     (p + u * x, r + v * y)
 }
@@ -540,7 +567,10 @@ fn hit(from: DVec3, dir: DVec3, t: &Tri) -> Option<f64> {
     let (ab, ac) = (t[1] - t[0], t[2] - t[0]);
     let h = dir.cross(ac);
     let det = ab.dot(h);
-    if det.abs() < 1e-14 {
+    // Compare the angle independently of triangle size and ray length.
+    // In tri_tri the ray itself is an edge and can be very short.
+    let scale2 = ab.length_squared() * ac.length_squared() * dir.length_squared();
+    if det * det <= 1e-28 * scale2 {
         return None;
     }
     let s = from - t[0];
@@ -585,29 +615,29 @@ fn tri_tri(a: &Tri, b: &Tri) -> (f64, DVec3, DVec3) {
     (best.0.sqrt(), best.1, best.2)
 }
 
-type GapTarget = (Vec<Tri>, Vec<Group>);
+type GapTarget = (Vec<(usize, Aabb)>, Vec<Group>);
 
-/// Preorder traversal. A rejected box skips its entire subtree via `end`.
-/// Leaves address a single partitioned buffer in the same order as a flat scan.
+/// A rejected box skips its subtree via `end`. Partition only the
+/// target references, retaining original indices for equal distances.
 struct Group {
     bounds: Aabb,
     end: usize,
     range: std::ops::Range<usize>,
 }
 
-fn groups(tris: &mut [Tri], first: usize, out: &mut Vec<Group>) {
-    let bounds = Aabb::of(tris);
+fn groups(order: &mut [(usize, Aabb)], first: usize, out: &mut Vec<Group>) {
+    let bounds = order.iter().fold(Aabb::EMPTY, |b, &(_, bounds)| b.join(bounds));
     let here = out.len();
-    out.push(Group { bounds, end: here + 1, range: first..first + tris.len() });
-    if tris.len() <= 32 {
+    out.push(Group { bounds, end: here + 1, range: first..first + order.len() });
+    if order.len() <= 32 {
         return;
     }
     let s = bounds.hi - bounds.lo;
     let k = if s.x >= s.y && s.x >= s.z { 0 } else if s.y >= s.z { 1 } else { 2 };
-    let mid = tris.len() / 2;
-    let along = |t: &Tri| t[0][k] + t[1][k] + t[2][k];
-    tris.select_nth_unstable_by(mid, |a, b| along(a).total_cmp(&along(b)));
-    let (left, right) = tris.split_at_mut(mid);
+    let mid = order.len() / 2;
+    let along = |(_, b): &(usize, Aabb)| b.lo[k] + b.hi[k];
+    order.select_nth_unstable_by(mid, |a, b| along(a).total_cmp(&along(b)));
+    let (left, right) = order.split_at_mut(mid);
     groups(left, first, out);
     groups(right, first + mid, out);
     out[here].end = out.len();
@@ -624,11 +654,13 @@ fn closest_reusing(a: &[Tri], b: &[Tri], target: &mut Option<GapTarget>) -> (f64
     if a.is_empty() || b.is_empty() {
         return none;
     }
-    let (tris, tree) = &*target.get_or_insert_with(|| {
-        let mut tris = b.to_vec();
+    let (order, tree) = &*target.get_or_insert_with(|| {
+        let mut order: Vec<_> = b.iter().enumerate()
+            .map(|(i, t)| (i, Aabb::of(std::slice::from_ref(t))))
+            .collect();
         let mut tree = Vec::new();
-        groups(&mut tris, 0, &mut tree);
-        (tris, tree)
+        groups(&mut order, 0, &mut tree);
+        (order, tree)
     });
     // Shared so one thread's find narrows the search of the others.
     let limit = AtomicU64::new(f64::INFINITY.to_bits());
@@ -637,6 +669,7 @@ fn closest_reusing(a: &[Tri], b: &[Tri], target: &mut Option<GapTarget>) -> (f64
         .map(|(index, t)| {
             let mine = Aabb::of(std::slice::from_ref(t));
             let mut best = none;
+            let mut best_target = usize::MAX;
             let mut i = 0;
             while i < tree.len() {
                 let node = &tree[i];
@@ -651,16 +684,16 @@ fn closest_reusing(a: &[Tri], b: &[Tri], target: &mut Option<GapTarget>) -> (f64
                 if node.end != i {
                     continue; // internal node, visit the left child next
                 }
-                for o in &tris[node.range.clone()] {
+                for &(j, bounds) in &order[node.range.clone()] {
                     // A leaf may still contain 32 widely spaced triangles. Keep ties
                     // with the shared cap so an earlier source can win the reduction.
-                    let bounds = Aabb::of(std::slice::from_ref(o));
                     if mine.gap2(&bounds).sqrt() > cap.min(best.0) {
                         continue;
                     }
-                    let d = tri_tri(t, o);
-                    if d.0 < best.0 {
+                    let d = tri_tri(t, &b[j]);
+                    if d.0 < best.0 || (d.0 == best.0 && j < best_target) {
                         best = d;
+                        best_target = j;
                     }
                 }
                 limit.fetch_min(best.0.to_bits(), Ordering::Relaxed);
@@ -768,6 +801,12 @@ fn at(parts: &[Part], p: DVec3) -> String {
 }
 
 pub fn measure(store: &SceneStore, args: &Value) -> Result<String, String> {
+    measure_built(store, args, None)
+}
+
+pub(crate) fn measure_built(
+    store: &SceneStore, args: &Value, shapes: Option<&crate::changes::Shapes>,
+) -> Result<String, String> {
     if let Some(names) = args["gap"].as_array() {
         let names: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
         let [a, b] = names[..] else {
@@ -787,6 +826,9 @@ pub fn measure(store: &SceneStore, args: &Value) -> Result<String, String> {
         return Ok(at(&parts(store), DVec3::new(x, y, z)));
     }
     if let Some(name) = args["part"].as_str() {
+        if let Some((bounds, count)) = built_bounds(shapes, name) {
+            return Ok(describe_bounds(name, bounds, part_pivot(store, name), count));
+        }
         let (b, pivot, count, _) = named_bounds(store, name)?;
         return Ok(describe_bounds(name, b, pivot, count));
     }
@@ -840,6 +882,34 @@ mod tests {
     }
 
     #[test]
+    fn partitioning_preserves_both_witnesses_on_ties() {
+        use super::{closest_reusing, tri_tri};
+        let face = |z| {
+            let p = DVec3::Z * z;
+            [p, p + DVec3::X, p + DVec3::Y]
+        };
+        for count in [2, 32, 33, 64, 65, 257] {
+            let mut targets = vec![face(1.), face(-1.)];
+            targets.extend((2..count).map(|i| {
+                let z = (i + 1) as f64;
+                face(if i % 2 == 0 { z } else { -z })
+            }));
+            for _ in 0..2 {
+                let mut tree = None;
+                for z in [0., 0.002, 1., 0.] {
+                    // Both sources meet a target at the same distance, at different points.
+                    let sources = [face(z).map(|p| p + DVec3::X * 0.25), face(z)];
+                    let first = sources.iter()
+                        .flat_map(|s| targets.iter().map(move |t| tri_tri(s, t)))
+                        .min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                    assert_eq!(closest_reusing(&sources, &targets, &mut tree), first, "count {count}, z {z}");
+                }
+                targets.swap(0, 1);
+            }
+        }
+    }
+
+    #[test]
     fn gap_leaf_preserves_witness_order_and_checks_overlapping_boxes() {
         use super::{closest, tri_tri};
         let triangle = |p| [p, p + DVec3::X, p + DVec3::Y];
@@ -863,7 +933,7 @@ mod tests {
         let world = |from: &str| {
             let mut id = from.to_string();
             let mut m = DMat4::IDENTITY;
-            for _ in 0..64 {
+            for _ in 0..state.nodes.len() {
                 let Some(n) = state.nodes.values().find(|n| n.id == id) else { break };
                 m = node_local_mat(n) * m;
                 match &n.parent {
@@ -898,7 +968,11 @@ mod tests {
             };
             let m = world(&node.id);
             let point = |i: u32| m.transform_point3(DVec3::from(mesh.data.positions[i as usize].map(f64::from)));
-            out[at].tris.extend(mesh.data.indices.iter().map(|t| t.map(point)));
+            let (x, y, z) = (m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate());
+            let reversed = x.cross(y).dot(z) < 0.;
+            out[at].tris.extend(mesh.data.indices.iter().map(|&[a, b, c]| {
+                if reversed { [a, c, b] } else { [a, b, c] }.map(point)
+            }));
         }
         out.sort_by(|a, b| (a.name != "body", &a.name).cmp(&(b.name != "body", &b.name)));
         out
@@ -947,6 +1021,26 @@ mod tests {
                 skin_id: None,
             },
         );
+    }
+
+    #[test]
+    fn surface_gaps_scale_with_the_geometry() {
+        for scale in [1e-9, 1e-8, 1e-5, 1e-3, 1.0, 1e4] {
+            let p = |x, y, z| DVec3::new(x, y, z) * scale;
+            let a = [p(0., 0., 0.), p(1., 0., 0.), p(0., 1., 0.)];
+            let pierce = [p(0.15, 0.15, -0.3), p(0.15, 0.15, 0.25), p(0.6, 0.15, 0.25)];
+            let above = [p(0.25, 0.25, 0.1), p(0.35, 0.25, 0.1), p(0.25, 0.35, 0.1)];
+            // Coplanar edge crossings without either face containing a vertex.
+            let up = [p(0., 0., 0.), p(2., 0., 0.), p(1., 2., 0.)];
+            let down = [p(0., 1.5, 0.), p(2., 1.5, 0.), p(1., -0.5, 0.)];
+            for (x, y, expected) in [(a, pierce, 0.0), (a, above, 0.1), (up, down, 0.0)] {
+                for (first, second) in [(x, y), (y, x)] {
+                    let (d, from, to) = super::closest(&[first], &[second]);
+                    assert!((d / scale - expected).abs() < 1e-12, "scale {scale}, got {d}");
+                    assert!((from.distance(to) - d).abs() <= 1e-12 * scale);
+                }
+            }
+        }
     }
 
     fn assert_same_parts(actual: &[Part], expected: &[Part]) {
@@ -1085,6 +1179,37 @@ mod tests {
     }
 
     #[test]
+    fn reflected_instances_still_contain_their_interior() {
+        use super::{clearance, nearest, Relation};
+        for (parent_x, child_x) in [(-2., 1.), (2., -1.), (-2., -1.)] {
+            let mut store = SceneStore::new();
+            add_shared_box(&mut store);
+            add_node(&mut store, "frame", None, [0.; 3], [0.; 3], [parent_x, 0.75, 1.], None);
+            add_node(&mut store, "body", Some("frame"), [0.; 3], [0.; 3], [child_x, 1., 1.], Some("shared_box"));
+            add_node(&mut store, "pin", None, [0.; 3], [0.; 3], [0.25; 3], Some("shared_box"));
+            for overlap in [false, true] {
+                if overlap {
+                    // Two overlapping copies of opposite handedness must not cancel.
+                    add_node(&mut store, "body_copy", Some("body"), [0.; 3], [0.; 3], [-1., 1., 1.], Some("shared_box"));
+                }
+                let at = super::measure(&store, &json!({"at":[0,0,0]})).unwrap();
+                let gap = super::measure(&store, &json!({"gap":["pin","body"]})).unwrap();
+                assert!(at.contains("body: inside"), "{at}");
+                assert!(gap.contains("pin is inside body, 0.25 m"), "{gap}");
+                let all = parts(&store);
+                let [body, pin] = &all[..] else { panic!("expected two owners") };
+                assert!(nearest(&all, DVec3::X * 3.).iter().all(|h| !h.inside));
+                let (d, _, _, relation) = clearance(pin, body, &mut None);
+                assert!(matches!(relation, Relation::FirstInside));
+                assert_eq!(d, 0.25);
+                let (d, _, _, relation) = clearance(body, pin, &mut None);
+                assert!(matches!(relation, Relation::SecondInside));
+                assert_eq!(d, 0.25);
+            }
+        }
+    }
+
+    #[test]
     fn wildcard_gap_matches_exhaustive_transformed_instances() {
         let mut store = SceneStore::new();
         add_shared_box(&mut store);
@@ -1142,6 +1267,76 @@ mod tests {
         old.sort_unstable();
         new.sort_unstable();
         eprintln!("{label}, 128 x 128 sheets, p50/p95: exhaustive {:?}/{:?}, bounded {:?}/{:?}", old[9], old[18], new[9], new[18]);
+    }
+
+    #[test]
+    fn built_bounds_match_direct_measurements_with_shared_meshes_and_aliases() {
+        let mut store = flow_fixture();
+        for dz in [0., 0.002] {
+            let arm = store.state.nodes.get_mut("arm").unwrap();
+            arm.scale = [-2., 0.5, 1.];
+            arm.rotation = [0., 0., 0.6, 0.8];
+            arm.translation[2] = dz;
+            let shapes = crate::changes::shapes(&store);
+            for name in ["arm", "body", "shared_box", "arm_copy", "missing_parent", "absent"] {
+                let args = json!({"part": name});
+                assert_eq!(super::measure_built(&store, &args, Some(&shapes)), super::measure(&store, &args));
+                assert_eq!(
+                    super::focus_for_look(&store, name, Some(&shapes)),
+                    super::focus_for_look(&store, name, None),
+                );
+            }
+            use super::batch::{answer, Query::Part};
+            let queries = [Part("body"), Part("arm"), Part("missing_parent"), Part("arm")];
+            assert_eq!(answer(&store, &queries, Some(&shapes)).unwrap(), answer(&store, &queries, None).unwrap());
+            let unknown = [Part("body"), Part("shared_box")];
+            assert_eq!(answer(&store, &unknown, Some(&shapes)).unwrap_err(), answer(&store, &unknown, None).unwrap_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "paired timings for named measurements on ten 100k-triangle instances"]
+    fn built_bounds_paired_timings() {
+        use std::{hint::black_box, time::Instant};
+        fn compare<T: PartialEq>(name: &str, run: impl Fn(bool) -> T) {
+            assert!(run(false) == run(true));
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..21 {
+                for cached in [i % 2 == 0, i % 2 != 0] {
+                    let start = Instant::now();
+                    black_box(run(cached));
+                    samples[cached as usize].push(start.elapsed());
+                }
+            }
+            for (i, mut times) in samples.into_iter().enumerate() {
+                times.sort();
+                eprintln!("{name}, cached={}, p50 {:?}, p95 {:?}", i == 1, times[10], times[19]);
+            }
+        }
+        let mut store = SceneStore::new();
+        add_shared_box(&mut store);
+        let mut positions = Vec::with_capacity(300_000);
+        let mut indices = Vec::with_capacity(100_000);
+        for i in 0..100_000 {
+            let x = 2. * (i % 400) as f32;
+            let y = 2. * (i / 400) as f32;
+            positions.extend([[x, y, 0.], [x + 1., y, 0.], [x, y + 1., 0.]]);
+            indices.push([3 * i, 3 * i + 1, 3 * i + 2]);
+        }
+        shared_triangle(&mut store, positions);
+        let mesh = store.state.meshes.get_mut("shared_box").unwrap();
+        std::sync::Arc::make_mut(&mut mesh.data).indices = indices;
+        mesh.data.validate().unwrap();
+        for i in 0..10 {
+            let name = format!("grid{i}");
+            add_node(&mut store, &name, None, [0.; 3], [0., 0., i as f64 * 0.125], [1.; 3], Some("shared_box"));
+        }
+        let shapes = crate::changes::shapes(&store);
+        let args = json!({"part": "grid1"});
+        let queries = [super::batch::Query::Part("grid0"), super::batch::Query::Part("grid1")];
+        compare("part", |c| super::measure_built(&store, &args, c.then_some(&shapes)).unwrap());
+        compare("focus", |c| super::focus_for_look(&store, "grid1", c.then_some(&shapes)).unwrap());
+        compare("batch", |c| super::batch::answer(&store, &queries, c.then_some(&shapes)).unwrap());
     }
 
     fn flow_fixture() -> SceneStore {
@@ -1219,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn flow_parts_matches_reference_for_instances_transforms_missing_parents_and_depth_cap() {
+    fn flow_parts_matches_reference_for_instances_transforms_missing_parents_and_deep_chains() {
         let store = flow_fixture();
         assert!(store.state.nodes.iter().all(|(key, node)| key == &node.id));
         assert!(store.state.meshes.iter().all(|(key, mesh)| key == &mesh.id));
@@ -1231,6 +1426,13 @@ mod tests {
             actual.iter().map(|part| part.name.as_str()).collect::<Vec<_>>(),
             vec!["body", "arm", "chain_65", "missing_parent"]
         );
+        // All 66 parents translate one metre. The leaf adds no translation
+        // and must have the same world centre as its owner's pivot.
+        let leaf = actual.iter().find(|p| p.name == "chain_65").unwrap();
+        assert_eq!(leaf.pivot, 66.0 * DVec3::X);
+        let bounds = super::Aabb::of(&leaf.tris);
+        assert_eq!((bounds.lo.x, bounds.hi.x), (65.5, 66.5));
+        assert_eq!(super::extent_text(&store).0, "65 3 1");
     }
 
     fn summary_reference(parts: &[Part]) -> String {
@@ -1330,7 +1532,7 @@ mod tests {
             let b = super::Aabb::of(&part.tris);
             let center = ((b.lo + b.hi) / 2.0).as_vec3().to_array();
             let radius = ((b.hi - b.lo).length() / 2.0) as f32 * 1.1;
-            assert_eq!(super::focus_for_look(&store, name), Ok(((center, radius), exact)), "{name}");
+            assert_eq!(super::focus_for_look(&store, name, None), Ok(((center, radius), exact)), "{name}");
             assert_eq!(super::focus(&store, name), Ok((center, radius)), "{name}");
             assert_eq!(super::is_part(&store, name), exact, "{name}");
             assert_eq!(super::measure(&store, &json!({"part": name})), Ok(super::describe(part)));
@@ -1349,7 +1551,10 @@ mod tests {
                 let m = super::world(&store, id);
                 let data = &store.state.meshes["shared_box"].data;
                 let point = |i: u32| m.transform_point3(DVec3::from(data.positions[i as usize].map(f64::from)));
-                tris.extend(data.indices.iter().map(|t| t.map(point)));
+                tris.extend(data.indices.iter().map(|&[a, b, c]| {
+                    // arm_copy is the only mirrored placement in this fixture.
+                    if id == "arm_copy" { [a, c, b] } else { [a, b, c] }.map(point)
+                }));
             }
             Part { name: name.to_owned(), pivot, tris }
         };
@@ -1408,7 +1613,7 @@ mod tests {
         let radius = ((bounds.hi - bounds.lo).length() / 2.0) as f32 * 1.1;
         let old_elapsed = old_start.elapsed();
         let new_start = std::time::Instant::now();
-        let zoom = super::focus_for_look(&store, name).unwrap();
+        let zoom = super::focus_for_look(&store, name, None).unwrap();
         let new_elapsed = new_start.elapsed();
         assert_eq!(zoom, ((center, radius), exact));
         eprintln!("look(part) CPU focus: old={old_elapsed:?}; selected={new_elapsed:?}");

@@ -46,8 +46,10 @@ shorten baking or guarantee a smaller file on disk.
 `light |> bake_from(high)` or `light |> bake_from(high, cage)`. Bakes color, roughness, metal, normals and
 ambient shade of `high` into the atlas. Both shapes stand where they would be in the scene, overlapping.
 `cage` is how far out rays start (default from the shapes). A ray that misses takes the nearest point.
-Implies `atlas(1024, 4)` when there is no atlas line. `high` may have any look, worn ones (weathered, wear, coat ..) too;
-`light` needs plain paint() or metal(), since a worn look bakes its own maps.
+Implies `atlas(1024, 4)` when there is no atlas line. `high` may have any look, including worn ones.
+Give `light` a simple material such as `paint()` or `metal()`. A worn look already bakes its own maps.
+On `light`, `glow()` keeps its emission and `glass()` keeps its opacity. Other parts can share
+the same sheet without taking on these properties.
 
     let high = paint(box(1m,1m,10cm) - box(80cm,3cm,4cm) |> move(0m,0m,5cm), "#888888", 0.4)
     show box(1m,1m,10cm) |> paint("#888888", 0.4) |> bake_from(high)

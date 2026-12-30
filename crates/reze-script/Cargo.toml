@@ -19,6 +19,7 @@ reze-sim.workspace = true
 reze-arch.workspace = true
 reze-svg.workspace = true
 reze-thread.workspace = true
+reze-mocap.workspace = true
 reze-scene.workspace = true
 glam.workspace = true
 

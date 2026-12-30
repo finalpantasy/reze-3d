@@ -462,6 +462,54 @@ impl Run {
         mask(made)
     }
 
+    /// `shape |> worn(0.5, touch: mask)`: the mask of this layer says how much each place is used,
+    /// a half as a rule and the whole where hands and boots go. A coat round it scales that.
+    pub(super) fn worn(&mut self, v: Vec<Val>, named: Vec<(&str, Val)>) -> Res<Val> {
+        let mut g = Given { name: "worn", v: v.into(), named };
+        let Some(Val::Shape(s)) = g.v.pop_front() else {
+            return Err("worn goes on a painted shape: shape |> worn(0.5, touch: near(handle, 2cm))".into());
+        };
+        let amount = match g.v.front() {
+            Some(Val::Text(_)) => g.by_name("amount", PLAIN, 0.5)?,
+            _ => g.num_or("amount", PLAIN, 0.5)?,
+        };
+        if !(0.0..=1.0).contains(&amount) {
+            return g.wrong("the amount goes from 0 to 1");
+        }
+        let mut layer = json!({"kind": "worn", "amount": neat(amount)});
+        if let Some(Val::Text(_)) = g.v.front() {
+            let Some(Val::Text(hex)) = g.v.pop_front() else { unreachable!("seen") };
+            layer["color"] = json!(color(&hex, false).map_err(|e| format!("worn: {e}"))?);
+        }
+        let copy = g.by_name("seed", PLAIN, 0.0)?;
+        if !(0.0..=9999.0).contains(&copy) || copy.fract() != 0.0 {
+            return g.wrong("the seed is a whole number from 0 to 9999");
+        }
+        let usual = match g.named.iter().position(|n| n.0 == "touch") {
+            Some(i) => {
+                let touch = value(&g.named.remove(i).1).map_err(|e| format!("worn: touch: {e}"))?;
+                json!({"not": {"times": [0.5, {"not": touch}]}})
+            }
+            None => json!({"times": [0.5, "all"]}),
+        };
+        g.done()?;
+        layer["coat"] = json!({"mask": usual});
+        // a worn layer lays no look on, so its count of marks below is free to number the copy
+        if copy > 0.0 {
+            layer["coat"]["marks"] = json!(copy as usize);
+        }
+        if let Some(why) = reze_tex::worn_scans_missing() {
+            self.note(format!("warning: worn goes without its scanned dirt, leaks and scratches ({why}); set REZE_SCANS to a library that has them"));
+        }
+        let made = crate::looks::add_finish(&mut self.looks, &s, "worn", Some(layer), None)?;
+        let own = |p: &Piece| {
+            let mut frames = p.frames.to_vec();
+            frames.push(IDENTITY);
+            Piece { frames: frames.into(), ..p.clone() }
+        };
+        Ok(Val::Shape(made.iter().map(own).collect::<Vec<_>>().into()))
+    }
+
     /// `shape |> coat(mask, paint(..), depth: 0.2mm)`: the steps are done as on the whole shape and
     /// only show where the mask lets them.
     pub(super) fn coat(&mut self, args: &[Expr], env: &mut Env) -> Res<Val> {

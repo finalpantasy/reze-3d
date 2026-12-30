@@ -295,6 +295,13 @@ fn finalize_decal(
     RawMaps { albedo_rgb, normal_rgb, orm_rgb, stats }
 }
 
+// Gauge height features (bezel, needle and pivot) are defined in UV distances.
+// Restore their original 1024px normal-map calibration at denser sampling;
+// keep the lower-resolution recipes and pixel-sized placard lettering untouched.
+fn gauge_normal_strength(size: usize) -> f32 {
+    if size > 1024 { 1.4 * (size as f32 / 1024.0) } else { 1.4 }
+}
+
 /// Render a crisp circular analog pressure/voltage/temperature gauge dial face (`decal_gauge`).
 /// `params` format: `"value|unit|max_val|label"` (e.g. `"0.68|kPa|100|PRESSURE"`).
 fn render_gauge_dial(size: usize, params: &str, colors: &[[f32; 3]], seed: u64) -> RawMaps {
@@ -461,7 +468,7 @@ fn render_gauge_dial(size: usize, params: &str, colors: &[[f32; 3]], seed: u64) 
         });
 
     drop(text_mask);
-    finalize_decal(size, albedo, &height, orm, 1.4)
+    finalize_decal(size, albedo, &height, orm, gauge_normal_strength(size))
 }
 
 /// Render a high-contrast ANSI/JIS industrial safety warning placard (`decal_warning`).
@@ -847,6 +854,78 @@ mod tests {
                 "{name} ({params}) should have crisp contrast, got {min_l}..{max_l}"
             );
         }
+    }
+
+    fn decoded_decal_slope(n: &[u8], axis: usize) -> f32 {
+        (n[axis] as f32 - 127.5) / (n[2] as f32 - 127.5)
+    }
+
+    fn median_decal_slope(raw: &RawMaps, size: usize, axis: usize, u: (f32,f32), v: (f32,f32)) -> f32 {
+        let mut values = Vec::new();
+        for y in (v.0*size as f32).ceil() as usize..(v.1*size as f32).floor() as usize {
+            for x in (u.0*size as f32).ceil() as usize..(u.1*size as f32).floor() as usize {
+                let at = (y*size+x)*3;
+                values.push(decoded_decal_slope(&raw.normal_rgb[at..at+3],axis));
+            }
+        }
+        values.sort_by(f32::total_cmp);
+        values[values.len()/2]
+    }
+
+    fn edge_tilt_max(raw: &RawMaps, size: usize) -> f32 {
+        let mut max: f32 = 0.;
+        for i in 0..size {
+            for (x,y) in [(0,i),(1,i),(size-2,i),(size-1,i),(i,0),(i,1),(i,size-2),(i,size-1)] {
+                let at = (y*size+x)*3;
+                let n = &raw.normal_rgb[at..at+3];
+                max = max.max(decoded_decal_slope(n,0).hypot(decoded_decal_slope(n,1)));
+            }
+        }
+        max
+    }
+
+    #[test]
+    fn gauge_normal_calibration_matches_fixed_uv_ramp() {
+        let sample = |s: usize, axis: usize| {
+            let n=s*s;
+            let h: Vec<f32>=(0..n).map(|i| {
+                let v=if axis==0 {i%s} else {i/s};
+                (0.5+32.0*(v as f32+0.5)/s as f32-16.0).clamp(0.0,1.0)
+            }).collect();
+            let raw=finalize_decal(s,vec![[100;3];n],&h,vec![[255,100,0];n],gauge_normal_strength(s));
+            let i=((s/2)*s+s/2)*3;
+            decoded_decal_slope(&raw.normal_rgb[i..i+3],axis)
+        };
+        for axis in [0,1] {
+            let a=sample(1024,axis);
+            assert!((a.abs()-0.35).abs()<0.02);
+            assert_eq!(a.signum(),if axis==0 {-1.0}else{1.0});
+            for size in [2048,4096] {
+                let b=sample(size,axis);
+                eprintln!("gauge Sobel ramp axis={axis} size={size}: 1024={a:.5} actual={b:.5}");
+                assert!((b-a).abs()<0.02);
+            }
+        }
+    }
+
+    #[test]
+    fn gauge_bezel_retains_calibrated_relief_at_4k() {
+        use sha2::{Digest,Sha256};
+        let make=|size| generate_decal_maps(size,"decal_gauge","0.68|kPa|100|PRESSURE",&[],7);
+        let small=make(256);let low=make(1024);let high=make(4096);
+        for (size,m) in [(256,&small),(1024,&low),(4096,&high)] {
+            eprintln!("gauge {size}: albedo={:x} normal={:x} orm={:x}",Sha256::digest(&m.albedo_rgb),Sha256::digest(&m.normal_rgb),Sha256::digest(&m.orm_rgb));
+        }
+        let slope=|m,s| median_decal_slope(m,s,0,(0.950,0.955),(0.495,0.505));
+        let transition=|m,s| median_decal_slope(m,s,0,(0.933,0.935),(0.495,0.505));
+        let a=slope(&low,1024);let b=slope(&high,4096);
+        let c=transition(&low,1024);let d=transition(&high,4096);
+        let ea=edge_tilt_max(&low,1024);let eb=edge_tilt_max(&high,4096);
+        eprintln!("gauge crown 1024={a:.5} 4096={b:.5}; rim 1024={c:.5} 4096={d:.5}; edge max 1024={ea:.5} 4096={eb:.5}");
+        assert!(a< -0.03 && c< -0.1,"reference rim must have relief");
+        assert!(b<0. && (b-a).abs()<0.015,"4K crown should preserve normalized slope");
+        assert!(d<0. && (d/c-1.0).abs()<0.20,"4K rim transition should preserve normalized slope");
+        assert!(eb <= ea+0.10,"wrapped outermost edge should not gain a large normal spike");
     }
 
     /// A label asked for at 4096 is drawn at 4096: the caller declares the size it asked for.

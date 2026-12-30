@@ -796,7 +796,19 @@ pub(crate) fn generate_composite_maps(
     weathering: Option<&WeatheringSpec>,
 ) -> RawMaps {
     let base_raw = generate_raw_maps(size, base);
-    if decals.is_empty() && weathering.is_none() {
+    // A decal rejected by apply_decals must not reprocess the untouched
+    // base: the floating-point round trip also calibrates its AO/roughness.
+    // Only skip the entire pass when no effect can be applied. Keep every
+    // original list index (and its seed) when any decal is active.
+    let skipped = |decal: &DecalSpec| match decal {
+        DecalSpec::WarningStripes { region, .. } => sanitize_region(*region, [0.0, 0.0, 1.0, 1.0]).is_none(),
+        DecalSpec::SerialPlate { region, .. } => sanitize_region(*region, [0.06, 0.70, 0.40, 0.90]).is_none(),
+        DecalSpec::StencilLabel { text, region, .. } => {
+            text.is_empty() || sanitize_region(*region, [0.15, 0.40, 0.85, 0.60]).is_none()
+        }
+        DecalSpec::RivetRow { .. } => false,
+    };
+    if weathering.is_none() && decals.iter().all(skipped) {
         return base_raw;
     }
     let seed = weathering.map(|w| w.seed).unwrap_or(1);
@@ -808,4 +820,94 @@ pub(crate) fn generate_composite_maps(
         apply_decals(&mut surf, decals, seed);
     }
     surf.into_raw_maps(seed, 0.80)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paint() -> TextureRecipe {
+        serde_json::from_value(serde_json::json!({
+            "kind":"mat","name":"paint","repeat":0.5,
+            "colors":[[0.25,0.42,0.32]],"rough":0.45,"metal":0.0,"seed":11
+        })).unwrap()
+    }
+
+    fn skipped_decals() -> Vec<DecalSpec> {
+        serde_json::from_value(serde_json::json!([
+            {"kind":"warning_stripes","region":[0.3,0.2,0.3,0.8]},
+            {"kind":"serial_plate","code":"ABC123","region":[1.2,0.25,1.5,0.8]},
+            {"kind":"stencil_label","text":"NO AREA","region":[0.2,-0.5,0.8,-0.3]},
+            {"kind":"stencil_label","text":"","region":[0.1,0.1,0.9,0.9]},
+            {"kind":"warning_stripes","region":[0.50001,0.8,0.5,0.2]}
+        ])).unwrap()
+    }
+
+    fn raw_changes(a: &RawMaps, b: &RawMaps) -> [usize; 3] {
+        let changes = |a: &[u8], b: &[u8]| {
+            assert_eq!(a.len(), b.len());
+            a.chunks_exact(3).zip(b.chunks_exact(3)).filter(|(x,y)| x != y).count()
+        };
+        [changes(&a.albedo_rgb, &b.albedo_rgb),changes(&a.normal_rgb, &b.normal_rgb),changes(&a.orm_rgb, &b.orm_rgb)]
+    }
+
+    #[test]
+    fn fully_skipped_decal_recipes_preserve_base_material() {
+        let base=paint();
+        let decals=skipped_decals();
+        let expected=generate_composite_maps(256, &base, &[], None);
+        // Check both independent skipped shapes and the all-skipped list.
+        let changes: Vec<_> = decals.iter().map(|d| {
+            raw_changes(&expected, &generate_composite_maps(256, &base, std::slice::from_ref(d), None))
+        }).collect();
+        let all = raw_changes(&expected,&generate_composite_maps(256, &base, &decals, None));
+        eprintln!("skipped decals: each {changes:?}, combined {all:?} changed pixels (albedo, normal, orm)");
+        assert!(changes.iter().all(|x| *x == [0;3]), "a skipped decal changed source maps: {changes:?}");
+        assert_eq!(all,[0;3]);
+    }
+
+    #[test]
+    fn active_decals_and_weathering_keep_composite_pipeline() {
+        let base=paint();
+        let base_maps=generate_raw_maps(128,&base);
+        let mut decals=skipped_decals();
+        let stripe=serde_json::from_value(serde_json::json!({"kind":"warning_stripes","region":[0.2,0.2,0.8,0.8]})).unwrap();
+        decals.insert(2,stripe);
+        // Manual legacy path must still match exactly with active entries.
+        // In particular the active decal retains its original list index/seed.
+        let mut legacy=CompositeSurface::from_raw_maps(128,&base_maps);
+        apply_decals(&mut legacy,&decals,1);
+        let expected=legacy.into_raw_maps(1,0.80);
+        let actual=generate_composite_maps(128,&base,&decals,None);
+        assert_eq!(raw_changes(&expected,&actual),[0;3]);
+        assert!(raw_changes(&base_maps,&actual).iter().any(|&n|n>0));
+
+        let weather=WeatheringSpec::default();
+        let skipped=skipped_decals();
+        let mut legacy=CompositeSurface::from_raw_maps(128,&base_maps);
+        apply_2d_weathering(&mut legacy,&weather);
+        apply_decals(&mut legacy,&skipped,weather.seed);
+        let expected=legacy.into_raw_maps(weather.seed,0.80);
+        let actual=generate_composite_maps(128,&base,&skipped,Some(&weather));
+        assert_eq!(raw_changes(&expected,&actual),[0;3]);
+
+        // Non-finite rectangles use a valid default, absent regions also default.
+        // A RivetRow with count zero still means one per stock clamp semantics.
+        let mut cases:Vec<DecalSpec>=serde_json::from_value(serde_json::json!([
+            {"kind":"warning_stripes"},{"kind":"serial_plate","code":"123"},
+            {"kind":"stencil_label","text":"X"},{"kind":"rivet_row","count":0},
+            {"kind":"serial_plate","code":"","region":[0.8,0.9,0.2,0.6]},
+            {"kind":"warning_stripes","region":[1.2,0.8,0.4,0.2]},
+            {"kind":"stencil_label","text":" ","region":[0.1,0.1,0.9,0.9]}
+        ])).unwrap();
+        if let DecalSpec::WarningStripes{region,..}=&mut cases[0] {*region=Some([f32::NAN,0.0,0.0,1.0]);}
+        for d in &cases {
+            let mut legacy=CompositeSurface::from_raw_maps(128,&base_maps);
+            apply_decals(&mut legacy,std::slice::from_ref(d),1);
+            let expected=legacy.into_raw_maps(1,0.80);
+            let actual=generate_composite_maps(128,&base,std::slice::from_ref(d),None);
+            assert_eq!(raw_changes(&expected,&actual),[0;3]);
+            assert!(raw_changes(&base_maps,&actual).iter().any(|&n|n>0));
+        }
+    }
 }

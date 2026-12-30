@@ -204,14 +204,15 @@ pub fn grass(g: &GrassRecipe) -> RezeResult<MeshData> {
                         s.point(at(t) + side * w * wide, n(t) + side * 0.35, [1.0, t], dark, t * t),
                     ];
                     if let Some(b) = last {
-                        s.tri(b[0], ring[1], b[1]);
-                        s.tri(b[0], ring[0], ring[1]);
+                        // Keep the front face on the same side as the authored normals.
+                        s.tri(b[0], b[1], ring[1]);
+                        s.tri(b[0], ring[1], ring[0]);
                     }
                     last = Some(ring);
                 }
                 let tip = s.point(at(1.0), n(1.0), [0.5, 1.0], c, 1.0);
                 if let Some(b) = last {
-                    s.tri(b[0], tip, b[1]);
+                    s.tri(b[0], b[1], tip);
                 }
             }
             s
@@ -253,4 +254,34 @@ pub fn fern(f: &FernRecipe) -> RezeResult<MeshData> {
         })
         .collect();
     Ok(Sheet::join(parts))
+}
+
+#[cfg(test)]
+mod grass_winding_tests {
+    use super::*;
+
+    #[test]
+    fn grass_triangle_winding_agrees_with_authored_normals() {
+        for (seed, blades) in [(7, 7), (0, 1), (11, 8), (19, 64), (31, 1024)] {
+            let mesh = grass(&GrassRecipe {
+                width: 1.0, depth: 1.0, height: 0.4, seed, blades,
+            }).unwrap();
+            assert_eq!(mesh.positions.len(), blades as usize * 7);
+            assert_eq!(mesh.indices.len(), blades as usize * 5);
+            let mut min_dot = 1.0f64;
+            let mut backwards = 0usize;
+            for tri in &mesh.indices {
+                let [a, b, c] = tri.map(|i| glam::Vec3::from_array(mesh.positions[i as usize]).as_dvec3());
+                let normal = (b - a).cross(c - a).try_normalize().expect("nondegenerate blade");
+                for i in tri {
+                    let authored = glam::Vec3::from_array(mesh.normals[*i as usize]).as_dvec3();
+                    let dot = normal.dot(authored);
+                    min_dot = min_dot.min(dot);
+                    if dot <= 0.0 { backwards += 1; }
+                }
+            }
+            eprintln!("grass seed={seed} blades={blades}: backwards={backwards}, min dot={min_dot:.6}");
+            assert_eq!(backwards, 0, "blade lighting is on the wrong side");
+        }
+    }
 }

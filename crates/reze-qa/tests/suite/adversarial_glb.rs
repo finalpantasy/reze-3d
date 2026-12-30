@@ -1151,5 +1151,33 @@ fn repeated_raw_and_welded_faces_are_counted_once_per_duplicate() {
     let report = reze_qa::verify_glb_without_uv(&b.build());
     assert_eq!(report.metrics.duplicate_faces, 3);
     assert_eq!(report.metrics.degenerate_triangles, 1);
+    // The final triangle has two fresh raw edges and shares one raw
+    // edge with the repeated face. Its non-collapsed sides still count.
+    assert_eq!(report.metrics.raw_boundary_edges, 2);
+    assert_eq!(report.metrics.welded_boundary_edges, 0);
+    assert_eq!(report.metrics.non_manifold_edges, 3);
     assert!(report.has_finding_code("DUPLICATE_FACES"));
+}
+
+#[test]
+fn raw_and_welded_edges_distinguish_winding_and_non_manifold_groups() {
+    let positions = [
+        [0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+        [1e-7, 0., 0.], [1., 0., 0.], [0., 1., 0.],
+    ];
+    for (indices, raw, winding, many) in [
+        (vec![0, 1, 2, 3, 4, 5], 6, 3, 0),
+        (vec![0, 1, 2, 3, 5, 4], 6, 0, 0),
+        (vec![0, 1, 2, 3, 4, 5, 3, 5, 4], 3, 0, 3),
+    ] {
+        let mut b = GlbBuilder::new();
+        let mesh = b.add_mesh("seams", &positions, &[[0., 0., 1.]; 6], &[[0., 0.]; 6], &indices);
+        b.add_node(json!({"name":"test","mesh":mesh}), true);
+        let metrics = reze_qa::verify_glb_without_uv(&b.build()).metrics;
+        assert_eq!(metrics.raw_boundary_edges, raw);
+        assert_eq!(metrics.welded_boundary_edges, 0);
+        assert_eq!(metrics.non_manifold_edges, many);
+        assert_eq!(metrics.inconsistent_winding_edges, winding);
+        assert_eq!(metrics.duplicate_faces, indices.len() / 3 - 1);
+    }
 }

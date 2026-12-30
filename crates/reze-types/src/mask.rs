@@ -58,6 +58,9 @@ pub enum Mask {
     Spots { size: f32, gap: f32, of: Box<Mask>, least: f32, seed: u32 },
     /// Lettering centred on `at`, read against `dir`, with `up` upward.
     Letters { text: String, height: f32, at: V, dir: V, up: V, stencil: bool },
+    /// A gray picture of a scan in the library, `map` of it, laid flat on the side that faces most
+    /// that way: `size` metres wide, `turn` degrees round, shifted by `seed`. White is 1.
+    Picture { scan: String, map: String, size: f32, turn: f32, seed: u32 },
     Any(Vec<Mask>),
     Both(Vec<Mask>),
     Not(Box<Mask>),

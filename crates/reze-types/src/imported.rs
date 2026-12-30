@@ -108,19 +108,20 @@ fn decode_bytes(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 const MAX_ENCODED_IMAGE: usize = 512 * 1024 * 1024;
-const MAX_DECODED_IMAGE: usize = 256 * 1024 * 1024;
+const MAX_JPEG_OUTPUT: usize = 256 * 1024 * 1024;
+// Bound total PNG decode work separately from the full-frame JPEG allocation.
+// This admits 8192² RGBA16 and 16384² RGBA8 within the existing pixel limit.
+const MAX_PNG_OUTPUT: usize = 1024 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: usize = 16384;
-fn image_dimensions(w: usize, h: usize, bytes_per_pixel: usize) -> Result<(), String> {
+fn image_dimensions(w: usize, h: usize, max_pixels: usize) -> Result<(), String> {
     if w == 0
         || h == 0
         || w > MAX_IMAGE_DIMENSION
         || h > MAX_IMAGE_DIMENSION
-        || w.checked_mul(h)
-            .and_then(|n| n.checked_mul(bytes_per_pixel))
-            .is_none_or(|n| n > MAX_DECODED_IMAGE)
+        || w.checked_mul(h).is_none_or(|n| n > max_pixels)
     {
         return Err(format!(
-            "imported image dimensions {w}x{h} exceed bounded decode admission (max {MAX_IMAGE_DIMENSION} per edge, {MAX_DECODED_IMAGE} decoded bytes)"
+            "imported image dimensions {w}x{h} exceed bounded decode admission (max {MAX_IMAGE_DIMENSION} per edge, {max_pixels} pixels)"
         ));
     }
     Ok(())
@@ -139,7 +140,7 @@ fn decode_image(mime: &str, b: &[u8]) -> Result<(), String> {
             }
             let w = u32::from_be_bytes(b[16..20].try_into().unwrap()) as usize;
             let h = u32::from_be_bytes(b[20..24].try_into().unwrap()) as usize;
-            image_dimensions(w, h, 1)?;
+            image_dimensions(w, h, MAX_IMAGE_DIMENSION * MAX_IMAGE_DIMENSION)?;
             if b.len() < 12 || b.get(b.len() - 8..b.len() - 4) != Some(b"IEND") {
                 return Err("malformed imported PNG IEND/trailing data".into());
             }
@@ -155,17 +156,14 @@ fn decode_image(mime: &str, b: &[u8]) -> Result<(), String> {
             if reader.info().animation_control.is_some() {
                 return Err("animated PNG is unsupported for imported material image".into());
             }
-            let size = reader
-                .output_buffer_size()
-                .filter(|&n| n <= MAX_DECODED_IMAGE)
-                .ok_or("PNG decoded output exceeds 256 MiB limit")?;
-            let mut pixels = vec![0; size];
-            reader
-                .next_frame(&mut pixels)
-                .map_err(|e| format!("malformed imported PNG: {e}"))?;
-            reader
-                .finish()
-                .map_err(|e| format!("malformed imported PNG: {e}"))?;
+            if reader.output_buffer_size().is_none_or(|n| n > MAX_PNG_OUTPUT) {
+                return Err("PNG decoded output exceeds 1 GiB limit".into());
+            }
+            // Keep the original file. Drain all scanlines, including every
+            // Adam7 pass, before checking the remaining chunks and IEND.
+            let malformed = |e| format!("malformed imported PNG: {e}");
+            while reader.next_row().map_err(malformed)?.is_some() {}
+            reader.finish().map_err(malformed)?;
         }
         "image/jpeg" => {
             if !b.starts_with(&[0xff, 0xd8, 0xff]) || !b.ends_with(&[0xff, 0xd9]) {
@@ -186,10 +184,14 @@ fn decode_image(mime: &str, b: &[u8]) -> Result<(), String> {
                 .decode_headers()
                 .map_err(|e| format!("malformed imported JPEG headers: {e:?}"))?;
             let info = decoder.info().ok_or("missing JPEG dimensions")?;
-            image_dimensions(info.width as usize, info.height as usize, 4)?;
+            image_dimensions(
+                info.width as usize,
+                info.height as usize,
+                MAX_JPEG_OUTPUT / 4,
+            )?;
             let size = decoder
                 .output_buffer_size()
-                .filter(|&n| n <= MAX_DECODED_IMAGE)
+                .filter(|&n| n <= MAX_JPEG_OUTPUT)
                 .ok_or("JPEG decoded output exceeds 256 MiB limit")?;
             let mut pixels = vec![0; size];
             decoder

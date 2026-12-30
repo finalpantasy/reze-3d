@@ -125,6 +125,7 @@ impl State {
                 return Ok(());
             }
             Act::Paint(k) => {
+                check_look(*k)?;
                 for i in self.chosen()? {
                     let s = &mut self.mesh.f[i].slot;
                     *s = *s & !PAINT_BITS | k;
@@ -132,6 +133,7 @@ impl State {
                 return Ok(());
             }
             Act::Texture { paint, per_meter } => {
+                check_look(*paint)?;
                 for i in self.chosen()? {
                     self.box_uv(i, *per_meter);
                     let s = &mut self.mesh.f[i].slot;
@@ -284,8 +286,19 @@ fn step_name(a: &Act) -> &'static str {
     }
 }
 
+// Reject invalid look writes before they can set the high bits reserved for marks.
+fn check_look(id: u16) -> RezeResult<()> {
+    if id > PAINT_BITS {
+        return Err(bad(format!("look number {id} is outside 0..={PAINT_BITS}")));
+    }
+    Ok(())
+}
+
 pub fn apply(of: &[(MeshData, Option<u16>)], steps: &[EditStep], only: Option<&OnlyLook>) -> RezeResult<MeshData> {
-    for (m, _) in of {
+    for (i, (m, paint)) in of.iter().enumerate() {
+        if let Some(id) = *paint {
+            check_look(id).map_err(|e| bad(format!("edit source {}: {}", i + 1, e.message)))?;
+        }
         m.validate_uv1()?;
         if !m.colors.is_empty() {
             if m.colors.len() != m.positions.len() {
@@ -309,8 +322,8 @@ pub fn apply(of: &[(MeshData, Option<u16>)], steps: &[EditStep], only: Option<&O
             }
         }
     }
-    if let (Some(o), [], [(m, _)]) = (only, steps, of) {
-        return keep_look(m, o);
+    if let (Some(o), [], [(m, paint)]) = (only, steps, of) {
+        return keep_look(m, o, *paint);
     }
     let mut st = State {
         mesh: Mesh::from_mesh(of)?,
@@ -351,7 +364,7 @@ pub fn apply(of: &[(MeshData, Option<u16>)], steps: &[EditStep], only: Option<&O
 }
 
 /// The part of a finished mesh with one look, normals and texture untouched.
-fn keep_look(m: &MeshData, o: &OnlyLook) -> RezeResult<MeshData> {
+fn keep_look(m: &MeshData, o: &OnlyLook, paint: Option<u16>) -> RezeResult<MeshData> {
     // Only the low six bits select a look. Keep the original marks in the output.
     let mut keep = [o.paint.is_none(); PAINT_BITS as usize + 1];
     if let Some(id) = o.paint {
@@ -365,9 +378,20 @@ fn keep_look(m: &MeshData, o: &OnlyLook) -> RezeResult<MeshData> {
             }
         }
     }
-    let slot = |i: usize| m.mat_slots.get(i).copied().unwrap_or(0);
-    let mine = |i: usize| keep[(slot(i) & PAINT_BITS) as usize];
-    let count = (0..m.indices.len()).filter(|&i| mine(i)).count();
+    // Missing slots are look zero. Count only slots that have a triangle.
+    let n = m.indices.len();
+    let slots = &m.mat_slots[..n.min(m.mat_slots.len())];
+    let mine = |s: u16| keep[(s & PAINT_BITS) as usize];
+    let count = if let Some(id) = paint {
+        if mine(id) { n } else { 0 }
+    } else {
+        let explicit = if let Some(id) = o.paint {
+            slots.iter().filter(|&&s| s & PAINT_BITS == id).count()
+        } else {
+            slots.iter().filter(|&&s| mine(s)).count()
+        };
+        explicit + if keep[0] { n - slots.len() } else { 0 }
+    };
     if count == 0 {
         return Err(bad(
             "no face has one of the painted looks any more: a later step covered or cut away all faces with it; drop that paint_sel, or do it last",
@@ -380,20 +404,44 @@ fn keep_look(m: &MeshData, o: &OnlyLook) -> RezeResult<MeshData> {
         mat_slots: Vec::with_capacity(count),
         ..Default::default()
     };
-    let mut at = vec![u32::MAX; m.positions.len()];
-    let mut order = Vec::with_capacity(m.positions.len().min(count * 3));
-    for (i, t) in m.indices.iter().enumerate().filter(|x| mine(x.0)) {
-        out.indices.push(t.map(|v| {
-            let p = &mut at[v as usize];
+    // Prefer direct indexing, except when even three unique corners per face
+    // would touch at most 1/64 of the input. A tiny decal then needs only its own map.
+    let corners = count * 3;
+    let sparse = corners <= m.positions.len() / 64;
+    let mut at = if sparse { Vec::new() } else { vec![u32::MAX; m.positions.len()] };
+    let mut few = sparse.then(std::collections::HashMap::new);
+    let mut order = Vec::with_capacity(m.positions.len().min(corners));
+    let explicit = slots.iter().copied().enumerate().filter(|&(_, s)| count == n || mine(s));
+    let missing = if count == n || keep[0] { slots.len()..n } else { n..n };
+    for (i, s) in explicit.chain(missing.map(|i| (i, 0))) {
+        let mut tri = m.indices[i];
+        for v in &mut tri {
+            let p = if let Some(p) = at.get_mut(*v as usize) {
+                p
+            } else {
+                match &mut few {
+                    Some(map) if (*v as usize) < m.positions.len() => map.entry(*v).or_insert(u32::MAX),
+                    _ => return Err(bad(format!(
+                        "edit: triangle {i} references vertex {v}, but the mesh has {} positions",
+                        m.positions.len()
+                    ))),
+                }
+            };
             if *p == u32::MAX {
                 *p = order.len() as u32;
-                order.push(v);
+                order.push(*v);
             }
-            *p
-        }));
-        out.mat_slots.push(slot(i));
+            *v = *p;
+        }
+        out.indices.push(tri);
+        out.mat_slots.push(s);
     }
-    drop(at);
+    drop((at, few));
+    if let Some(id) = paint {
+        for s in &mut out.mat_slots {
+            *s = *s & !PAINT_BITS | id;
+        }
+    }
     let source = || order.iter().map(|&v| v as usize);
     out.positions = source().map(|v| m.positions[v]).collect();
     out.normals = source().map(|v| m.normals.get(v).copied().unwrap_or([0.0, 1.0, 0.0])).collect();

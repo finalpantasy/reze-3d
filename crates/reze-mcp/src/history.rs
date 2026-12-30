@@ -1,5 +1,6 @@
 //! Undo, several edits in one call, and the script file that an open viewer follows.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,18 +9,6 @@ use serde_json::Value;
 use crate::session::Server;
 use crate::tools::Answer;
 
-/// Writes `bytes` to `path` via a sibling temporary file + atomic rename so watchers never see a truncated file.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let fail = |e: std::io::Error| format!("can't write '{}': {e}", path.display());
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(fail)?;
-    }
-    // Keep the same input-file protection and rename behavior as Glb::write.
-    let file = reze_files::Out::new(path).map_err(fail)?;
-    fs::write(file.path(), bytes).map_err(fail)?;
-    file.done().map_err(fail)
-}
-
 /// How many earlier scripts `undo` can go back to.
 const KEPT: usize = 32;
 
@@ -27,10 +16,10 @@ const KEPT: usize = 32;
 #[derive(Clone, PartialEq)]
 pub(crate) struct Kept {
     source: String,
+    template: Option<PathBuf>,
     settings: Vec<(String, String)>,
     out: Option<PathBuf>,
     dir: PathBuf,
-    script_file: Option<PathBuf>,
 }
 
 /// The last successful export survives scene cooling and automatic retention.
@@ -44,7 +33,15 @@ pub(crate) struct Export {
 
 #[derive(Default, Clone)]
 pub(crate) struct History {
+    /// The source read by make(file), distinct from an explicit save target.
+    pub(crate) template: Option<PathBuf>,
     pub(crate) export: Option<Export>,
+    /// Files read by the last successful build. The scene can cool while
+    /// its inputs still need protection from previews and game exports.
+    pub(crate) reads: reze_files::Read,
+    /// A retained draft may use different inputs from the visible model.
+    /// These paths protect its sources without invalidating the warm scene.
+    pub(crate) draft_inputs: BTreeSet<PathBuf>,
     past: Vec<Kept>,
     now: Option<Kept>,
     /// The file `save` named; it is rewritten after every change that builds.
@@ -52,6 +49,12 @@ pub(crate) struct History {
     /// The live file of the last successful build. A broken replacement has
     /// no active destination, but undo can resume the previous one.
     pub(crate) kept_live: Option<PathBuf>,
+    /// The committed script remains the expected revision even while undo
+    /// temporarily removes `now` to rebuild an earlier script.
+    kept_digest: Option<reze_files::Digest>,
+    /// Set for the one build of a make whose `file` is its `save` path: the
+    /// script just read is the revision that may be written back.
+    pub(crate) reloaded: Option<reze_files::Digest>,
 }
 
 /// The statements to change: `edits`, or the single `name` and `code`.
@@ -68,6 +71,26 @@ fn changes(args: &Value) -> Result<Vec<(&str, &str)>, String> {
 }
 
 impl History {
+    pub(crate) fn followed_revision(&self) -> Option<reze_files::Digest> {
+        use crate::several::output_key;
+        let live = self.live.as_deref()?;
+        if self.reloaded.is_some() {
+            return self.reloaded;
+        }
+        let kept = self.kept_live.as_deref()?;
+        // Changing the spelling of the same save path must not discard the
+        // revision check. A genuinely different save still starts a new copy.
+        if live == kept || output_key(live) == output_key(kept) { self.kept_digest } else { None }
+    }
+
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = &PathBuf> {
+        // A broken replacement can have a different source from the last
+        // model we can still inspect. Keep both until the next good build.
+        let previous = self.now.as_ref().and_then(|k| k.template.as_ref());
+        self.template.iter().chain(previous.filter(|p| Some(*p) != self.template.as_ref())).chain(self.reads.keys())
+            .chain(&self.draft_inputs)
+    }
+
     /// True once something built.
     pub(crate) fn any(&self) -> bool {
         self.now.is_some()
@@ -80,15 +103,23 @@ impl Server {
     pub(crate) fn current_was_kept(&self) -> bool {
         self.history.now.as_ref().is_some_and(|k| {
             Some(&k.source) == self.source.as_ref() && k.settings == self.settings
-                && k.out == self.out && k.dir == self.dir && self.history.live == self.history.kept_live
+                && k.out == self.out && k.dir == self.dir && k.template == self.history.template
+                && self.history.live == self.history.kept_live
         })
     }
 
     /// Called after every build that worked.
     pub(crate) fn keep(&mut self) -> Result<(), String> {
         let Some(source) = self.source.clone() else { return Ok(()) };
-        let new = Kept { source, settings: self.settings.clone(), out: self.out.clone(), dir: self.dir.clone(), script_file: self.script_file.clone() };
+        let new = Kept {
+            source,
+            template: self.history.template.clone(),
+            settings: self.settings.clone(),
+            out: self.out.clone(),
+            dir: self.dir.clone(),
+        };
         // A followed script has already been committed with its GLB.
+        self.history.kept_digest = self.history.live.as_ref().map(|_| reze_files::digest_bytes(new.source.as_bytes()));
         if let Some(old) = self.history.now.replace(new) {
             if self.history.now.as_ref() != Some(&old) {
                 self.history.past.push(old);
@@ -125,7 +156,7 @@ impl Server {
         if last.out == self.out {
             return None;
         }
-        Some(last.out.clone().unwrap_or_else(|| Self::default_out(&self.several.name)))
+        Some(last.out.clone().unwrap_or_else(|| self.default_out(&self.several.name)))
     }
 
     /// An active follow continues through undo. A suspended one resumes only
@@ -139,7 +170,7 @@ impl Server {
 
     pub(crate) fn undo_paths(&self, steps: usize) -> Result<(PathBuf, Option<&Path>), String> {
         let (_, target) = self.undo_target(steps)?;
-        let out = target.out.clone().unwrap_or_else(|| Self::default_out(&self.several.name));
+        let out = target.out.clone().unwrap_or_else(|| self.default_out(&self.several.name));
         Ok((out, self.undo_live(target)))
     }
 
@@ -159,7 +190,6 @@ impl Server {
         let saved_past = self.history.past.clone();
         let saved_now = self.history.now.clone();
         let saved_state = (self.source.clone(), self.settings.clone(), self.out.clone(), self.dir.clone());
-        let saved_script_file = self.script_file.clone();
         if back > 0 {
             self.history.past.truncate(self.history.past.len() + 1 - back);
             self.history.now = self.history.past.pop();
@@ -172,8 +202,9 @@ impl Server {
             return Err("nothing to undo".into());
         };
         (self.source, self.settings, self.out, self.dir) = (Some(k.source), k.settings, k.out, k.dir);
-        self.script_file = k.script_file;
+        let saved_template = std::mem::replace(&mut self.history.template, k.template);
         let saved_live = std::mem::replace(&mut self.history.live, live);
+        let saved_inputs = std::mem::take(&mut self.history.draft_inputs);
         let textures = self.textures.take();
         match self.build(picture) {
             Ok(mut a) => {
@@ -183,8 +214,9 @@ impl Server {
             Err(e) => {
                 (self.history.past, self.history.now) = (saved_past, saved_now);
                 (self.source, self.settings, self.out, self.dir) = saved_state;
-                self.script_file = saved_script_file;
+                self.history.template = saved_template;
                 self.history.live = saved_live;
+                self.history.draft_inputs = saved_inputs;
                 self.textures = textures;
                 Err(e.into())
             }
@@ -213,10 +245,12 @@ impl Server {
         let was_good = self.history.now.as_ref().is_some_and(|k| k.source == old);
         let settings = std::mem::replace(&mut self.settings, settings);
         self.source = Some(new);
+        let old_inputs = std::mem::take(&mut self.history.draft_inputs);
         let textures = self.textures.take();
         self.build(picture).map_err(|e| {
             let e = String::from(e);
             if was_good {
+                self.history.draft_inputs = old_inputs;
                 self.settings = settings;
                 self.textures = textures;
                 self.source = Some(old);

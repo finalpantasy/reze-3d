@@ -51,10 +51,33 @@ fn edits_swap_the_files_and_a_broken_script_keeps_them() {
 
     wait_for(&said, "watching");
     let first = read();
+    // A previous process with this PID may have left files beside the asset.
+    let pid = child.0.id();
+    let source = out.join(format!(".crate.{pid}.source.glb"));
+    let artist = dir.join("another.rz");
+    std::fs::write(&source, b"older source").unwrap();
+    std::fs::write(&artist, b"artist script").unwrap();
+    let mut links = vec![out.join(format!(".crate_lod0.glb.{pid}.tmp"))];
+    links.extend((0..16).map(|i| out.join(format!(".reze-ship-{pid}-{i}.tmp"))));
+    for path in &links {
+        std::fs::hard_link(&artist, path).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let lod = out.join("crate_lod0.glb");
+        std::fs::remove_file(&lod).unwrap();
+        std::os::unix::fs::symlink(&artist, lod).unwrap();
+    }
 
     std::fs::write(&script, "show box(2m, 1m, 1m)\n").unwrap();
     wait_for(&said, "watching");
     let second = read();
+    assert_eq!(std::fs::read(&artist).unwrap(), b"artist script");
+    assert_eq!(std::fs::read(&source).unwrap(), b"older source");
+    for path in links {
+        assert_eq!(std::fs::read(&path).unwrap(), b"artist script");
+        std::fs::remove_file(path).unwrap();
+    }
     assert!(first.0 != second.0 && first.1 != second.1, "first edit did not swap the files");
 
     std::fs::write(&script, "show box(\n").unwrap();

@@ -292,6 +292,42 @@ fn glyph_segments(ch: char) -> &'static [[f32; 4]] {
             [0.12, 0.36, 0.88, 0.36],
             [0.10, 0.66, 0.86, 0.66],
         ],
+        // Common industrial label symbols. The cells are 1.45 times
+        // taller than wide, so the rings use proportionally shorter y radii.
+        '°' => &[
+            [0.50, 0.10, 0.65, 0.14],
+            [0.65, 0.14, 0.71, 0.245],
+            [0.71, 0.245, 0.65, 0.35],
+            [0.65, 0.35, 0.50, 0.39],
+            [0.50, 0.39, 0.35, 0.35],
+            [0.35, 0.35, 0.29, 0.245],
+            [0.29, 0.245, 0.35, 0.14],
+            [0.35, 0.14, 0.50, 0.10],
+        ],
+        '%' => &[
+            [0.26, 0.137, 0.366, 0.167],
+            [0.366, 0.167, 0.41, 0.24],
+            [0.41, 0.24, 0.366, 0.313],
+            [0.366, 0.313, 0.26, 0.343],
+            [0.26, 0.343, 0.154, 0.313],
+            [0.154, 0.313, 0.11, 0.24],
+            [0.11, 0.24, 0.154, 0.167],
+            [0.154, 0.167, 0.26, 0.137],
+            [0.10, 0.92, 0.90, 0.08],
+            [0.74, 0.657, 0.846, 0.687],
+            [0.846, 0.687, 0.89, 0.76],
+            [0.89, 0.76, 0.846, 0.833],
+            [0.846, 0.833, 0.74, 0.863],
+            [0.74, 0.863, 0.634, 0.833],
+            [0.634, 0.833, 0.59, 0.76],
+            [0.59, 0.76, 0.634, 0.687],
+            [0.634, 0.687, 0.74, 0.657],
+        ],
+        '!' => &[
+            [0.50, 0.08, 0.50, 0.61],
+            [0.46, 0.88, 0.54, 0.88],
+            [0.50, 0.84, 0.50, 0.92],
+        ],
         ' ' => &[],
         _ => &[
             [0.20, 0.20, 0.80, 0.20],
@@ -371,4 +407,59 @@ pub fn eval_text_sdf(text: &str, p: [f32; 2], rect: [f32; 4], stroke_frac: f32) 
         return (1.0, [0.0, 0.0]);
     }
     (min_d - stroke_r, grad)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Convert normalized character-cell coordinates to the public SDF's
+    // one-character layout in the unit rectangle.
+    fn signed(ch: &str, x: f32, y: f32, stroke: f32) -> f32 {
+        let h = 0.72;
+        let w = h / 1.45;
+        eval_text_sdf(ch, [(1.0 - w) * 0.5 + w * x, 0.14 + h * y], [0.0,0.0,1.0,1.0], stroke).0
+    }
+
+    #[test]
+    fn industrial_symbols_have_their_own_legible_shapes() {
+        for stroke in [0.095,0.10] {
+            // Degree circle above the midline: closed, with a legible hole.
+            assert!(signed("°",0.50,0.10,stroke)<0.0, "degree top ring");
+            assert!(signed("°",0.50,0.245,stroke)>0.0, "degree must have a hole");
+            assert!(signed("°",0.71,0.245,stroke)<0.0 && signed("°",0.29,0.245,stroke)<0.0);
+            assert!(signed("°",0.50,0.80,stroke)>0.0, "degree lower half remains clear");
+            // Two distinct percent rings and a diagonal slash.
+            for (x,y) in [(0.26,0.24),(0.74,0.76)] {
+                assert!(signed("%",x,y,stroke)>0.0, "percent ring must have a hole");
+                assert!(signed("%",x,y-0.103,stroke)<0.0 && signed("%",x,y+0.103,stroke)<0.0);
+            }
+            assert!(signed("%",0.50,0.50,stroke)<0.0, "percent slash");
+            assert!(signed("%",0.50,0.05,stroke)>0.0);
+            // Exclamation stem and dot, not the generic square.
+            assert!(signed("!",0.50,0.32,stroke)<0.0 && signed("!",0.50,0.88,stroke)<0.0);
+            assert!(signed("!",0.50,0.725,stroke)>0.0, "gap between stem and dot");
+            assert!(signed("!",0.20,0.50,stroke)>0.0);
+        }
+    }
+
+    #[test]
+    fn existing_letter_case_and_unknown_fallback_stay_intact() {
+        let unknown = &[
+            [0.20,0.20,0.80,0.20],[0.80,0.20,0.80,0.80],
+            [0.80,0.80,0.20,0.80],[0.20,0.80,0.20,0.20],
+        ];
+        assert_eq!(glyph_segments('Ω'),unknown);
+        assert_eq!(glyph_segments('?'),unknown);
+        for c in 'a'..='z' {
+            assert_eq!(glyph_segments(c),glyph_segments(c.to_ascii_uppercase()));
+        }
+        for y in 0..16 {
+            for x in 0..16 {
+                let p=[x as f32/16.0,y as f32/16.0];
+                assert_eq!(eval_text_sdf("Ω",p,[0.0,0.0,1.0,1.0],0.10),
+                           eval_text_sdf("?",p,[0.0,0.0,1.0,1.0],0.10));
+            }
+        }
+    }
 }

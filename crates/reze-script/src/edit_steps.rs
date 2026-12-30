@@ -14,6 +14,8 @@ type Tags = Rc<Vec<(u16, usize)>>;
 pub(super) struct Names {
     looks: Vec<usize>,
     marks: Vec<String>,
+    /// `unseen()` was said, so the tenth mark is taken.
+    unseen: bool,
 }
 
 fn usage(name: &str) -> Option<&'static str> {
@@ -52,6 +54,7 @@ fn usage(name: &str) -> Option<&'static str> {
         "edges" => "edges(rule)",
         "points" => "points(rule)",
         "mark" => "mark(\"name\")",
+        "unseen" => "faces(\"-z\") |> unseen()",
         "push" => "push(distance)",
         "inset" => "inset(width)",
         "inset_each" => "inset_each(width)",
@@ -452,7 +455,7 @@ impl Run {
             return Ok(Val::Shape(s.to_vec().into()));
         }
         let chosen = matches!(s, [p] if p.tags.is_some() && p.place == IDENTITY && p.core["op"] == "edit");
-        if !chosen && matches!(name, "push" | "inset" | "inset_each" | "extrude" | "extrude_each" | "extrude_to" | "extrude_along" | "spin_sel" | "round_sel" | "poke") {
+        if !chosen && matches!(name, "push" | "inset" | "inset_each" | "extrude" | "extrude_each" | "extrude_to" | "extrude_along" | "spin_sel" | "round_sel" | "poke" | "unseen") {
             return a.wrong("nothing is chosen; choose faces first, as in shape |> faces(\"+y\") |> ".to_string() + name + "(...)");
         }
         let mut more = Vec::new();
@@ -483,10 +486,19 @@ impl Run {
                     marks.push(t.clone());
                     marks.len() - 1
                 });
-                if bit >= MAX_MARKS {
-                    return a.wrong(format!("a script can have {MAX_MARKS} different marks; use a name again"));
+                let most = MAX_MARKS - usize::from(self.names.unseen);
+                if bit >= most {
+                    return a.wrong(format!("a script can have {most} different marks; use a name again"));
                 }
                 json!({"mark": {"name": t, "bit": bit}})
+            }
+            "unseen" => {
+                a.most(0)?;
+                if self.names.marks.len() >= MAX_MARKS {
+                    return a.wrong(format!("unseen() needs one of the {MAX_MARKS} marks; use a mark name again"));
+                }
+                self.names.unseen = true;
+                json!({"mark": {"name": crate::emit::UNSEEN_MARK, "bit": MAX_MARKS - 1}})
             }
             "push" | "divide" => {
                 a.most(1)?;

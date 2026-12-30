@@ -287,28 +287,112 @@ pub(crate) fn split_long_edges(m: &mut MeshData, max_edge: f64) -> RezeResult<()
 
 fn halve_long_edges(m: &mut MeshData, max_edge: f64) -> RezeResult<()> {
     let limit = max_edge * max_edge;
+    let too_many = || {
+        RezeError::invalid(format!(
+            "formula_warp: max_edge {max_edge} m needs more than {MAX_TRIS} triangles"
+        ))
+    };
+    let precision = || {
+        RezeError::invalid(format!(
+            "formula_warp: max_edge {max_edge} m cannot split a face at this coordinate precision. \
+             Move closer to the origin or increase max_edge"
+        ))
+    };
+    let mut first = true;
     loop {
-        let long = |p: &[[f32; 3]], a: u32, b: u32| {
-            let d: f64 = (0..3)
-                .map(|k| (p[a as usize][k] as f64 - p[b as usize][k] as f64).powi(2))
-                .sum();
-            d > limit
-        };
-        let marks: Vec<[bool; 3]> = m
-            .indices
-            .iter()
-            .map(|t| [0, 1, 2].map(|e| long(&m.positions, t[e], t[(e + 1) % 3])))
-            .collect();
-        if !marks.iter().flatten().any(|x| *x) {
+        let mut marks = Vec::with_capacity(m.indices.len());
+        let mut next = m.indices.len();
+        let mut area = 0.0;
+        let mut shifted = Vec::new();
+        for t in &m.indices {
+            let p = t.map(|i| DVec3::from_array(m.positions[i as usize].map(f64::from)));
+            let long = [0, 1, 2].map(|i| p[i].distance_squared(p[(i + 1) % 3]) > limit);
+            marks.push(long);
+            if !long.contains(&true) {
+                continue;
+            }
+            // A triangle gains exactly one child per marked side. Reject an
+            // over-budget pass before inserting its vertices or attributes.
+            next += long.iter().filter(|&&cut| cut).count();
+            if next > MAX_TRIS {
+                return Err(too_many());
+            }
+            if first {
+                // Each final triangle covers at most max_edge² in doubled
+                // area. Even just the faces being split can exceed the budget.
+                area += (p[1] - p[0]).cross(p[2] - p[0]).length();
+                if area > MAX_TRIS as f64 * limit {
+                    return Err(too_many());
+                }
+            }
+            for i in 0..3 {
+                if !long[i] {
+                    continue;
+                }
+                let (a, b, c) = (p[i], p[(i + 1) % 3], p[(i + 2) % 3]);
+                if first && a.distance_squared(b) > (MAX_TRIS as f64 * max_edge).powi(2) {
+                    return Err(too_many());
+                }
+                if !can_bisect(a, b, c, (t[i], t[(i + 1) % 3]), &mut shifted) {
+                    return Err(precision());
+                }
+            }
+        }
+        // A displaced diagonal must be shared, in opposite directions.
+        if !shifted.is_empty() {
+            shifted.sort_unstable_by_key(|&(a, b)| (a.min(b), a.max(b)));
+            for pair in shifted.chunks(2) {
+                if pair.len() != 2 || pair[0] != (pair[1].1, pair[1].0) {
+                    return Err(precision());
+                }
+            }
+        }
+        if next == m.indices.len() {
             return Ok(());
         }
-        split_marked_edges(m, &marks);
-        if m.indices.len() > MAX_TRIS {
-            return Err(RezeError::invalid(format!(
-                "formula_warp: max_edge {max_edge} m needs more than {MAX_TRIS} triangles"
-            )));
-        }
+        split_pass(m, &marks, next);
+        first = false;
     }
+}
+
+// A midpoint can round back to its endpoint, leaving the same long edge
+// forever. It can also land on the opposite side, collapsing one child.
+#[inline]
+fn can_bisect(
+    a: DVec3,
+    b: DVec3,
+    c: DVec3,
+    (i, j): (u32, u32),
+    shifted: &mut Vec<(u32, u32)>,
+) -> bool {
+    let mid = (a + b) * 0.5;
+    let stored = mid.as_vec3().as_dvec3();
+    if stored == a || stored == b {
+        return false;
+    }
+    if stored == mid {
+        return true;
+    }
+    let normal = (b - a).cross(c - a);
+    // Moving the midpoint by delta changes the face's doubled area
+    // vector by (b-a) cross delta. Match the 1e-4 relative area bound
+    // already used when re-triangulating flat faces.
+    let error = (b - a).cross(stored - mid);
+    if normal == DVec3::ZERO {
+        return true;
+    }
+    if normal.dot((stored - a).cross(c - a)) <= 0.0
+        || normal.dot((b - stored).cross(c - stored)) <= 0.0
+    {
+        return false;
+    }
+    if error.length_squared() <= normal.length_squared() * 1e-8 {
+        return true;
+    }
+    // An internal diagonal may slide within a flat face. The adjacent
+    // triangle takes exactly the area we lost, or vice versa.
+    shifted.push((i, j));
+    normal.dot(stored - mid) == 0.0
 }
 
 /// Give coincident vertices (uv seams, hard edges) bit-identical positions, on a grid of
@@ -333,9 +417,18 @@ pub(crate) fn weld_positions(m: &mut MeshData, per_meter: f64) {
 /// Cuts the marked edges in half (`marks` holds edges ab, bc, ca of each triangle). Both triangles
 /// at an edge must mark it alike.
 pub(crate) fn split_marked_edges(m: &mut MeshData, marks: &[[bool; 3]]) {
-    let mut mids: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut tris = Vec::with_capacity(m.indices.len());
-    let mut slots = Vec::with_capacity(m.indices.len());
+    let next = m.indices.len() + marks.iter().flatten().filter(|&&cut| cut).count();
+    split_pass(m, marks, next);
+}
+
+fn split_pass(m: &mut MeshData, marks: &[[bool; 3]], next: usize) {
+    // Most marked edges are shared by two triangles.
+    let edges = (next - m.indices.len())
+        .div_ceil(2)
+        .min(m.positions.len().saturating_mul(3));
+    let mut mids: HashMap<(u32, u32), u32> = HashMap::with_capacity(edges);
+    let mut tris = Vec::with_capacity(next);
+    let mut slots = Vec::with_capacity(next);
     let old = std::mem::take(&mut m.indices);
     for (ti, t) in old.iter().enumerate() {
         let mut mid = [None; 3];
@@ -395,7 +488,7 @@ pub(crate) fn split_marked_edges(m: &mut MeshData, marks: &[[bool; 3]]) {
 
 fn push_midpoint(m: &mut MeshData, a: usize, b: usize) -> u32 {
     let i = m.positions.len();
-    let half = |p: f32, q: f32| (p + q) * 0.5;
+    let half = |p: f32, q: f32| ((f64::from(p) + f64::from(q)) * 0.5) as f32;
     let (p, q) = (m.positions[a], m.positions[b]);
     m.positions.push(std::array::from_fn(|k| half(p[k], q[k])));
     if m.uvs.len() == i {

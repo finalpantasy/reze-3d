@@ -33,7 +33,7 @@ fn turn(a: DVec2, b: DVec2, c: DVec2) -> f64 {
 /// The points that [`crate::formula::split_long_edges`] puts between `a` and `b`, in order.
 fn halvings(a: [f32; 3], b: [f32; 3], limit: f64, out: &mut Vec<[f32; 3]>) {
     let d: f64 = (0..3).map(|k| (a[k] as f64 - b[k] as f64).powi(2)).sum();
-    let mid: [f32; 3] = std::array::from_fn(|k| (a[k] + b[k]) * 0.5);
+    let mid: [f32; 3] = std::array::from_fn(|k| ((f64::from(a[k]) + f64::from(b[k])) * 0.5) as f32);
     if d <= limit * limit || mid == a || mid == b {
         return;
     }
@@ -282,6 +282,11 @@ pub(crate) fn even_out(m: &mut MeshData, limit: f64) {
     }
     let shape: Vec<(f64, f64, usize)> =
         m.indices.par_iter().with_min_len(1024).map(|t| height(t.map(|i| vec(m.positions[i as usize])))).collect();
+    // A single border can exceed the budget even when its face has
+    // negligible area. Leave the diagnostic to halve_long_edges.
+    if shape.iter().any(|s| s.1 > crate::formula::MAX_TRIS as f64 * limit) {
+        return;
+    }
     if !shape.iter().any(|s| s.0 < FLATTENED * s.1 || (s.0 < THIN * s.1 && s.1 > limit)) {
         return;
     }

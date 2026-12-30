@@ -989,5 +989,20 @@ pub fn ship(input: &[u8], p: &Profile, o: &Options) -> Result<Shipped, String> {
     text += &format!("  collision: {} box, {} capsule, {} hull; error {:.1} cm, uncovered {:.1} cm\n", count_of("box"), count_of("capsule"), count_of("hull"), worst_error * cm, uncovered * cm);
     text += &format!("  {mb:.2} MB, {seconds:.2} s ({})", times.iter().map(|(n, s)| format!("{n} {s:.2}")).collect::<Vec<_>>().join(", "));
     files.push((format!("{name}.ship.json"), serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?));
+    // Check actual file names after deciding which levels, previews and
+    // colliders exist. A constant LOD file name is fine for a single level.
+    let mut destinations = std::collections::BTreeSet::new();
+    for (file, _) in &files {
+        let path = std::path::Path::new(file);
+        use std::path::Component;
+        if path.components().any(|c| !matches!(c, Component::Normal(_) | Component::CurDir)) {
+            return Err(format!("ship output '{file}' would leave the output folder. Use names inside it in the profile"));
+        }
+        // Leading "./" survives Path comparisons, unlike internal "./".
+        // Windows takes "A.glb" and "a.glb" for one file.
+        if !destinations.insert(path.strip_prefix(".").unwrap_or(path).to_string_lossy().to_lowercase()) {
+            return Err(format!("two ship outputs use '{file}'. Choose distinct file names in the profile"));
+        }
+    }
     Ok(Shipped { files, rules, manifest, pass, text })
 }

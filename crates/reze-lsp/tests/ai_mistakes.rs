@@ -504,8 +504,30 @@ fn collect_rz_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Stands in for the model builder that the reze program installs before `reze lsp`: a scene that
+/// places other scripts gets an empty model for each. Those scripts are checked as files of their own.
+fn tiny_model(_: &Path) -> Result<PathBuf, String> {
+    // one triangle: three corners, no index list
+    let mut json = br#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,0,1]}],"bufferViews":[{"buffer":0,"byteLength":36}],"buffers":[{"byteLength":36}]}"#.to_vec();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let corners: Vec<u8> = [0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let mut glb = b"glTF".to_vec();
+    for n in [2, (28 + json.len() + corners.len()) as u32, json.len() as u32] {
+        glb.extend(n.to_le_bytes());
+    }
+    glb.extend(b"JSON");
+    glb.extend(json);
+    glb.extend((corners.len() as u32).to_le_bytes());
+    glb.extend(b"BIN\0");
+    glb.extend(corners);
+    let path = std::env::temp_dir().join(format!("reze-lsp-tiny-{}.glb", std::process::id()));
+    std::fs::write(&path, glb).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 #[test]
 fn all_repo_rz_scripts_have_zero_false_alarms() {
+    let _ = reze_script::MODEL_BUILDER.set(tiny_model);
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     let mut files = Vec::new();
@@ -557,6 +579,7 @@ fn all_repo_rz_scripts_have_zero_false_alarms() {
     for n in &neg_fixtures {
         println!("  [negative/fragment fixture] {n}");
     }
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("reze-lsp-tiny-{}.glb", std::process::id())));
     assert!(
         false_alarms.is_empty(),
         "False alarms on repo .rz scripts:\n{}",

@@ -77,6 +77,29 @@ fn ships_levels_collision_sockets_and_clips() {
 }
 
 #[test]
+fn only_generated_ship_files_need_distinct_names() {
+    let source = model();
+    let mut p = profile::load("engine-a").unwrap();
+    p.naming.lod_file = "{name}.glb".into();
+    let error = ship(&source, &p, &options()).err().unwrap();
+    assert!(error.contains("ball.glb"), "{error}");
+
+    // one file on Windows, though the letters differ in case
+    let mut same = profile::load("engine-a").unwrap();
+    same.naming.collision_file = "{name}_LOD0.glb".into();
+    let error = ship(&source, &same, &options()).err().unwrap();
+    assert!(error.contains("ball_LOD0.glb"), "{error}");
+
+    p.kind.get_mut("prop").unwrap().lods.truncate(1);
+    p.naming.collision_file = "{name}.preview_col.glb".into();
+    let done = ship(&source, &p, &options()).unwrap();
+    assert_eq!(done.files.len(), 3);
+    let preview = Options { preview: true, ..options() };
+    let error = ship(&source, &p, &preview).err().unwrap();
+    assert!(error.contains("ball.preview_col.glb"), "{error}");
+}
+
+#[test]
 fn second_profile_turns_the_model_and_keeps_one_file() {
     let p = profile::load("engine-b").unwrap();
     let done = ship(&model(), &p, &options()).unwrap();
@@ -701,5 +724,19 @@ fn shared_maps_get_distinct_srgb_normal_and_data_kit_encodings() {
         let bytes = &done.files.iter().find(|(file, _)| file == name).unwrap().1;
         let header = reze_ktx::parse_ktx2_header(bytes).unwrap();
         assert_eq!(header.vk_format, want, "{name}");
+    }
+}
+
+#[test]
+fn ship_output_names_stay_inside_the_output_folder() {
+    let source = model();
+    for name in ["../{name}.col.glb", "meshes/../../{name}.col.glb", "/{name}.col.glb", "C:/{name}.col.glb"] {
+        if !cfg!(windows) && name.starts_with("C:") {
+            continue;
+        }
+        let mut p = profile::load("engine-a").unwrap();
+        p.naming.collision_file = name.into();
+        let error = ship(&source, &p, &options()).err().unwrap_or_else(|| panic!("{name} was accepted"));
+        assert!(error.contains("ball.col.glb"), "{error}");
     }
 }

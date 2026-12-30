@@ -39,6 +39,22 @@ pub enum CanonicalBone {
     RightLowerLeg,
     RightFoot,
     RightToe,
+    FrontLeftUpperLeg,
+    FrontLeftLowerLeg,
+    FrontLeftFoot,
+    FrontLeftToe,
+    FrontRightUpperLeg,
+    FrontRightLowerLeg,
+    FrontRightFoot,
+    FrontRightToe,
+    BackLeftUpperLeg,
+    BackLeftLowerLeg,
+    BackLeftFoot,
+    BackLeftToe,
+    BackRightUpperLeg,
+    BackRightLowerLeg,
+    BackRightFoot,
+    BackRightToe,
 }
 
 impl CanonicalBone {
@@ -58,6 +74,15 @@ impl CanonicalBone {
             )),
             Side::Center => None,
         }
+    }
+
+    pub fn quad_leg_chains() -> [(Self, Self, Self, Self); 4] {
+        [
+            (Self::FrontLeftUpperLeg, Self::FrontLeftLowerLeg, Self::FrontLeftFoot, Self::FrontLeftToe),
+            (Self::FrontRightUpperLeg, Self::FrontRightLowerLeg, Self::FrontRightFoot, Self::FrontRightToe),
+            (Self::BackLeftUpperLeg, Self::BackLeftLowerLeg, Self::BackLeftFoot, Self::BackLeftToe),
+            (Self::BackRightUpperLeg, Self::BackRightLowerLeg, Self::BackRightFoot, Self::BackRightToe),
+        ]
     }
 }
 
@@ -214,8 +239,8 @@ pub fn canonicalize_bone_name(raw: &str) -> Option<CanonicalBone> {
             Some(CanonicalBone::Chest)
         }
         (_, "upperchest" | "spine4" | "spine04") => Some(CanonicalBone::UpperChest),
-        (_, "neck" | "neck1" | "neck01") => Some(CanonicalBone::Neck),
-        (_, "head" | "skull" | "cranium") => Some(CanonicalBone::Head),
+        (_, "neck" | "neck0" | "neck1" | "neck01") => Some(CanonicalBone::Neck),
+        (_, "head" | "head0" | "skull" | "cranium") => Some(CanonicalBone::Head),
 
         (Side::Left, "shoulder" | "clavicle" | "collar") => Some(CanonicalBone::LeftShoulder),
         (Side::Right, "shoulder" | "clavicle" | "collar") => Some(CanonicalBone::RightShoulder),
@@ -251,25 +276,75 @@ pub fn canonicalize_bone_name(raw: &str) -> Option<CanonicalBone> {
             Some(CanonicalBone::RightLowerLeg)
         }
 
-        (Side::Left, "foot" | "ankle") => Some(CanonicalBone::LeftFoot),
-        (Side::Right, "foot" | "ankle") => Some(CanonicalBone::RightFoot),
+        (Side::Left, "foot" | "ankle" | "legfoot") => Some(CanonicalBone::LeftFoot),
+        (Side::Right, "foot" | "ankle" | "legfoot") => Some(CanonicalBone::RightFoot),
 
-        (Side::Left, "toe" | "toes" | "toebase" | "ball" | "foottoe" | "toetip") => {
+        (Side::Left, "toe" | "toes" | "toebase" | "ball" | "foottoe" | "toetip" | "legtoes" | "legtoe") => {
             Some(CanonicalBone::LeftToe)
         }
-        (Side::Right, "toe" | "toes" | "toebase" | "ball" | "foottoe" | "toetip") => {
+        (Side::Right, "toe" | "toes" | "toebase" | "ball" | "foottoe" | "toetip" | "legtoes" | "legtoe") => {
             Some(CanonicalBone::RightToe)
+        }
+
+        // Quadruped front legs (e.g. front_upper_l, fore_thigh_r, fl_upper, frontleg_lower_l).
+        (Side::Left, "frontupper" | "frontlegupper" | "frontthigh" | "foreupper" | "forelegupper" | "forethigh" | "flupper" | "flthigh") => {
+            Some(CanonicalBone::FrontLeftUpperLeg)
+        }
+        (Side::Right, "frontupper" | "frontlegupper" | "frontthigh" | "foreupper" | "forelegupper" | "forethigh" | "frupper" | "frthigh") => {
+            Some(CanonicalBone::FrontRightUpperLeg)
+        }
+        (Side::Left, "frontlower" | "frontleglower" | "frontshin" | "forelower" | "foreleglower" | "foreshin" | "fllower" | "flshin") => {
+            Some(CanonicalBone::FrontLeftLowerLeg)
+        }
+        (Side::Right, "frontlower" | "frontleglower" | "frontshin" | "forelower" | "foreleglower" | "foreshin" | "frlower" | "frshin") => {
+            Some(CanonicalBone::FrontRightLowerLeg)
+        }
+        (Side::Left, "frontfoot" | "frontlegfoot" | "frontankle" | "frontpaw" | "forefoot" | "forelegfoot" | "forepaw" | "flfoot" | "flpaw") => {
+            Some(CanonicalBone::FrontLeftFoot)
+        }
+        (Side::Right, "frontfoot" | "frontlegfoot" | "frontankle" | "frontpaw" | "forefoot" | "forelegfoot" | "forepaw" | "frfoot" | "frpaw") => {
+            Some(CanonicalBone::FrontRightFoot)
+        }
+        (Side::Left, "fronttoe" | "fronttoes" | "frontlegtoes" | "foretoe" | "foretoes" | "fltoe" | "fltoes") => {
+            Some(CanonicalBone::FrontLeftToe)
+        }
+        (Side::Right, "fronttoe" | "fronttoes" | "frontlegtoes" | "foretoe" | "foretoes" | "frtoe" | "frtoes") => {
+            Some(CanonicalBone::FrontRightToe)
+        }
+
+        // Quadruped back/hind legs (e.g. back_upper_l, hind_thigh_r, rear_lower_l).
+        (Side::Left, "backupper" | "backlegupper" | "backthigh" | "hindupper" | "hindlegupper" | "hindthigh" | "rearupper" | "rearlegupper" | "rearthigh" | "blupper" | "blthigh") => {
+            Some(CanonicalBone::BackLeftUpperLeg)
+        }
+        (Side::Right, "backupper" | "backlegupper" | "backthigh" | "hindupper" | "hindlegupper" | "hindthigh" | "rearupper" | "rearlegupper" | "rearthigh" | "brupper" | "brthigh") => {
+            Some(CanonicalBone::BackRightUpperLeg)
+        }
+        (Side::Left, "backlower" | "backleglower" | "backshin" | "hindlower" | "hindleglower" | "hindshin" | "rearlower" | "rearleglower" | "rearshin" | "bllower" | "blshin") => {
+            Some(CanonicalBone::BackLeftLowerLeg)
+        }
+        (Side::Right, "backlower" | "backleglower" | "backshin" | "hindlower" | "hindleglower" | "hindshin" | "rearlower" | "rearleglower" | "rearshin" | "brlower" | "brshin") => {
+            Some(CanonicalBone::BackRightLowerLeg)
+        }
+        (Side::Left, "backfoot" | "backlegfoot" | "backankle" | "backpaw" | "hindfoot" | "hindlegfoot" | "hindpaw" | "rearfoot" | "rearlegfoot" | "rearpaw" | "blfoot" | "blpaw") => {
+            Some(CanonicalBone::BackLeftFoot)
+        }
+        (Side::Right, "backfoot" | "backlegfoot" | "backankle" | "backpaw" | "hindfoot" | "hindlegfoot" | "hindpaw" | "rearfoot" | "rearlegfoot" | "rearpaw" | "brfoot" | "brpaw") => {
+            Some(CanonicalBone::BackRightFoot)
+        }
+        (Side::Left, "backtoe" | "backtoes" | "backlegtoes" | "hindtoe" | "hindtoes" | "reartoe" | "reartoes" | "bltoe" | "bltoes") => {
+            Some(CanonicalBone::BackLeftToe)
+        }
+        (Side::Right, "backtoe" | "backtoes" | "backlegtoes" | "hindtoe" | "hindtoes" | "reartoe" | "reartoes" | "brtoe" | "brtoes") => {
+            Some(CanonicalBone::BackRightToe)
         }
         _ => None,
     }
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    s.get(..prefix.len())
+        .filter(|h| h.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 fn extract_side(lower: &str) -> (Side, String) {
@@ -424,10 +499,14 @@ fn average_leg_length(rig: &SourceRig, roles: &BTreeMap<CanonicalBone, usize>) -
     let (w_pos, _) = rig.rest_world_transforms();
     let mut sum = 0.0;
     let mut count = 0usize;
-    for side in [Side::Left, Side::Right] {
-        let Some((thigh, shin, foot, _)) = CanonicalBone::leg_chain(side) else {
-            continue;
-        };
+    let all = [
+        CanonicalBone::leg_chain(Side::Left),
+        CanonicalBone::leg_chain(Side::Right),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(CanonicalBone::quad_leg_chains());
+    for (thigh, shin, foot, _) in all {
         if let (Some(&u), Some(&l), Some(&f)) = (roles.get(&thigh), roles.get(&shin), roles.get(&foot))
         {
             let len = w_pos[u].distance(w_pos[l]) + w_pos[l].distance(w_pos[f]);
@@ -499,17 +578,14 @@ pub fn retarget_clip(
     let sole_drop_l = derive_sole_drop(tgt_rig, &tgt_rest_pos, &tgt_role_idx, Side::Left, cfg.foot_lock.sole_offset_y);
     let sole_drop_r = derive_sole_drop(tgt_rig, &tgt_rest_pos, &tgt_role_idx, Side::Right, cfg.foot_lock.sole_offset_y);
     let sole_drop_avg = 0.5 * (sole_drop_l + sole_drop_r);
+    let active_chains = resolve_all_leg_chains(tgt_rig, &tgt_rest_pos, &tgt_role_idx, cfg.foot_lock.sole_offset_y);
 
     // Optional ground offset so target rest pose places soles on `floor_y`.
     let rest_ground_shift_y = if cfg.normalize_ground_height {
         let floor_y = cfg.foot_lock.contact.floor_y;
         let mut lowest_sole = f64::INFINITY;
-        for (side, drop) in [(Side::Left, sole_drop_l), (Side::Right, sole_drop_r)] {
-            if let Some((_, _, foot_role, _)) = CanonicalBone::leg_chain(side) {
-                if let Some(&fi) = tgt_role_idx.get(&foot_role) {
-                    lowest_sole = lowest_sole.min(tgt_rest_pos[fi].y - drop);
-                }
-            }
+        for c in &active_chains {
+            lowest_sole = lowest_sole.min(tgt_rest_pos[c.chain.ankle].y - c.sole_drop);
         }
         if lowest_sole.is_finite() {
             floor_y - lowest_sole
@@ -613,57 +689,60 @@ pub fn retarget_clip(
 
     let mut left_contacts = Vec::new();
     let mut right_contacts = Vec::new();
+    let mut all_chain_contacts: Vec<Vec<ContactSegment>> = vec![Vec::new(); active_chains.len()];
     let mut pelvis_drop_max_m = 0.0_f64;
     let mut all_stance_reachable = true;
 
-    if cfg.foot_lock.enabled {
+    if cfg.foot_lock.enabled && !active_chains.is_empty() {
         // Compute adaptive contact heights relative to leg size so short/tall rigs behave equally well.
         let mut contact_cfg = cfg.foot_lock.contact;
-        if let Some(leg) = left_chain.or(right_chain) {
-            let leg_len = tgt_rest_pos[leg.hip].distance(tgt_rest_pos[leg.knee])
-                + tgt_rest_pos[leg.knee].distance(tgt_rest_pos[leg.ankle]);
-            let scale = (leg_len / 0.90).clamp(0.4, 2.5);
-            contact_cfg.touch_height_m *= scale;
-            contact_cfg.release_height_m *= scale;
-            contact_cfg.lock_speed_mps *= scale;
-            contact_cfg.unlock_speed_mps *= scale;
+        let first_leg = active_chains[0].chain;
+        let leg_len = tgt_rest_pos[first_leg.hip].distance(tgt_rest_pos[first_leg.knee])
+            + tgt_rest_pos[first_leg.knee].distance(tgt_rest_pos[first_leg.ankle]);
+        let scale = (leg_len / 0.90).clamp(0.4, 2.5);
+        contact_cfg.touch_height_m *= scale;
+        contact_cfg.release_height_m *= scale;
+        contact_cfg.lock_speed_mps *= scale;
+        contact_cfg.unlock_speed_mps *= scale;
+
+        for (ci, spec) in active_chains.iter().enumerate() {
+            let ankles: Vec<DVec3> = fk_frames.iter().map(|fk| fk.positions[spec.chain.ankle]).collect();
+            let segs = detect_foot_contacts(&ankles, &frame_times_s, spec.sole_drop, contact_cfg);
+            if spec.side == Side::Left {
+                left_contacts.extend_from_slice(&segs);
+            } else if spec.side == Side::Right {
+                right_contacts.extend_from_slice(&segs);
+            }
+            all_chain_contacts[ci] = segs;
         }
 
-        if let Some(lc) = left_chain {
-            let ankles: Vec<DVec3> = fk_frames.iter().map(|fk| fk.positions[lc.ankle]).collect();
-            left_contacts = detect_foot_contacts(&ankles, &frame_times_s, sole_drop_l, contact_cfg);
-        }
-        if let Some(rc) = right_chain {
-            let ankles: Vec<DVec3> = fk_frames.iter().map(|fk| fk.positions[rc.ankle]).collect();
-            right_contacts = detect_foot_contacts(&ankles, &frame_times_s, sole_drop_r, contact_cfg);
-        }
-
-        let left_sched = build_lock_schedule(f_count, &left_contacts, contact_cfg.ease_frames);
-        let right_sched = build_lock_schedule(f_count, &right_contacts, contact_cfg.ease_frames);
+        let scheds: Vec<Vec<(f64, Option<DVec3>)>> = all_chain_contacts
+            .iter()
+            .map(|segs| build_lock_schedule(f_count, segs, contact_cfg.ease_frames))
+            .collect();
 
         // Estimate forward knee pole from target rest pose (or +Z default).
-        let default_pole_fwd = estimate_forward_axis(tgt_rig, &tgt_rest_pos, left_chain, right_chain);
-        let mut prev_pole_l = default_pole_fwd;
-        let mut prev_pole_r = default_pole_fwd;
+        let default_pole_fwd = estimate_forward_axis(
+            tgt_rig,
+            &tgt_rest_pos,
+            active_chains.iter().find(|s| s.side == Side::Left).map(|s| s.chain),
+            active_chains.iter().find(|s| s.side == Side::Right).map(|s| s.chain),
+        );
+        let mut prev_poles = vec![default_pole_fwd; active_chains.len()];
 
         for f in 0..f_count {
-            let lw = left_sched[f];
-            let rw = right_sched[f];
             let raw_fk = fk_frames[f].clone();
 
-            // Optional pelvis drop so double-stance locked anchors stay strictly within leg reach.
+            // Optional pelvis drop so double/quad-stance locked anchors stay strictly within leg reach.
             let mut pelvis_drop_y = 0.0_f64;
             if cfg.foot_lock.allow_pelvis_drop {
-                for (chain_opt, (w, anchor_opt), _) in [
-                    (left_chain, lw, sole_drop_l),
-                    (right_chain, rw, sole_drop_r),
-                ] {
-                    let (Some(chain), Some(anchor)) = (chain_opt, anchor_opt) else {
-                        continue;
-                    };
+                for (ci, spec) in active_chains.iter().enumerate() {
+                    let (w, anchor_opt) = scheds[ci][f];
+                    let Some(anchor) = anchor_opt else { continue };
                     if w <= 0.0 {
                         continue;
                     }
+                    let chain = spec.chain;
                     let l1 = tgt_rest_pos[chain.hip].distance(tgt_rest_pos[chain.knee]);
                     let l2 = tgt_rest_pos[chain.knee].distance(tgt_rest_pos[chain.ankle]);
                     let max_reach = (l1 + l2) * 0.998;
@@ -698,14 +777,13 @@ pub fn retarget_clip(
             // Re-run FK after pelvis drop.
             let mut fk = compute_fk(tgt_rig, &local_t_frames[f], &local_q_frames[f]);
 
-            // Solve left & right legs with exact law-of-cosines 2-bone IK.
-            for (chain_opt, (w, anchor_opt), prev_pole, sole_drop) in [
-                (left_chain, lw, &mut prev_pole_l, sole_drop_l),
-                (right_chain, rw, &mut prev_pole_r, sole_drop_r),
-            ] {
-                let Some(chain) = chain_opt else {
-                    continue;
-                };
+            // Solve every active leg (biped 2 legs or quadruped 4 legs) with exact law-of-cosines 2-bone IK.
+            for (ci, spec) in active_chains.iter().enumerate() {
+                let chain = spec.chain;
+                let (w, anchor_opt) = scheds[ci][f];
+                let prev_pole = &mut prev_poles[ci];
+                let sole_drop = spec.sole_drop;
+
                 let hip = fk.positions[chain.hip];
                 let raw_knee = fk.positions[chain.knee];
                 let raw_ankle = fk.positions[chain.ankle];
@@ -786,23 +864,37 @@ pub fn retarget_clip(
         &local_q_frames,
     )?;
 
-    let diagnostics = evaluate_metrics(
-        tgt_rig,
-        &fk_frames,
-        &frame_times_s,
-        left_chain,
-        right_chain,
-        &left_contacts,
-        &right_contacts,
-        sole_drop_avg,
-        sole_drop_l,
-        sole_drop_r,
-        cfg.foot_lock.contact.floor_y,
-        mapping.target_to_source.len(),
-        mapping.leg_length_ratio,
-        pelvis_drop_max_m,
-        all_stance_reachable,
-    );
+    let diagnostics = if left_chain.is_none() && right_chain.is_none() && !active_chains.is_empty() {
+        evaluate_metrics_multi(
+            tgt_rig,
+            &fk_frames,
+            &active_chains,
+            &all_chain_contacts,
+            cfg.foot_lock.contact.floor_y,
+            mapping.target_to_source.len(),
+            mapping.leg_length_ratio,
+            pelvis_drop_max_m,
+            all_stance_reachable,
+        )
+    } else {
+        evaluate_metrics(
+            tgt_rig,
+            &fk_frames,
+            &frame_times_s,
+            left_chain,
+            right_chain,
+            &left_contacts,
+            &right_contacts,
+            sole_drop_avg,
+            sole_drop_l,
+            sole_drop_r,
+            cfg.foot_lock.contact.floor_y,
+            mapping.target_to_source.len(),
+            mapping.leg_length_ratio,
+            pelvis_drop_max_m,
+            all_stance_reachable,
+        )
+    };
 
     Ok(RetargetResult {
         clip,
@@ -983,6 +1075,152 @@ struct LegChain {
     hip: usize,
     knee: usize,
     ankle: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveLegSpec {
+    chain: LegChain,
+    side: Side,
+    sole_drop: f64,
+}
+
+fn resolve_all_leg_chains(
+    rig: &SourceRig,
+    rest_pos: &[DVec3],
+    roles: &BTreeMap<CanonicalBone, usize>,
+    override_drop: Option<f64>,
+) -> Vec<ActiveLegSpec> {
+    let mut out = Vec::new();
+    let drop_of = |foot_i: usize, toe_opt: Option<usize>| -> f64 {
+        if let Some(d) = override_drop {
+            return d.max(0.0);
+        }
+        if let Some(ti) = toe_opt {
+            return (rest_pos[foot_i].y - rest_pos[ti].y).max(0.0);
+        }
+        if let Some(end) = rig.bones[foot_i].end_offset {
+            return (-end[1]).max(0.0);
+        }
+        0.0
+    };
+    for side in [Side::Left, Side::Right] {
+        if let Some((u, l, f, t)) = CanonicalBone::leg_chain(side) {
+            if let (Some(&hip), Some(&knee), Some(&ankle)) = (roles.get(&u), roles.get(&l), roles.get(&f)) {
+                out.push(ActiveLegSpec {
+                    chain: LegChain { hip, knee, ankle },
+                    side,
+                    sole_drop: drop_of(ankle, roles.get(&t).copied()),
+                });
+            }
+        }
+    }
+    if out.is_empty() {
+        for (idx, (u, l, f, t)) in CanonicalBone::quad_leg_chains().into_iter().enumerate() {
+            if let (Some(&hip), Some(&knee), Some(&ankle)) = (roles.get(&u), roles.get(&l), roles.get(&f)) {
+                let side = if idx % 2 == 0 { Side::Left } else { Side::Right };
+                out.push(ActiveLegSpec {
+                    chain: LegChain { hip, knee, ankle },
+                    side,
+                    sole_drop: drop_of(ankle, roles.get(&t).copied()),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_metrics_multi(
+    tgt_rig: &SourceRig,
+    fk_frames: &[FkPose],
+    chains: &[ActiveLegSpec],
+    contacts: &[Vec<ContactSegment>],
+    floor_y: f64,
+    mapped_bones: usize,
+    leg_length_ratio: f64,
+    pelvis_drop_max_m: f64,
+    all_stance_reachable: bool,
+) -> RetargetDiagnostics {
+    let mut max_bone_length_drift_m = 0.0_f64;
+    for fk in fk_frames {
+        for (i, b) in tgt_rig.bones.iter().enumerate() {
+            let Some(p) = b.parent_index else { continue };
+            let rest_len = b.rest_pos().length();
+            let cur_len = fk.positions[i].distance(fk.positions[p]);
+            max_bone_length_drift_m = max_bone_length_drift_m.max((cur_len - rest_len).abs());
+        }
+    }
+    let mut slip_total_m = 0.0_f64;
+    let mut slip_max_m = 0.0_f64;
+    let mut left_segs = 0usize;
+    let mut right_segs = 0usize;
+    let mut left_frames = 0usize;
+    let mut right_frames = 0usize;
+    let mut floor_pen_max_m = 0.0_f64;
+    let mut stance_height_err_max_m = 0.0_f64;
+    let mut max_knee_delta_deg = 0.0_f64;
+    for (spec, segs) in chains.iter().zip(contacts) {
+        if spec.side == Side::Left {
+            left_segs += segs.len();
+        } else {
+            right_segs += segs.len();
+        }
+        for seg in segs {
+            let s = seg.start_frame.min(fk_frames.len());
+            let e = seg.end_frame.min(fk_frames.len().saturating_sub(1));
+            if e < s {
+                continue;
+            }
+            if spec.side == Side::Left {
+                left_frames += e - s + 1;
+            } else {
+                right_frames += e - s + 1;
+            }
+            for f in s..e {
+                let p0 = fk_frames[f].positions[spec.chain.ankle];
+                let p1 = fk_frames[f + 1].positions[spec.chain.ankle];
+                let d = ((p1.x - p0.x).powi(2) + (p1.z - p0.z).powi(2)).sqrt();
+                slip_total_m += d;
+                slip_max_m = slip_max_m.max(d);
+            }
+            for f in s..=e {
+                let sole_y = fk_frames[f].positions[spec.chain.ankle].y - spec.sole_drop;
+                stance_height_err_max_m = stance_height_err_max_m.max((sole_y - floor_y).abs());
+            }
+        }
+        let mut prev_deg: Option<f64> = None;
+        for fk in fk_frames {
+            let sole_y = fk.positions[spec.chain.ankle].y - spec.sole_drop;
+            if sole_y < floor_y {
+                floor_pen_max_m = floor_pen_max_m.max(floor_y - sole_y);
+            }
+            let u = (fk.positions[spec.chain.knee] - fk.positions[spec.chain.hip]).normalize_or_zero();
+            let l = (fk.positions[spec.chain.ankle] - fk.positions[spec.chain.knee]).normalize_or_zero();
+            let deg = u.dot(l).clamp(-1.0, 1.0).acos().to_degrees();
+            if let Some(p) = prev_deg {
+                max_knee_delta_deg = max_knee_delta_deg.max((deg - p).abs());
+            }
+            prev_deg = Some(deg);
+        }
+    }
+    RetargetDiagnostics {
+        frame_count: fk_frames.len(),
+        mapped_bones,
+        total_target_bones: tgt_rig.bones.len(),
+        leg_length_ratio,
+        left_contact_segments: left_segs,
+        right_contact_segments: right_segs,
+        left_contact_frames: left_frames,
+        right_contact_frames: right_frames,
+        max_bone_length_drift_mm: max_bone_length_drift_m * 1000.0,
+        stance_foot_slip_total_mm: slip_total_m * 1000.0,
+        stance_foot_slip_max_mm_per_frame: slip_max_m * 1000.0,
+        floor_penetration_max_mm: floor_pen_max_m * 1000.0,
+        stance_sole_height_err_max_mm: stance_height_err_max_m * 1000.0,
+        knee_angle_max_deg_per_frame: max_knee_delta_deg,
+        pelvis_drop_max_mm: pelvis_drop_max_m * 1000.0,
+        all_stance_reachable,
+    }
 }
 
 fn resolve_leg_chain(roles: &BTreeMap<CanonicalBone, usize>, side: Side) -> Option<LegChain> {
@@ -1222,5 +1460,21 @@ fn evaluate_metrics(
         knee_angle_max_deg_per_frame: max_knee_delta_deg,
         pelvis_drop_max_mm: pelvis_drop_max_m * 1000.0,
         all_stance_reachable,
+    }
+}
+
+#[cfg(test)]
+mod unicode_tests {
+    use super::*;
+
+    #[test]
+    fn strip_prefix_ci_never_panics_on_utf8_boundaries() {
+        assert_eq!(strip_prefix_ci("L_足", "left"), None);
+        assert_eq!(strip_prefix_ci("骨盤", "pelvis"), None);
+        assert_eq!(strip_prefix_ci("左", "l_"), None);
+        assert_eq!(strip_prefix_ci("L_足", "l_"), Some("足"));
+        assert_eq!(strip_prefix_ci("Left_足", "left_"), Some("足"));
+        assert_eq!(canonicalize_bone_name("L_足"), None);
+        assert_eq!(canonicalize_bone_name("骨盤"), None);
     }
 }

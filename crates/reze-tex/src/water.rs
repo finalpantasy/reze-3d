@@ -122,10 +122,20 @@ let l = (sx * sx + sz * sz + 1.0).sqrt();
             let pool = tint.unwrap_or([0.23, 0.19, 0.14]).map(|c| c * (1.0 + silt * 0.5));
             let damp = smooth(0.01, 0.08, edge);
             let ground = mud.map(|c| c * (1.0 - 0.4 * damp));
+            let mud_normal = [stone * 0.5 + grit * 0.4, 1.0, grit * 0.5 - stone * 0.3];
             return Water {
                 color: mix(ground, pool, water),
                 rough: lerp(0.85 - 0.6 * damp + grit * 0.2, 0.03, water),
-                normal: if water > 0.5 { normal } else { [stone * 0.5 + grit * 0.4, 1.0, grit * 0.5 - stone * 0.3] },
+                // The colour and roughness describe a soft wet edge. Fade its
+                // bump detail over the same coverage instead of cutting at 50%.
+                // Leave completely dry and flooded normals bit-for-bit alone.
+                normal: if water <= 0.0 {
+                    mud_normal
+                } else if water >= 1.0 {
+                    normal
+                } else {
+                    mix(mud_normal, normal, water)
+                },
             };
         }
         let under = (d * 0.55 + silt * depth.min(0.7) * 0.4 + stone * 0.05).max(0.0).min(depth);
@@ -163,4 +173,86 @@ fn mix(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::finish::norm;
+
+    fn rectangle(width: f32, length: f32) -> MeshData {
+        MeshData {
+            positions: vec![[0.0, 0.0, 0.0], [0.0, 0.0, length], [width, 0.0, length], [width, 0.0, 0.0]],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            normals: vec![[0.0, 1.0, 0.0]; 4],
+            uvs: vec![[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            mat_slots: vec![0; 2],
+            ..Default::default()
+        }
+    }
+
+    // Reconstruct the authored coverage field, not the normal interpolation.
+    fn coverage(shore: &Shore, p: [f32; 3], seed: u64) -> f32 {
+        let grit = noise3(p.map(|x| x / 0.006), seed + 22) - 0.5;
+        let edge = shore.distance(p[0], p[2])
+            + (fbm3(p, 0.045, 4, seed + 30) - 0.5) * 0.11 + grit * 0.01;
+        smooth(0.09, 0.13, edge)
+    }
+
+    fn gap(a: [f32; 3], b: [f32; 3]) -> f32 {
+        (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+    }
+
+    #[test]
+    fn puddle_normal_has_no_hard_switch_inside_soft_wet_edge() {
+        // Find actual crossings of the coverage=.5 contour from the edge
+        // toward the center, in both choices of the shore's long axis.
+        let mut worst = 0.0f32;
+        let mut crossings = 0;
+        for (width, length) in [(1.2, 0.8), (0.8, 1.2)] {
+            let shore = Shore::new(&rectangle(width, length));
+            for seed in [1, 9, 17, 113] {
+                for i in 0..8 {
+                    let z = length * (0.22 + i as f32 * 0.08);
+                    let p = |x| [x, 0.0, z];
+                    let (mut lo, mut hi) = (0.0, 0.24);
+                    assert_eq!(coverage(&shore, p(lo), seed), 0.0);
+                    assert!(coverage(&shore, p(hi), seed) > 0.5);
+                    // Bracket one true crossing even if the contour meanders.
+                    for _ in 0..17 {
+                        let mid = (lo + hi) * 0.5;
+                        if coverage(&shore, p(mid), seed) > 0.5 { hi = mid; } else { lo = mid; }
+                    }
+                    assert!(coverage(&shore, p(lo), seed) <= 0.5);
+                    assert!(coverage(&shore, p(hi), seed) > 0.5);
+                    let a = shore.shade("puddle", p(lo), 0.03, None, seed);
+                    let b = shore.shade("puddle", p(hi), 0.03, None, seed);
+                    assert!(gap(a.color, b.color) < 0.004);
+                    assert!((a.rough - b.rough).abs() < 0.004);
+                    worst = worst.max(gap(norm(a.normal), norm(b.normal)));
+                    crossings += 1;
+                }
+            }
+        }
+        assert_eq!(crossings, 64);
+        eprintln!("puddle edge: {crossings} crossings, largest normal chord jump {worst:.7}");
+        assert!(worst < 0.004, "hard normal jump {worst} across adjacent soft wet samples");
+    }
+
+    #[test]
+    fn fully_dry_puddle_retains_original_mud_detail() {
+        let shore = Shore::new(&rectangle(1.2, 0.8));
+        for seed in [1, 9, 17, 113] {
+            for i in 0..16 {
+                let p = [0.0, 0.0, 0.8 * i as f32 / 16.0];
+                assert_eq!(coverage(&shore, p, seed), 0.0);
+                let stone = fbm3(p, 0.028, 3, seed + 21) - 0.5;
+                let grit = noise3(p.map(|x| x / 0.006), seed + 22) - 0.5;
+                assert_eq!(
+                    shore.shade("puddle", p, 0.03, None, seed).normal,
+                    [stone * 0.5 + grit * 0.4, 1.0, grit * 0.5 - stone * 0.3]
+                );
+            }
+        }
+    }
 }

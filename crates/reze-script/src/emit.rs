@@ -9,6 +9,8 @@ use crate::places::{Geometry, LINE};
 use crate::share::{self, Share};
 
 const UNPAINTED: &str = "unpainted";
+/// The mark `unseen()` leaves on a face.
+pub(crate) const UNSEEN_MARK: &str = "~unseen";
 
 /// The kind of look in a material id (`paint_b3b7ba_34_100` is paint), for short mesh names.
 pub(crate) fn word(material: &str) -> &str {
@@ -367,7 +369,18 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
             if let Some(look) = look {
                 let size = look.texture.as_ref().and_then(|t| t["size"].as_u64()).unwrap_or(1024);
                 let skin = format!("{id}_skin");
-                let recipe = json!({"op": "unwrap_uv", "inner": recipe, "tex_size": size, "padding_px": 4});
+                // faces nothing can ever see get half the texels: rays only meet this mesh, which never moves against
+                // itself, so nothing on a hinge or another part hides anything. A see-through or deforming one is left alone
+                let shut = !open && [&look.material["alpha_mode"], &look.material["transmission"]].iter().all(|v| v.is_null())
+                    && look.material["base_color"][3].as_f64().is_none_or(|a| a >= 1.0)
+                    && finish.weight_ops.is_empty() && finish.face_ops.is_empty();
+                let marked = recipe.to_string().contains(UNSEEN_MARK);
+                let mut recipe = json!({"op": "unwrap_uv", "inner": recipe, "tex_size": size, "padding_px": 4});
+                for (word, on) in [("hidden", shut), ("marked", marked)] {
+                    if on {
+                        recipe[word] = json!(true);
+                    }
+                }
                 let closed = !(open || edited(&recipe));
                 out.push(json!({"op": "create_mesh", "id": id, "recipe": recipe, "closed": closed}));
                 out.push(json!({"op": "bake_mesh_textures", "mesh_id": id, "out_texture_id": format!("tex_{id}"), "base_texture_id": format!("~{}", look.id), "size": size}));

@@ -565,7 +565,198 @@ impl Creatures {
                 if self.names.contains(name) {
                     return Err(fail(format!("there is already a clip called '{name}'")));
                 }
-                let seconds = r.number(seconds, PLAIN, "a clip lasts a number of seconds, such as 1.2s")?;
+                if layers.len() == 1 && layers[0].kind == "mocap" {
+                    let l = &layers[0];
+                    let fail = |e: String| format!("line {}: {e}", l.line);
+                    let target_dur = match seconds {
+                        Some(x) => Some(r.number(x, PLAIN, "a clip lasts a number of seconds, such as 1.2s")?),
+                        None => None,
+                    };
+                    let mut file: Option<String> = None;
+                    let mut clip_pick: Option<String> = None;
+                    let mut want_loop = false;
+                    let mut lock_feet = true;
+                    let mut floor_y = 0.0_f64;
+                    let mut unit_scale = 1.0_f64;
+                    let mut up_axis = reze_mocap::UpAxis::Y;
+                    for (k, x) in &l.args {
+                        match k.as_str() {
+                            "file" => match r.eval(x, &mut Vec::new())? {
+                                Val::Text(s) => file = Some(s),
+                                _ => return Err(fail("mocap: file path must be text in quotes".into())),
+                            },
+                            "clip" => match r.eval(x, &mut Vec::new())? {
+                                Val::Text(s) => clip_pick = Some(s),
+                                _ => return Err(fail("mocap: 'clip' must be text in quotes".into())),
+                            },
+                            "loop" => match r.eval(x, &mut Vec::new())? {
+                                Val::Bool(b) => want_loop = b,
+                                Val::Num(n, d) if d == PLAIN => want_loop = n != 0.0,
+                                _ => return Err(fail("mocap: 'loop' must be true or false".into())),
+                            },
+                            "feet" | "lock_feet" => match r.eval(x, &mut Vec::new())? {
+                                Val::Bool(b) => lock_feet = b,
+                                Val::Num(n, d) if d == PLAIN => lock_feet = n != 0.0,
+                                _ => return Err(fail(format!("mocap: '{k}' must be true or false"))),
+                            },
+                            "floor" => match r.eval(x, &mut Vec::new())? {
+                                Val::Num(n, d) if d == LENGTH || (n == 0.0 && d == PLAIN) => floor_y = n,
+                                _ => return Err(fail("mocap: 'floor' must be a length such as 0m".into())),
+                            },
+                            "unit" => match r.eval(x, &mut Vec::new())? {
+                                Val::Num(n, d) if (d == PLAIN || d == LENGTH) && n > 0.0 => unit_scale = n,
+                                _ => return Err(fail("mocap: 'unit' must be a positive number or length such as 1cm".into())),
+                            },
+                            "up" => match r.eval(x, &mut Vec::new())? {
+                                Val::Text(s) if s.eq_ignore_ascii_case("y") => up_axis = reze_mocap::UpAxis::Y,
+                                Val::Text(s) if s.eq_ignore_ascii_case("z") => up_axis = reze_mocap::UpAxis::Z,
+                                _ => return Err(fail("mocap: 'up' must be \"y\" or \"z\"".into())),
+                            },
+                            other => return Err(fail(format!("mocap: unknown option '{other}' (expected file, clip, loop, feet, floor, unit, up)"))),
+                        }
+                    }
+                    let file = file.ok_or_else(|| fail("mocap needs a file path, for example mocap(\"walk.bvh\")".into()))?;
+                    let base_dir = r.files[r.here].dir().ok_or_else(|| fail("mocap: built-in parts can't load files".into()))?;
+                    let full_path = if std::path::Path::new(&file).is_absolute() {
+                        std::path::PathBuf::from(&file)
+                    } else {
+                        base_dir.join(&file)
+                    };
+                    if let Some(s) = full_path.to_str() {
+                        reze_files::used(s);
+                    }
+                    let coords = reze_mocap::CoordinateConfig {
+                        unit_scale: reze_mocap::UnitScale { meters_per_unit: unit_scale },
+                        up_axis,
+                    };
+                    let ext = full_path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let (src_rig, mut src_clip) = if ext == "bvh" {
+                        let bvh = reze_mocap::parse_bvh_file(&full_path, name, coords)
+                            .map_err(|e| fail(format!("mocap '{file}': {e}")))?;
+                        (bvh.rig, bvh.clip)
+                    } else if ext == "glb" || ext == "gltf" {
+                        let asset = reze_mocap::parse_gltf_file(&full_path, coords)
+                            .map_err(|e| fail(format!("mocap '{file}': {e}")))?;
+                        let picked = if let Some(want) = clip_pick.as_deref() {
+                            asset.clips.into_iter().find(|c| c.name == want)
+                                .ok_or_else(|| fail(format!("mocap '{file}' has no clip '{want}'")))?
+                        } else {
+                            asset.clips.into_iter().next()
+                                .ok_or_else(|| fail(format!("mocap '{file}' has no animation clips")))?
+                        };
+                        let track_bones: std::collections::HashSet<&str> =
+                            picked.tracks.iter().map(|t| t.bone.as_str()).collect();
+                        let mut best_overlap = 0usize;
+                        let mut best_rigs: Vec<usize> = Vec::new();
+                        for (ri, r0) in asset.rigs.iter().enumerate() {
+                            let overlap = r0.bones.iter().filter(|b| track_bones.contains(b.name.as_str())).count();
+                            if overlap > best_overlap {
+                                best_overlap = overlap;
+                                best_rigs.clear();
+                                best_rigs.push(ri);
+                            } else if overlap == best_overlap && overlap > 0 {
+                                best_rigs.push(ri);
+                            }
+                        }
+                        let rig_src = if best_rigs.len() > 1 {
+                            return Err(fail(format!(
+                                "mocap '{file}' clip '{}' matches {} skins equally; cannot pick skin unambiguously",
+                                picked.name, best_rigs.len()
+                            )));
+                        } else if let Some(&ri) = best_rigs.first() {
+                            asset.rigs.into_iter().nth(ri).unwrap()
+                        } else {
+                            asset.node_rig
+                        };
+                        (rig_src, picked)
+                    } else {
+                        return Err(fail(format!("mocap supports .bvh, .glb and .gltf files, not '{file}'")));
+                    };
+                    if want_loop {
+                        let blend_w = (src_clip.duration_s * 0.1).clamp(0.02, 0.25);
+                        src_clip = reze_mocap::make_seamless_loop(&src_clip, blend_w)
+                            .map_err(|e| fail(format!("mocap loop: {e}")))?;
+                    }
+                    let mut tgt_bones: Vec<reze_mocap::SourceBone> = rig.bones.iter().map(|b| {
+                        let off = match b.parent {
+                            Some(p) => (b.head - rig.bones[p].head).to_array(),
+                            None => b.head.to_array(),
+                        };
+                        reze_mocap::SourceBone {
+                            name: b.name.clone(),
+                            parent_index: b.parent,
+                            rest_translation: off,
+                            rest_rotation: [0.0, 0.0, 0.0, 1.0],
+                            rest_scale: [1.0, 1.0, 1.0],
+                            end_offset: None,
+                        }
+                    }).collect();
+                    let mut synthetic_bones: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for leg in &rig.legs {
+                        if leg.foot.is_some() {
+                            continue;
+                        }
+                        let lower = &rig.bones[leg.lower];
+                        let off = (leg.ankle - lower.head).to_array();
+                        if (leg.ankle - lower.head).length() <= 1e-6 {
+                            continue;
+                        }
+                        let side_suf = match leg.side {
+                            1 => "_l",
+                            -1 => "_r",
+                            _ => "",
+                        };
+                        let synth_name = format!("{}_foot{side_suf}", leg.pair);
+                        if tgt_bones.iter().any(|b| b.name == synth_name) {
+                            continue;
+                        }
+                        synthetic_bones.insert(synth_name.clone());
+                        tgt_bones.push(reze_mocap::SourceBone {
+                            name: synth_name,
+                            parent_index: Some(leg.lower),
+                            rest_translation: off,
+                            rest_rotation: [0.0, 0.0, 0.0, 1.0],
+                            rest_scale: [1.0, 1.0, 1.0],
+                            end_offset: None,
+                        });
+                    }
+                    let tgt_rig = reze_mocap::SourceRig::new(rig.name.clone(), tgt_bones)
+                        .map_err(|e| fail(format!("mocap skeleton: {e}")))?;
+                    let mut cfg = reze_mocap::RetargetConfig::default();
+                    cfg.foot_lock.enabled = lock_feet;
+                    cfg.foot_lock.contact.floor_y = floor_y;
+                    let mut res = reze_mocap::retarget_clip(&src_rig, &src_clip, &tgt_rig, &cfg)
+                        .map_err(|e| fail(format!("mocap retarget: {e}")))?;
+                    if want_loop {
+                        let blend_w = (res.clip.duration_s * 0.1).clamp(0.02, 0.25);
+                        res.clip = reze_mocap::make_seamless_loop(&res.clip, blend_w)
+                            .map_err(|e| fail(format!("mocap loop: {e}")))?;
+                    }
+                    let dur = target_dur.unwrap_or(res.clip.duration_s).max(1e-6);
+                    let scale_t = if res.clip.duration_s > 1e-9 { dur / res.clip.duration_s } else { 1.0 };
+                    let mut tracks = Vec::new();
+                    for tr in &res.clip.tracks {
+                        if synthetic_bones.contains(&tr.bone) {
+                            continue;
+                        }
+                        if !tr.translations.is_empty() {
+                            let keys: Vec<Value> = tr.translations.iter()
+                                .map(|k| json!({"time_s": neat(k.time_s * scale_t), "value": k.value.map(neat)}))
+                                .collect();
+                            tracks.push(json!({"node_id": format!("{}::{}", rig.name, tr.bone), "path": "translation", "keyframes": keys}));
+                        }
+                        if !tr.rotations.is_empty() {
+                            let keys: Vec<Value> = tr.rotations.iter()
+                                .map(|k| json!({"time_s": neat(k.time_s * scale_t), "value": k.value.map(neat)}))
+                                .collect();
+                            tracks.push(json!({"node_id": format!("{}::{}", rig.name, tr.bone), "path": "rotation", "keyframes": keys}));
+                        }
+                    }
+                    self.clips.push(json!({"op": "create_clip", "id": name, "duration_s": neat(dur), "tracks": tracks}));
+                    self.names.push(name.clone());
+                    return Ok(());
+                }
+                let seconds = r.number(seconds.as_ref().unwrap(), PLAIN, "a clip lasts a number of seconds, such as 1.2s")?;
                 let mut made = Vec::new();
                 for l in layers {
                     let fail = |e: String| format!("line {}: {e}", l.line);

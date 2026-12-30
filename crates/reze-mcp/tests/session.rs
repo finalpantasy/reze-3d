@@ -21,11 +21,57 @@ fn call(server: &mut Server, name: &str, args: Value) -> (String, Option<String>
     (content[0]["text"].as_str().unwrap().to_string(), picture, failed)
 }
 
+/// A private directory per test worker. Never take ownership of REZE_MCP_OUT.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let i = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("reze-mcp-test-{}-{i}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create test directory: {e}"),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn scratch() -> PathBuf {
-    let dir = std::env::var_os("REZE_MCP_OUT")
-        .map_or_else(|| std::env::temp_dir().join(format!("reze-mcp-test-{}", std::process::id())), PathBuf::from);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+    if let Some(out) = std::env::var_os("REZE_MCP_OUT") {
+        let dir = PathBuf::from(out);
+        std::fs::create_dir_all(&dir).unwrap();
+        return dir;
+    }
+    thread_local! { static DIR: Scratch = Scratch::new(); }
+    DIR.with(|d| d.0.clone())
+}
+
+#[test]
+fn temporary_session_models_are_released_but_requested_outputs_stay() {
+    let dir = std::thread::spawn(|| {
+        let dir = scratch();
+        assert_eq!(scratch(), dir);
+        if std::env::var_os("REZE_MCP_OUT").is_none() {
+            std::fs::write(dir.join("test.glb"), b"model").unwrap();
+        }
+        dir
+    }).join().unwrap();
+    if let Some(out) = std::env::var_os("REZE_MCP_OUT") {
+        assert_eq!(dir, PathBuf::from(out));
+        assert!(dir.is_dir());
+    } else {
+        assert!(!dir.exists(), "the worker left its models in {}", dir.display());
+    }
 }
 
 #[test]

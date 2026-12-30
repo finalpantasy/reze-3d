@@ -145,3 +145,36 @@ fn deep_water_keeps_its_depth() {
     assert!(apart(&lake(10.0), &lake(12.0)) > 0.3);
     assert!(apart(&lake(12.0), &lake(40.0)) > 3.0);
 }
+
+fn check_flat_scan(size: u32) {
+    let root = std::env::temp_dir().join(format!("reze-color-only-{}-{size}", std::process::id()));
+    let folder = root.join("paint");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(root.join("manifest.json"), r#"{"materials":[
+        {"name":"paint","size_m":[1,1],"px":256,"maps":{"color":"tone.jpg"}}
+    ]}"#).unwrap();
+    std::fs::write(folder.join("tone.jpg"), stripes(210)).unwrap();
+    let path = folder.to_string_lossy().replace('\\', "/");
+    let recipe = serde_json::from_value(serde_json::json!({
+        "kind":"mat", "name":"scan", "path":path, "repeat":1.0
+    })).unwrap();
+    let maps = reze_tex::recipes::generate_raw_maps(size, &recipe);
+    std::fs::remove_dir_all(root).unwrap();
+    let s = size as usize;
+    let first = s / 32 * 3;
+    assert_ne!(maps.albedo_rgb[first], maps.albedo_rgb[3 * first]);
+    assert_eq!(maps.normal_rgb.len(), s * s * 3);
+    assert!(maps.normal_rgb.chunks_exact(3).all(|v| v == [128, 128, 255]));
+}
+
+#[test]
+fn color_only_scan_has_neutral_normals() {
+    check_flat_scan(256);
+}
+
+#[test]
+#[ignore = "4K color-only scan capacity probe, run with one Rayon worker"]
+fn four_k_scan_without_height_has_a_flat_normal_at_every_texel() {
+    check_flat_scan(4096);
+}

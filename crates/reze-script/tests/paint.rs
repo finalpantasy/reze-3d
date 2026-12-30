@@ -246,6 +246,35 @@ fn the_line_being_read_is_known() {
 }
 
 #[test]
+fn worn_says_how_much_each_place_is_used() {
+    let on = |s: &str| layers(&format!("let m = ramp(\"up\", 0m, 1m)\nshow box(1m,1m,1m) |> paint(\"#dddddd\") |> {s}"));
+    let l = on("worn(0.5)");
+    assert_eq!((l.len(), l[0]["kind"].as_str(), l[0]["amount"].as_f64()), (1, Some("worn"), Some(0.5)));
+    // a half as a rule, the whole where it is touched
+    assert_eq!(l[0]["coat"]["mask"]["times"][0].as_f64(), Some(0.5));
+    let touched = on("worn(0.6, \"#803010\", touch: m)");
+    assert!(touched[0]["color"].is_array());
+    assert_eq!(touched[0]["coat"]["mask"]["not"]["times"][0].as_f64(), Some(0.5));
+    assert!(touched[0]["coat"]["mask"].to_string().contains("ramp"));
+    // held to a place by a coat, which scales that share
+    let held = on("coat(facing(\"up\", 30deg), worn(0.5, touch: m))");
+    assert_eq!(held.len(), 1);
+    assert!(held[0]["coat"]["look"].is_null());
+    let both = held[0]["coat"]["mask"]["both"].to_string();
+    assert!(both.contains("facing") && both.contains("ramp"), "{both}");
+    // the paint moves with the shape
+    let moved = on("worn(0.5, touch: m) |> move(0m, 2m, 0m)");
+    assert!((moved[0]["coat"]["frame"][7].as_f64().expect("a frame") + 1.5).abs() < 0.51, "{}", moved[0]);
+    for (s, says) in [("worn(3)", "0 to 1"), ("worn(0.5, tuch: m)", "tuch"), ("worn(0.5, touch: 3)", "touch")] {
+        let e = wrong(&format!("let m = ramp(\"up\", 0m, 1m)\nshow box(1m,1m,1m) |> paint(\"#dddddd\") |> {s}"));
+        assert!(e.contains(says), "{e}");
+    }
+    // a script's own worn() still wins
+    let own = layers("fn worn(s, a) = s |> dirt(a)\nshow box(1m,1m,1m) |> paint(\"#dddddd\") |> worn(0.3)");
+    assert_eq!(own[0]["kind"], "dirt");
+}
+
+#[test]
 fn a_tint_in_lacquer_leaves_its_clear_coat_alone() {
     let on = |mask: &str| looks_of(&format!("show box(20cm,20cm,20cm) |> lacquer(\"#151a24\", 0.22) |> coat({mask}, paint(\"#2a303a\", 0.45))"));
     let rough = |v: &Value| v["rough"].as_f64().expect("rough");

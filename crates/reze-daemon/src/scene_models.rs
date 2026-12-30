@@ -228,6 +228,24 @@ fn reads(note: &Path, program: &str) -> Option<reze_files::Read> {
     }).collect()
 }
 
+/// The scripts now being built, from the scene down: a model may not contain itself.
+const INSIDE: &str = "REZE_MODELS_INSIDE";
+
+/// Held while a model is built, so commands side by side build it once. The system lets go of it when the program ends.
+fn alone(lock: &Path) -> Result<std::fs::File, String> {
+    let file = std::fs::File::options().create(true).truncate(false).write(true).open(lock).map_err(|e| format!("{}: {e}", lock.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", lock.display())),
+            // two models that contain each other, begun by two commands, would wait for good
+            Err(_) if start.elapsed().as_secs() > 1800 => return Err("another command has been building this model for 30 minutes".into()),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}
+
 /// The .glb of a finished .rz, made in a process of its own when it, a file it reads or this program is new.
 fn kept(script: &Path) -> Result<PathBuf, String> {
     let (exe, program) = program()?;
@@ -237,17 +255,37 @@ fn kept(script: &Path) -> Result<PathBuf, String> {
     let stem = script.file_stem().unwrap_or_default().to_string_lossy();
     let (glb, note) = (folder.join(format!("{stem}_{name}.glb")), folder.join(format!("{stem}_{name}.json")));
     // each file it read is hashed again, without forgetting what the running build knows
-    let same = |r: reze_files::Read| r.iter().all(|(p, held)| reze_files::fresh_digest(p).ok() == *held);
-    if glb.is_file() && reads(&note, &program).is_some_and(same) {
+    let same = |r: &reze_files::Read| r.iter().all(|(p, held)| reze_files::fresh_digest(p).ok() == *held);
+    // What the model was read from is an input of this command too, so no output may replace it,
+    // also when the model comes from the cache or was built by the other process.
+    let inputs = |r: &reze_files::Read| r.keys().for_each(reze_files::used);
+    let ready = || reads(&note, &program).filter(|r| glb.is_file() && same(r));
+    if let Some(read) = ready() {
+        inputs(&read);
+        return Ok(glb);
+    }
+    let mut inside = std::env::var(INSIDE).unwrap_or_default();
+    // the name of its file, as one script can be written as several paths
+    let this = std::fs::canonicalize(script).unwrap_or_else(|_| script.into()).to_string_lossy().into_owned();
+    if inside.lines().any(|l| l == this) {
+        return Err("this model contains itself".into());
+    }
+    inside.push_str(&this);
+    inside.push('\n');
+    let _alone = alone(&folder.join(format!("{stem}_{name}.lock")))?;
+    // another command may have built it while this one waited
+    if let Some(read) = ready() {
+        inputs(&read);
         return Ok(glb);
     }
     eprintln!("building the model {}", script.display());
-    let out = Command::new(exe).arg("model-for-scene").args([script, &glb, &note]).arg(&program).output().map_err(|e| e.to_string())?;
+    let out = Command::new(exe).arg("model-for-scene").args([script, &glb, &note]).arg(&program).env(INSIDE, inside).output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let said: Vec<&str> = said.lines().filter(|l| !l.starts_with("still working")).collect();
         return Err(said[said.len().saturating_sub(12)..].join("\n"));
     }
+    inputs(&reads(&note, &program).ok_or_else(|| format!("{}: the list of files it was made from is missing", script.display()))?);
     Ok(glb)
 }
 

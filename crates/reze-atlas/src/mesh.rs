@@ -11,6 +11,14 @@ pub fn d3(p: [f32; 3]) -> DVec3 {
     DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64)
 }
 
+/// Apply the tangent tolerances from MeshData::validate to the complete
+/// stream. Mixing a partial frame with generated tangents can cause seams.
+pub(super) fn has_tangent_frame(m: &MeshData) -> bool {
+    m.tangents.len() == m.positions.len() && m.tangents.iter().all(|&[x, y, z, w]| {
+        (x * x + y * y + z * z - 1.).abs() <= 1e-2 && (w.abs() - 1.).abs() <= 1e-3
+    })
+}
+
 /// Tangents with the glTF sign: `cross(N, T) * w` points up the image (against +v), which is what
 /// MikkTSpace gives for glTF UVs.
 pub fn tangents(m: &MeshData) -> Vec<[f32; 4]> {
@@ -113,6 +121,9 @@ fn side(a: [f32; 3], b: [f32; 3]) -> Side {
 /// Splits edges longer than `max` where the tints need more corners than the shape has. Shape and
 /// closedness stay. `shift` moves mesh space into scene space.
 pub fn refine(m: &mut MeshData, max: f64, tints: &[Tint], shift: DVec3) {
+    if !has_tangent_frame(m) {
+        m.tangents.clear();
+    }
     for _ in 0..8 {
         if m.indices.len() > 400_000 {
             break;
@@ -166,7 +177,6 @@ pub fn refine(m: &mut MeshData, max: f64, tints: &[Tint], shift: DVec3) {
         }
     }
     m.mat_slots.clear();
-    m.tangents.clear();
 }
 
 fn halfway(m: &mut MeshData, a: u32, b: u32) -> u32 {
@@ -175,6 +185,19 @@ fn halfway(m: &mut MeshData, a: u32, b: u32) -> u32 {
     m.positions.push(avg(m.positions[a], m.positions[b]));
     let n = d3(avg(m.normals[a], m.normals[b])).normalize_or(d3(m.normals[a]));
     m.normals.push([n.x as f32, n.y as f32, n.z as f32]);
+    if !m.tangents.is_empty() {
+        // Midpoints are keyed by vertex indices, so opposite sides of a
+        // mirrored seam stay distinct. Handedness is a sign, never a fade.
+        let [ta, tb] = [a, b].map(|i| {
+            let [x, y, z, _] = m.tangents[i];
+            d3([x, y, z])
+        });
+        let w = m.tangents[a][3];
+        let dir = if w * m.tangents[b][3] > 0. { ta + tb } else { ta };
+        let project = |v: DVec3| (v - n * n.dot(v)).try_normalize();
+        let t = project(dir).or_else(|| project(ta)).unwrap_or_else(|| n.any_orthonormal_vector());
+        m.tangents.push([t.x as f32, t.y as f32, t.z as f32, w]);
+    }
     m.uvs.push([(m.uvs[a][0] + m.uvs[b][0]) * 0.5, (m.uvs[a][1] + m.uvs[b][1]) * 0.5]);
     if !m.uvs1.is_empty() {
         m.uvs1.push([(m.uvs1[a][0] + m.uvs1[b][0]) * 0.5, (m.uvs1[a][1] + m.uvs1[b][1]) * 0.5]);
@@ -301,6 +324,33 @@ mod split_tests {
         tint(&mut spots, tints, DVec3::ZERO, &tree);
         let off = |(s, c): (&DVec3, &[f32; 4])| (*s - d3([c[0], c[1], c[2]])).abs().max_element();
         shown.iter().zip(&spots.colors).map(off).fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn splitting_a_mirrored_seam_keeps_a_frame_on_each_side() {
+        let left = [1., 0., 0., -1.];
+        let right = [-1., 0., 0., 1.];
+        let mut m = MeshData {
+            positions: vec![
+                [-1., 0., 0.], [0., 0., 0.], [0., 1., 0.],
+                [0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+            ],
+            normals: vec![[0., 0., 1.]; 6],
+            uvs: vec![[0., 0.], [1., 0.], [1., 1.], [1., 0.], [0., 0.], [1., 1.]],
+            tangents: vec![left, left, left, right, right, right],
+            indices: vec![[0, 1, 2], [3, 4, 5]],
+            ..Default::default()
+        };
+        let original = m.tangents.clone();
+        refine(&mut m, 2., &[FADE], DVec3::ZERO);
+        assert_eq!(m.tangents, original);
+        refine(&mut m, 0.75, &[FADE], DVec3::ZERO);
+        m.validate().unwrap();
+        assert_eq!(m.tangents[..6], original);
+        let seam: Vec<_> = m.positions.iter().zip(&m.tangents)
+            .filter_map(|(&p, &t)| (p == [0., 0.5, 0.]).then_some(t))
+            .collect();
+        assert_eq!(seam, [left, right]);
     }
 
     #[test]

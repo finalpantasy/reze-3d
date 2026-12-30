@@ -44,8 +44,8 @@ impl Depth {
             _ => "in the rest pose".into(),
         };
         format!(
-            "{} and {} are {:.1} mm deep in each other {when}, near ({:.3}, {:.3}, {:.3}) m. Right only for a pin in its hole; otherwise move them apart",
-            self.a, self.b, self.depth_mm, self.at.x + 0.0, self.at.y + 0.0, self.at.z + 0.0
+            "{} and {} are {} mm deep in each other {when}, near ({}) m. Right only for a pin in its hole; otherwise move them apart",
+            self.a, self.b, mm(self.depth_mm, 1), coordinates(self.at)
         )
     }
 }
@@ -69,6 +69,42 @@ fn round(x: f64, k: f64) -> f64 {
     (x * k).round() / k + 0.0
 }
 
+/// Below a millimeter keep tenths of a micron, including witness
+/// coordinates on opposite sides of a thin sheet.
+fn depth_mm(x: f64) -> f64 {
+    round(x, if x.abs() < 1.0 { 1e4 } else { 1e2 })
+}
+
+fn coordinate_m(x: f64) -> f64 {
+    round(x, if x.abs() < 0.001 { 1e7 } else { 1e4 })
+}
+
+pub(crate) fn mm(x: f64, digits: usize) -> String {
+    // A near-zero component of a push can be numerical noise. Keep the
+    // regular column precision unless it would discard a measured digit.
+    let value = if x.abs() < 1.0 { depth_mm(x) } else { x };
+    if value.abs() < 1.0 && round(value, 10f64.powi(digits as i32)) != value {
+        value.to_string()
+    } else {
+        format!("{value:.digits$}")
+    }
+}
+
+pub(crate) fn dimensions(size_mm: DVec3, digits: usize) -> String {
+    size_mm.to_array().map(|x| mm(x, digits)).join(" x ")
+}
+
+pub(crate) fn coordinates(at: DVec3) -> String {
+    let coords = at.to_array().map(|x| {
+        if x != 0.0 && x.abs() < 0.001 {
+            coordinate_m(x).to_string()
+        } else {
+            format!("{:.3}", x + 0.0)
+        }
+    });
+    coords.join(", ")
+}
+
 impl Finding {
     fn when(&self) -> String {
         let Some(clip) = &self.clip else { return "in the rest pose".into() };
@@ -82,14 +118,12 @@ impl Finding {
     }
     pub fn text(&self) -> String {
         format!(
-            "{} {}: {}, {}, near ({:.3}, {:.3}, {:.3}) m. Fix: {}.",
+            "{} {}: {}, {}, near ({}) m. Fix: {}.",
             if self.warning { "warning" } else { "ERROR" },
             self.kind,
             self.what,
             self.when(),
-            self.at.x + 0.0,
-            self.at.y + 0.0,
-            self.at.z + 0.0,
+            coordinates(self.at),
             self.fix
         )
     }
@@ -102,9 +136,9 @@ impl Finding {
             "clip": self.clip,
             "time_s": self.time.map(|t| round(t, 1e4)),
             "worst_time_s": self.worst.or(self.time).map(|t| round(t, 1e4)),
-            "depth_mm": round(self.depth_mm, 1e2),
+            "depth_mm": depth_mm(self.depth_mm),
             "over_deg": round(self.over_deg, 1e2),
-            "at": self.at.to_array().map(|x| round(x, 1e4)),
+            "at": self.at.to_array().map(coordinate_m),
             "message": self.what,
             "fix": self.fix,
         });
@@ -123,7 +157,7 @@ impl Finding {
             "kind": self.kind,
             "severity": if self.warning { "warning" } else { "error" },
             "parts": parts,
-            "at": self.at.to_array().map(|x| round(x, 1e4)),
+            "at": self.at.to_array().map(coordinate_m),
             "message": self.what,
             "fix": self.fix,
         });
@@ -137,7 +171,7 @@ impl Finding {
             value["worst_time_s"] = json!(round(w, 1e4));
         }
         if self.depth_mm != 0.0 {
-            value["depth_mm"] = json!(round(self.depth_mm, 1e2));
+            value["depth_mm"] = json!(depth_mm(self.depth_mm));
         }
         if self.over_deg != 0.0 {
             value["over_deg"] = json!(round(self.over_deg, 1e2));
@@ -197,7 +231,7 @@ impl Report {
             "findings": self.findings.iter().map(Finding::json).collect::<Vec<_>>(),
             "allowed": self.allowed,
             "allowed_overlaps": self.depths.iter().map(Depth::text).collect::<Vec<_>>(),
-            "allowed_depths": self.depths.iter().map(|d| json!({"a": d.a, "b": d.b, "depth_mm": round(d.depth_mm, 1e2), "clip": d.clip})).collect::<Vec<_>>(),
+            "allowed_depths": self.depths.iter().map(|d| json!({"a": d.a, "b": d.b, "depth_mm": depth_mm(d.depth_mm), "clip": d.clip})).collect::<Vec<_>>(),
             "not_checked": self.skipped,
             "triangles": self.triangles,
             "moving_parts": self.moving_parts,
@@ -262,6 +296,46 @@ mod tests {
             what: "the parts intersect during the motion".into(),
             fix: "increase the clearance between the parts".into(),
         }
+    }
+
+    #[test]
+    fn tiny_residuals_do_not_change_the_precision_of_a_millimetre_move() {
+        let by = [1e-9, -0.999999999, -1e-11].map(|x| super::mm(x, 2));
+        assert_eq!(by, ["0.00", "-1.00", "0.00"]);
+        assert_eq!(super::mm(-0.0025, 2), "-0.0025");
+        assert_eq!(super::mm(0.035, 2), "0.035");
+    }
+
+    #[test]
+    fn loose_piece_sizes_keep_the_sheet_thickness() {
+        let sheet = DVec3::new(20., 10., 0.02499999937);
+        assert_eq!(super::dimensions(sheet, 0), "20 x 10 x 0.025");
+        assert_eq!(super::dimensions(sheet, 1), "20.0 x 10.0 x 0.025");
+        assert_eq!(super::mm(-0.0025, 2), "-0.0025");
+        assert_eq!(super::coordinates(DVec3::new(-0., 0.25, 0.0000125)), "0.000, 0.250, 0.0000125");
+    }
+
+    #[test]
+    fn keep_fine_depths_and_witnesses_in_both_report_formats() {
+        let mut f = flow_finding("gap", true);
+        f.at = DVec3::new(0.125, -0.0000125, 0.000020);
+        f.depth_mm = 0.0025;
+        assert!(f.text().contains("near (0.125, -0.0000125, 0.00002) m"), "{}", f.text());
+        for answer in [f.json(), f.compact_json()] {
+            assert_eq!(answer["at"], json!([0.125, -0.0000125, 0.00002]));
+            assert_eq!(answer["depth_mm"], 0.0025);
+        }
+        let overlap = super::Depth {
+            a: "film".into(),
+            b: "shim".into(),
+            depth_mm: 0.0025,
+            clip: None,
+            time: None,
+            at: f.at,
+        };
+        assert!(overlap.text().contains("0.0025 mm deep"));
+        let report = Report { depths: vec![overlap], ..Report::default() };
+        assert_eq!(report.json()["allowed_depths"][0]["depth_mm"], 0.0025);
     }
 
     #[test]

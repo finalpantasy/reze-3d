@@ -45,7 +45,7 @@ fn one_value(png: &[u8], pixels: usize) -> Option<[u8; 3]> {
     }
     let (_, _, rgba) = reze_ktx::decode_png_to_rgba(png).ok()?;
     let first = [*rgba.first()?, rgba[1], rgba[2]];
-    rgba.chunks_exact(4).all(|p| (0..3).all(|k| p[k].abs_diff(first[k]) <= 1)).then_some(first)
+    rgba.chunks_exact(4).all(|p| p[3] >= 254 && (0..3).all(|k| p[k].abs_diff(first[k]) <= 1)).then_some(first)
 }
 
 fn flat(maps: &reze_types::GeneratedTextureMaps) -> Option<Flat> {
@@ -78,14 +78,14 @@ fn flat(maps: &reze_types::GeneratedTextureMaps) -> Option<Flat> {
 /// A role-specific texture record; identical encoded bytes share one bufferView in BIN.
 fn push_picture<'a>(
     res: &mut TextureExportResult,
-    bin: &mut BinBuilder,
+    bin: &mut BinBuilder<'a>,
     stored: &mut HashMap<&'a [u8], usize>,
     views: &mut HashMap<&'a [u8], usize>,
     bytes: &'a [u8],
     name: String,
 ) -> usize {
     *stored.entry(bytes).or_insert_with(|| {
-        let view = *views.entry(bytes).or_insert_with(|| bin.push_bytes(bytes, None));
+        let view = *views.entry(bytes).or_insert_with(|| bin.push_borrowed_bytes(bytes, None));
         let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
         let image = res.images.len();
         res.images.push(json!({"name": name, "bufferView": view, "mimeType": mime}));
@@ -95,17 +95,17 @@ fn push_picture<'a>(
 }
 
 #[allow(dead_code)]
-pub(crate) fn export_textures_and_tangents(
-    scene: &ExportSceneView<'_>,
-    bin: &mut BinBuilder,
+pub(crate) fn export_textures_and_tangents<'a>(
+    scene: &ExportSceneView<'a>,
+    bin: &mut BinBuilder<'a>,
     deterministic: bool,
 ) -> RezeResult<TextureExportResult> {
     export_textures_and_tangents_with_format(scene, bin, deterministic, TextureFormat::Png, None)
 }
 
-pub(crate) fn export_textures_and_tangents_with_format(
-    scene: &ExportSceneView<'_>,
-    bin: &mut BinBuilder,
+pub(crate) fn export_textures_and_tangents_with_format<'a>(
+    scene: &ExportSceneView<'a>,
+    bin: &mut BinBuilder<'a>,
     deterministic: bool,
     texture_format: TextureFormat,
     supercompression: Option<Supercompression>,
@@ -213,11 +213,11 @@ pub(crate) fn export_textures_and_tangents_with_format(
         ));
     }
 
-    let encoded = crate::encode_pictures(&jobs, texture_format)?;
+    let mut encoded = crate::encode_pictures(&jobs, texture_format)?;
 
     for (idx, (id, maps)) in entries.iter().enumerate() {
         let base = idx * 3;
-        let bv_albedo = bin.push_bytes(&encoded[base], None);
+        let bv_albedo = bin.push_owned_bytes(std::mem::take(&mut encoded[base]), None);
         let img_albedo = res.images.len();
         res.images.push(json!({
             "name": format!("{id}__albedo"),
@@ -235,7 +235,7 @@ pub(crate) fn export_textures_and_tangents_with_format(
             },
         }));
 
-        let bv_normal = bin.push_bytes(&encoded[base + 1], None);
+        let bv_normal = bin.push_owned_bytes(std::mem::take(&mut encoded[base + 1]), None);
         let img_normal = res.images.len();
         res.images.push(json!({
             "name": format!("{id}__normal"),
@@ -253,7 +253,7 @@ pub(crate) fn export_textures_and_tangents_with_format(
             },
         }));
 
-        let bv_orm = bin.push_bytes(&encoded[base + 2], None);
+        let bv_orm = bin.push_owned_bytes(std::mem::take(&mut encoded[base + 2]), None);
         let img_orm = res.images.len();
         res.images.push(json!({
             "name": format!("{id}__orm"),

@@ -17,10 +17,20 @@ fn bolt() -> MeshData {
     m.colors = (0..n)
         .map(|i| [0.2, 0.5, i as f32 / n as f32, 1.0])
         .collect();
-    // A merge discards skinning and tangents even with just one copy.
+    // Preserve the binding and turn each tangent with its copy.
     m.joints = vec![[0; 4]; n];
     m.weights = vec![[1.0, 0.0, 0.0, 0.0]; n];
-    m.tangents = vec![[1.0, 0.0, 0.0, 1.0]; n];
+    m.tangents = m
+        .normals
+        .iter()
+        .map(|&[x, y, z]| {
+            if y == 0. {
+                [z, 0., -x, 1.]
+            } else {
+                [1., 0., 0., -1.]
+            }
+        })
+        .collect();
     m
 }
 
@@ -206,5 +216,46 @@ fn all_eight_high_seed_bits_change_native_scatter() {
         );
         assert_eq!(positions, scatter(seed, 5).positions);
         layouts.push(positions);
+    }
+}
+
+#[test]
+fn arrays_agree_with_each_copy_transformed_in_order() {
+    use reze_geom::ops::{make_linear_array, make_polar_array};
+    use reze_ops::Axis;
+
+    let m = bolt();
+    let step = DVec3::new(0.07, -0.12, 0.055);
+    for count in [1, 7, 124] {
+        let parts: Vec<_> = (0..count)
+            .map(|i| transform_raw(&m, step * i as f64, DQuat::IDENTITY, DVec3::ONE))
+            .collect();
+        let out = make_linear_array(&m, count, &step.to_array().map(Into::into)).unwrap();
+        same(&out, &merge_meshes(&parts).unwrap());
+
+        for axis in [Axis::X, Axis::Y, Axis::Z] {
+            for (sweep, turn) in [(std::f64::consts::TAU, true), (-2.5, false)] {
+                let n = if sweep < 0. && count > 1 {
+                    count - 1
+                } else {
+                    count
+                };
+                let parts: Vec<_> = (0..count)
+                    .map(|i| {
+                        let angle = i as f64 / n as f64 * sweep;
+                        let (rotation, outward) = match axis {
+                            Axis::X => (DQuat::from_rotation_x(angle), DVec3::Y),
+                            Axis::Y => (DQuat::from_rotation_y(angle), DVec3::X),
+                            Axis::Z => (DQuat::from_rotation_z(angle), DVec3::X),
+                        };
+                        let p = rotation * (outward * 2.5);
+                        let q = if turn { rotation } else { DQuat::IDENTITY };
+                        transform_raw(&m, p, q, DVec3::ONE)
+                    })
+                    .collect();
+                let out = make_polar_array(&m, count, axis, 2.5, sweep, turn).unwrap();
+                same(&out, &merge_meshes(&parts).unwrap());
+            }
+        }
     }
 }

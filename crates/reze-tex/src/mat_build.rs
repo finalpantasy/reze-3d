@@ -56,7 +56,26 @@ pub(crate) fn wood(x: &Ctx, u: f32, v: f32) -> Px {
         let kv = (row as f32 + 0.3 + 0.4 * x.hash(0, row, bands, 111)) / bands as f32;
         (x.hash(0, row, bands, 112), (v - kv) * x.repeat)
     });
-    let (late, pore, core) = figure(x, u, v, across, 0.0, knot);
+    let (late, pore, core) = if let Some((ku, dy)) = knot.filter(|_| bands == 1 && x.repeat <= 0.15) {
+        // A small single-band veneer can contain the same knot on both sides
+        // of the tile. Unwrapped dy makes the grain jump at the tile boundary;
+        // shortest distance alone moves that jump to the opposite point. Blend
+        // the two periodic images only near the antipode, where their roles
+        // exchange, instead of adding a second knot. Ordinary repeats keep
+        // their established grain and the shared plank figure is untouched.
+        let d = dy / x.repeat;
+        let d = d - d.round();
+        let nearest = figure(x, u, v, across, 0.0, Some((ku, d * x.repeat)));
+        let blend = 0.5 * sm(0.4, 0.5, d.abs());
+        if blend > 0.0 {
+            let alternate = figure(x, u, v, across, 0.0, Some((ku, (d - d.signum()) * x.repeat)));
+            (nearest.0 * (1.0 - blend) + alternate.0 * blend,
+             nearest.1,
+             nearest.2 * (1.0 - blend) + alternate.2 * blend)
+        } else { nearest }
+    } else {
+        figure(x, u, v, across, 0.0, knot)
+    };
     let broad = x.f(u, v, 0.3, 4, 1) - 0.5;
     let fleck = x.streak(u, v, 0.05, 0.004, 2) - 0.5;
     let micro = grain(x, u, v, 0.0012, 3);
@@ -254,5 +273,86 @@ pub(crate) fn plaster(x: &Ctx, u: f32, v: f32) -> Px {
             .clamp(0.0, 1.0),
         r: (0.78 + trowel * 0.3 + soil * 0.25 + micro * 0.15 + flake * 0.15).clamp(0.35, 0.97),
         m: 0.0,
+    }
+}
+
+#[cfg(test)]
+mod wood_seam_tests {
+    use super::*;
+    use reze_types::TextureRecipe;
+    fn context(repeat:f32,seed:u64)->Ctx {
+        Ctx {a:[0.70,0.50,0.30],b:[0.30,0.15,0.08],repeat,seed,texel_m:repeat/4096.0}
+    }
+    fn seed_with_knot(want:bool)->u64 {
+        (0..1000).find(|&seed| {
+            let x=context(0.05,seed);
+            (x.hash(0,0,1,110)>0.45)==want
+        }).unwrap()
+    }
+    fn jump(a:Px,b:Px)->f32 {
+        let color=a.c.into_iter().zip(b.c).map(|(a,b)|(a-b).abs()).fold(0.0_f32,f32::max);
+        color.max((a.h-b.h).abs()).max((a.r-b.r).abs())
+    }
+    fn max_jump(x:&Ctx,v1:f32,v2:f32)->f32 {
+        (0..128).map(|i| {let u=i as f32/128.;jump(wood(x,u,v1),wood(x,u,v2))}).fold(0.0_f32,f32::max)
+    }
+    #[test]
+    fn one_band_knot_is_continuous_across_repeat_and_opposite_point() {
+        let seed=seed_with_knot(true);let absent=seed_with_knot(false);
+        let eps=1./65536.;
+        let mut max_seam=0.0_f32;let mut max_antipode=0.0_f32;
+        for repeat in [0.005,0.05,0.10,0.15] {
+            let x=context(repeat,seed);let control=context(repeat,absent);
+            assert_eq!(x.n(0.33),1);
+            let kv=0.3+0.4*x.hash(0,0,1,111);
+            let opposite=(kv+0.5).fract();
+            let seam=max_jump(&x,-eps,eps);
+            let periodic=max_jump(&x,1.0-eps,1.0+eps);
+            let antipode=max_jump(&x,opposite-eps,opposite+eps);
+            let control_seam=max_jump(&control,-eps,eps);
+            let interior=max_jump(&x,0.25-eps,0.25+eps);
+            eprintln!("wood seed={seed} repeat={repeat} kv={kv:.6} seam={seam:.6} periodic={periodic:.6} antipode={antipode:.6} no-knot={control_seam:.6} interior={interior:.6}");
+            assert!(control_seam<0.02,"no-knot control is not continuous");
+            max_seam=max_seam.max(seam).max(periodic);
+            max_antipode=max_antipode.max(antipode);
+        }
+        assert!(max_seam<0.02,"visible knot seam: {max_seam}");
+        assert!(max_antipode<0.02,"fix must not move discontinuity to opposite point: {max_antipode}");
+    }
+    #[test]
+    fn periodic_knot_does_not_move_the_seam_for_other_seeds() {
+        let eps=1./262144.;
+        let seeds=(0..100).filter(|&seed|context(0.05,seed).hash(0,0,1,110)>0.45).take(8);
+        for seed in seeds {
+            for repeat in [0.005,0.05,0.10,0.15] {
+                let x=context(repeat,seed);
+                let kv=0.3+0.4*x.hash(0,0,1,111);
+                let opposite=(kv+0.5).fract();
+                for center in [0.0,1.0,opposite] {
+                    let fine=max_jump(&x,center-eps,center+eps);
+                    // The shrinking epsilon must not leave a fixed jump from switching images.
+                    assert!(fine<0.02,"seed {seed}, repeat {repeat}, v={center}: jump {fine}");
+                }
+            }
+        }
+    }
+
+    fn map_seam_jump(rgb:&[u8],s:usize)->(f64,f64) {
+        let row=s*3;
+        let pair=|a:usize,b:usize| rgb[a*row..(a+1)*row].iter().zip(&rgb[b*row..(b+1)*row]).map(|(a,b)| a.abs_diff(*b) as f64).sum::<f64>()/row as f64;
+        (pair(s-1,0),(pair(0,1)+pair(s-2,s-1))*0.5)
+    }
+    #[test]
+    fn native_wood_maps_do_not_have_a_knot_stripe_at_tile_boundary() {
+        use sha2::{Digest,Sha256};
+        let seed=seed_with_knot(true);
+        let make=|size,repeat,seed| crate::recipes::generate_raw_maps(size,&TextureRecipe::Mat{name:"wood".into(),colors:vec![[0.70,0.50,0.30],[0.30,0.15,0.08]],repeat,rough:None,metal:None,path:None,emissive_strength:None,relief:None,seed});
+        let small=make(256,0.05,seed);let regular=make(1024,1.0,seed);let absent=make(256,0.05,seed_with_knot(false));let ordinary_single=make(256,0.3,seed);let high=make(4096,0.05,seed);
+        for (label,m) in [("small256",&small),("regular1024",&regular),("no-knot256",&absent),("ordinary-single256",&ordinary_single),("small4096",&high)] {
+            eprintln!("wood {label}: albedo={:x} normal={:x} orm={:x}",Sha256::digest(&m.albedo_rgb),Sha256::digest(&m.normal_rgb),Sha256::digest(&m.orm_rgb));
+        }
+        let (seam,steps)=map_seam_jump(&high.albedo_rgb,4096);
+        eprintln!("native 4K albedo seam mean byte jump={seam:.5}, adjacent mean={steps:.5}");
+        assert!(seam<=steps*3.0+0.5,"tile boundary creates a visible extra stripe");
     }
 }

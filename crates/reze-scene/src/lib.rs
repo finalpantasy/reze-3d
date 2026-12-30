@@ -229,12 +229,19 @@ impl SceneData {
             let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
             let mut reader = decoder.read_info().map_err(|e| invalid(&format!("{role} PNG header: {e}")))?;
             let info = reader.info();
-            // a colour picture may carry opacity (cards, glass dirt)
-            let rgba = role == "albedo" && info.color_type == png::ColorType::Rgba;
-            let expected = maps.size as usize * maps.size as usize * if rgba { 4 } else { 3 };
-            if info.width != maps.size || info.height != maps.size || (info.color_type != png::ColorType::Rgb && !rgba)
+            // Only the albedo can carry opacity or a one-channel tintable
+            // grain. Normals and packed material data always require RGB.
+            let channels = match (role, info.color_type) {
+                (_, png::ColorType::Rgb) => 3,
+                ("albedo", png::ColorType::Rgba) => 4,
+                ("albedo", png::ColorType::Grayscale) if procedural && matches!(&def.recipe,
+                    reze_types::TextureRecipe::Mat { name, path: None, .. } if name.starts_with("tint_")) => 1,
+                _ => return Err(invalid(&format!("unsupported {role} PNG channels"))),
+            };
+            let expected = maps.size as usize * maps.size as usize * channels;
+            if info.width != maps.size || info.height != maps.size
                 || info.bit_depth != png::BitDepth::Eight || reader.output_buffer_size() != Some(expected) {
-                return Err(invalid(&format!("{role} PNG must be matching RGB8")));
+                return Err(invalid(&format!("{role} PNG must have matching dimensions and 8-bit samples")));
             }
             let mut raw = vec![0; expected];
             reader.next_frame(&mut raw).map_err(|e| invalid(&format!("{role} PNG frame: {e}")))?;
@@ -2568,6 +2575,9 @@ impl SceneStore {
                 if self.state.clips.remove(id).is_none() {
                     return Err(RezeError::not_found(format!("clip '{id}' not found")));
                 }
+                // Shape samplers and motion metadata are keyed by clip name.
+                // A later clip with the same name must start without either.
+                self.state.rig.clips.remove(id);
                 self.state.clip_ids.remove_by_name(id);
                 Ok(())
             }

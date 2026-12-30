@@ -442,6 +442,8 @@ mod tests {
                 angle_threshold_deg: 45.0,
                 tex_size: 256,
                 padding_px: 8,
+                hidden: false,
+                marked: false,
             },
             material_id: Some("mat_base".into()),
         });

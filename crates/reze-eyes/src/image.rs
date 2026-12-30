@@ -91,6 +91,10 @@ impl Img {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        self.stage(path)?.done().map_err(|e| format!("cannot write {}: {e}", path.display()))
+    }
+
+    pub(crate) fn stage(&self, path: &Path) -> Result<reze_files::Out, String> {
         let bad = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
         let out = reze_files::Out::new(path).map_err(bad)?;
         let f = std::fs::File::create(out.path()).map_err(bad)?;
@@ -102,7 +106,7 @@ impl Img {
         let mut w = e.write_header().map_err(|e| e.to_string())?;
         let d: Vec<u8> = self.px.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         w.write_image_data(&d).and_then(|_| w.finish()).map_err(|e| e.to_string())?;
-        out.done().map_err(bad)
+        Ok(out)
     }
 
     pub fn dot(&mut self, x: f32, y: f32, r: f32, c: [u8; 3]) {

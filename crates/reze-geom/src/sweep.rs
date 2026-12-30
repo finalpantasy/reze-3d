@@ -890,6 +890,57 @@ pub fn make_sweep_profile(
         ));
     }
 
+    // A closed path reuses the first spine frame at t=1. Its actual
+    // transformed cross section must also close, including cyclic matches
+    // for symmetric profiles (for example a rectangle turned 180 degrees).
+    if closed_curve {
+        let start_scale = interp_scale(scales, 0.0);
+        let end_scale = interp_scale(scales, 1.0);
+        let start_twist = interp_twist_deg(twists_deg, 0.0).to_radians();
+        let end_twist = interp_twist_deg(twists_deg, 1.0).to_radians();
+        if start_scale != end_scale || start_twist != end_twist {
+            let transformed = |scale: [f64; 2], twist: f64| -> Vec<[f64; 2]> {
+                let (st, ct) = twist.sin_cos();
+                base_profile.iter().map(|p| {
+                    let xs = p[0] * scale[0];
+                    let ys = p[1] * scale[1];
+                    [xs * ct - ys * st, xs * st + ys * ct]
+                }).collect()
+            };
+            let start = transformed(start_scale, start_twist);
+            let end = transformed(end_scale, end_twist);
+            // Match actual polygon vertices in local f64 coordinates, not a
+            // world-space rounded position or merely the raw scale/twist.
+            let finite = start.iter().chain(&end).flatten().all(|v| v.is_finite());
+            let mut lo = [f64::INFINITY; 2];
+            let mut hi = [f64::NEG_INFINITY; 2];
+            for p in start.iter().chain(&end) {
+                for c in 0..2 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+            let span = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+            let magnitude = lo.into_iter().chain(hi).map(f64::abs).fold(0.0, f64::max);
+            // Scale with section size; allow only f64 arithmetic roundoff,
+            // not a fixed world-unit gap that would swallow tiny sections.
+            let tolerance = span * 1e-10 + magnitude * (16.0 * f64::EPSILON);
+            let near = |a: [f64; 2], b: [f64; 2]| -> bool {
+                (a[0] - b[0]).abs() <= tolerance && (a[1] - b[1]).abs() <= tolerance
+            };
+            let m = start.len();
+            let closes = finite && tolerance.is_finite() && (0..m).any(|shift| {
+                near(end[0], start[shift]) &&
+                    (1..m).all(|j| near(end[j], start[(j + shift) % m]))
+            });
+            if !closes {
+                return Err(RezeError::invalid(
+                    "sweep_profile closed_curve requires matching start/end cross sections; adjust endpoint scale or twist, or use an open curve",
+                ));
+            }
+        }
+    }
+
     let samples = curve_samples.max(if closed_curve { 12 } else { 4 }) as usize;
     let dense = sample_catmull_rom_polyline(&ctrl, closed_curve, 16);
     let (spine, arc_len, total_len) = resample_polyline_uniform(&dense, samples, closed_curve);
@@ -1588,4 +1639,127 @@ pub fn make_route_cable(
     }
 
     merge_meshes(&parts)
+}
+
+#[cfg(test)]
+mod closed_sweep_profile_tests {
+    // The same frame at the first/end ring of a closed path must yield matching
+    // *transformed profile polygons*, possibly with a cyclic offset for symmetric
+    // shapes. Unequal end profiles must not return an open mesh marked closed.
+    use crate::{eval_geom_op,sweep::make_sweep_profile};
+    use reze_ops::GeomOp;
+    use reze_types::{MeshData,ScalarInput};
+    use std::collections::HashMap;
+
+    fn rectangle() -> [[ScalarInput;2];4] {
+        [[(-0.08).into(),(-0.04).into()],[0.08.into(),(-0.04).into()],
+         [0.08.into(),0.04.into()],[(-0.08).into(),0.04.into()]]
+    }
+    fn loop_path() -> [[ScalarInput;3];4] {
+        [[1.0.into(),0.0.into(),0.0.into()],[0.0.into(),0.0.into(),1.0.into()],
+         [(-1.0).into(),0.0.into(),0.0.into()],[0.0.into(),0.0.into(),(-1.0).into()]]
+    }
+
+    fn edge_errors(mesh:&MeshData) -> (usize,usize) {
+        // Weld split UV and hard-normal vertices spatially; check each undirected
+        // edge has exactly two opposite-directed uses, including the closure seam.
+        type P=[i64;3];
+        let quant=|p:[f32;3]|p.map(|v|(v as f64*1e5).round() as i64);
+        let mut counts:HashMap<(P,P),(usize,i32)>=HashMap::new();
+        for tri in &mesh.indices {
+            let q=tri.map(|i|quant(mesh.positions[i as usize]));
+            for j in 0..3 {
+                let (a,b)=(q[j],q[(j+1)%3]);
+                if a==b { continue; }
+                let (edge,sign)=if a<b {((a,b),1)}else{((b,a),-1)};
+                let e=counts.entry(edge).or_default(); e.0+=1;e.1+=sign;
+            }
+        }
+        (counts.values().filter(|v|v.0!=2).count(),counts.values().filter(|v|v.0==2&&v.1!=0).count())
+    }
+
+    fn named_refusal<E:std::fmt::Display>(result:Result<MeshData,E>) {
+        match result {
+            Ok(m)=>panic!("accepted incompatible closed sweep: marked closed={}, welded edge errors={:?}",m.closed,edge_errors(&m)),
+            Err(e)=>{
+                let s=e.to_string().to_ascii_lowercase();
+                assert!(s.contains("sweep_profile") && (s.contains("closed")||s.contains("closure"))
+                    && (s.contains("endpoint")||s.contains("start")||s.contains("initial")||s.contains("cross section")||s.contains("cross-section")||s.contains("scale")||s.contains("twist")),
+                    "incompatible closing sections should be named, not an unrelated error: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_closed_profile_endpoint_scales_are_named_refusals() {
+        let p=rectangle();let path=loop_path();
+        for scales in [[[1.0,1.0],[2.0,2.0]],[[1.0,1.0],[1.1,0.8]]] {
+            named_refusal(make_sweep_profile(&p,&path,&scales,&[],64,false,None,3,true));
+        }
+    }
+
+    #[test]
+    fn incompatible_closed_profile_endpoint_twists_are_named_refusals() {
+        let p=rectangle();let path=loop_path();
+        // One value means total twist, not a constant orientation. 90° works for
+        // a square but not the unequal-sided rectangle in this fixture.
+        for twists in [vec![45.0],vec![0.0,90.0]] {
+            named_refusal(make_sweep_profile(&p,&path,&[],&twists,64,false,None,3,true));
+        }
+    }
+
+    #[test]
+    fn compatible_closed_profiles_keep_clean_welded_seam_including_symmetries() {
+        let p=rectangle();let path=loop_path();
+        let cases:Vec<(Vec<[f64;2]>,Vec<f64>)>=vec![
+            (vec![],vec![]),
+            (vec![[1.0,1.0],[1.0,1.0]],vec![]),
+            (vec![[1.0,1.0],[1.35,0.75],[1.0,1.0]],vec![]),
+            (vec![],vec![360.0]), // same transformed polygon up to floating-point sin/cos
+            (vec![],vec![180.0]), // same rectangle, polygon vertices cyclically shifted by two
+            (vec![],vec![22.0,67.0,22.0]), // matching nonzero initial and final twist
+        ];
+        for (scales,twists) in cases {
+            let m=make_sweep_profile(&p,&path,&scales,&twists,64,false,None,3,true)
+                .unwrap_or_else(|e|panic!("valid closed profile rejected: scales={scales:?}, twists={twists:?}: {e}"));
+            m.validate().unwrap();assert!(m.closed);
+            assert_eq!(edge_errors(&m),(0,0),"closed sweep must weld cleanly: scales={scales:?}, twists={twists:?}");
+            assert_eq!(m.indices.len(),64*4*2,"do not insert arbitrary triangles/caps to hide the seam");
+        }
+    }
+
+    #[test]
+    fn open_profile_can_still_end_at_a_different_scale_and_twist() {
+        let p=rectangle();let path=loop_path();let scales=[[1.0,1.0],[2.0,1.5]];let twists=[45.0];
+        // On an open sweep it is entirely legitimate for the cross sections at
+        // the two ends to differ; preserve the existing no-cap and capped modes.
+        let m=make_sweep_profile(&p,&path[..3],&scales,&twists,48,false,None,3,false).unwrap();
+        m.validate().unwrap();assert!(!m.closed);assert!(edge_errors(&m).0>0);
+        let capped=make_sweep_profile(&p,&path[..3],&scales,&twists,48,true,None,3,false).unwrap();
+        capped.validate().unwrap();assert!(capped.closed);assert_eq!(edge_errors(&capped),(0,0));
+    }
+
+    #[test]
+    fn public_geom_op_path_also_refuses_an_incompatible_closed_collar() {
+        let op=GeomOp::SweepProfile {
+            profile:rectangle().to_vec(),path:loop_path().to_vec(),scales:vec![[1.0,1.0],[2.0,2.0]],
+            twists_deg:vec![],curve_samples:64,cap_ends:false,corner_fillet:None,fillet_segs:3,
+            closed_curve:true,banks:None,span:None,
+        };
+        named_refusal(eval_geom_op(&op,true).map(|(m,_)|m));
+    }
+
+    #[test]
+    fn symmetric_scaled_and_filleted_profiles_can_close() {
+        let path = loop_path();
+        let square: [[ScalarInput;2];4] = [
+            [(-0.04).into(),(-0.04).into()],[0.04.into(),(-0.04).into()],
+            [0.04.into(),0.04.into()],[(-0.04).into(),0.04.into()]
+        ];
+        let swapped = [[2.0,1.0],[1.0,2.0]];
+        let m = make_sweep_profile(&square,&path,&swapped,&[90.0],64,false,None,3,true).unwrap();
+        assert!(m.closed);assert_eq!(edge_errors(&m),(0,0));
+        let filleted = make_sweep_profile(&rectangle(),&path,&[],&[180.0],64,false,Some(0.006),3,true).unwrap();
+        assert!(filleted.closed);assert_eq!(edge_errors(&filleted),(0,0));
+    }
 }

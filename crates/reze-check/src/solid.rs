@@ -33,6 +33,8 @@ pub struct Solid {
     pub all_closed: bool,
     /// One triangle of each piece.
     pub first: Vec<u32>,
+    piece_bounds: Vec<(DVec3, DVec3, bool)>,
+    all_watertight: bool,
     near_from: Vec<u32>,
     near: Vec<u32>,
 }
@@ -244,6 +246,21 @@ impl Solid {
             .collect();
         let any_closed = closed.iter().any(|&c| c);
         let all_closed = closed.iter().all(|&c| c);
+        let mut piece_bounds = vec![(DVec3::INFINITY, DVec3::NEG_INFINITY, false); first.len()];
+        for (t, &p) in tris.iter().zip(&piece) {
+            let b = &mut piece_bounds[p as usize];
+            for &q in t {
+                b.0 = b.0.min(q);
+                b.1 = b.1.max(q);
+            }
+        }
+        let mut all_watertight = true;
+        for (p, b) in piece_bounds.iter_mut().enumerate() {
+            b.2 = open[p] == 0;
+            if closed[p] && !b.2 {
+                all_watertight = false;
+            }
+        }
         for k in (0..nodes.len()).rev() {
             let n = nodes[k];
             nodes[k].piece = if n.count == 1 {
@@ -254,7 +271,7 @@ impl Solid {
                 if a == b { a } else { MIXED }
             };
         }
-        Solid { tris, corner, part, piece, points, nodes, closed, any_closed, all_closed, first, near_from: from, near }
+        Solid { tris, corner, part, piece, points, nodes, closed, any_closed, all_closed, first, piece_bounds, all_watertight, near_from: from, near }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -273,22 +290,45 @@ impl Solid {
         if !self.any_closed || self.is_empty() || ((p - self.nodes[0].mid).abs() - self.nodes[0].half).max_element() > 0.0 {
             return false;
         }
-        let ray = |d: [f64; 3]| self.winding(p, DVec3::from(d).normalize(), skip) > 0;
-        let (a, b) = (ray([0.5773, 0.6214, 0.5297]), ray([-0.3127, 0.8411, -0.4413]));
-        if a == b { a } else { ray([0.7071, -0.2913, 0.6442]) }
+        if self.all_watertight && !self.piece_bounds.is_empty() {
+            let in_any = self.piece_bounds.iter().enumerate().any(|(i, &(lo, hi, _))| {
+                self.closed[i]
+                    && !skip(i as u32)
+                    && p.cmpge(lo - DVec3::splat(1e-6)).all()
+                    && p.cmple(hi + DVec3::splat(1e-6)).all()
+            });
+            if !in_any {
+                return false;
+            }
+        }
+        let ray = |d: DVec3| self.winding(p, d, skip) > 0;
+        let d0 = DVec3::new(0.5773, 0.6214, 0.5297).normalize();
+        let d1 = DVec3::new(-0.3127, 0.8411, -0.4413).normalize();
+        let (a, b) = (ray(d0), ray(d1));
+        if a == b { a } else { ray(DVec3::new(0.7071, -0.2913, 0.6442).normalize()) }
     }
     fn winding(&self, p: DVec3, d: DVec3, skip: &dyn Fn(u32) -> bool) -> i32 {
         const STACK_CAP: usize = 64;
         let inv = d.recip();
+        let inv_abs = inv.abs();
         let mut sum = 0;
         let mut stack = Pile::<_, STACK_CAP>::of(&[0]);
         while let Some(k) = stack.pop() {
             let n = &self.nodes[k as usize];
-            if n.piece != MIXED && (!self.closed[n.piece as usize] || skip(n.piece)) {
-                continue;
+            if n.piece != MIXED {
+                let pi = n.piece as usize;
+                if !self.closed[pi] || skip(n.piece) {
+                    continue;
+                }
+                if let Some(&(lo, hi, true)) = self.piece_bounds.get(pi) {
+                    if p.cmplt(lo - DVec3::splat(1e-5)).any() || p.cmpgt(hi + DVec3::splat(1e-5)).any() {
+                        continue;
+                    }
+                }
             }
-            let (a, b) = ((n.mid - n.half - p) * inv, (n.mid + n.half - p) * inv);
-            if a.min(b).max_element().max(0.0) > a.max(b).min_element() {
+            let c = (n.mid - p) * inv;
+            let e = n.half * inv_abs;
+            if (c - e).max_element().max(0.0) > (c + e).min_element() {
                 continue;
             }
             if n.count > 1 {
@@ -309,9 +349,12 @@ impl Solid {
             }
             let s = p - t[0];
             let u = s.dot(h) / det;
+            if !(u >= 0.0 && u <= 1.0) {
+                continue;
+            }
             let q = s.cross(e1);
             let v = d.dot(q) / det;
-            if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && e2.dot(q) / det > 0.0 {
+            if v >= 0.0 && u + v <= 1.0 && e2.dot(q) / det > 0.0 {
                 sum += if det < 0.0 { 1 } else { -1 };
             }
         }
@@ -500,6 +543,17 @@ impl View {
         let along_b = (self.turned * d).abs() - b.half - self.size_t * a.half;
         along_b.max_element() > gap
     }
+    /// Separating gap when `<= early_cut`, else returns `> early_cut` immediately.
+    #[inline]
+    pub fn sep_or_over(&self, a: &Node, b: &Node, early_cut: f64) -> f64 {
+        let d = self.m * b.mid + self.to_a.1 - a.mid;
+        let along_a = (d.abs() - a.half - self.size * b.half).max_element();
+        if along_a > early_cut {
+            return along_a;
+        }
+        let along_b = ((self.turned * d).abs() - b.half - self.size_t * a.half).max_element();
+        along_a.max(along_b)
+    }
     pub fn tri(&self, t: &[DVec3; 3]) -> [DVec3; 3] {
         t.map(|p| self.m * p + self.to_a.1)
     }
@@ -507,6 +561,15 @@ impl View {
 
 /// True when some direction keeps the triangles more than `gap` apart.
 pub fn tris_apart(a: &[DVec3; 3], b: &[DVec3; 3], gap: f64) -> bool {
+    if gap >= 0.0 {
+        let alo = a[0].min(a[1]).min(a[2]);
+        let ahi = a[0].max(a[1]).max(a[2]);
+        let blo = b[0].min(b[1]).min(b[2]);
+        let bhi = b[0].max(b[1]).max(b[2]);
+        if ((alo - bhi).max(blo - ahi)).max_element() > gap {
+            return true;
+        }
+    }
     let ea = [a[1] - a[0], a[2] - a[1], a[0] - a[2]];
     let eb = [b[1] - b[0], b[2] - b[1], b[0] - b[2]];
     let (na, nb) = (ea[0].cross(ea[1]), eb[0].cross(eb[1]));
@@ -820,6 +883,48 @@ mod fast_query_tests {
         });
         assert!(!open_tri.any_closed && !open_tri.all_closed);
         assert!(!open_tri.inside(DVec3::new(0.1, 0.1, 0.0)));
+    }
+
+    #[test]
+    fn watertight_piece_bounds_and_sep_or_over_preserve_queries() {
+        let cube = |off: DVec3, part: u32| {
+            let v = [
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(1.0, 0.0, 0.0),
+                DVec3::new(1.0, 1.0, 0.0),
+                DVec3::new(0.0, 1.0, 0.0),
+                DVec3::new(0.0, 0.0, 1.0),
+                DVec3::new(1.0, 0.0, 1.0),
+                DVec3::new(1.0, 1.0, 1.0),
+                DVec3::new(0.0, 1.0, 1.0),
+            ]
+            .map(|p| p + off);
+            let idx = [
+                [0, 2, 1], [0, 3, 2],
+                [4, 5, 6], [4, 6, 7],
+                [0, 1, 5], [0, 5, 4],
+                [2, 3, 7], [2, 7, 6],
+                [0, 4, 7], [0, 7, 3],
+                [1, 2, 6], [1, 6, 5],
+            ];
+            (idx.map(|[a, b, c]| [v[a], v[b], v[c]]).to_vec(), vec![part; 12])
+        };
+        let (mut tris, mut parts) = cube(DVec3::ZERO, 0);
+        let (t2, p2) = cube(DVec3::new(5.0, 5.0, 5.0), 1);
+        tris.extend(t2);
+        parts.extend(p2);
+        let solid = Solid::new(&Soup { tris, part: parts });
+        assert!(solid.inside(DVec3::new(0.5, 0.5, 0.5)));
+        assert!(solid.inside(DVec3::new(5.5, 5.5, 5.5)));
+        assert!(!solid.inside(DVec3::new(2.5, 2.5, 2.5)));
+        assert!(!solid.inside_but(DVec3::new(5.5, 5.5, 5.5), &|p| p == 1));
+        assert!(solid.inside_but(DVec3::new(0.5, 0.5, 0.5), &|p| p == 1));
+
+        let view = View::new((glam::DQuat::from_rotation_y(0.4), DVec3::new(1.5, 0.2, -0.3)));
+        for cut in [0.0, 0.1, 0.5, 2.0, 10.0] {
+            let s = view.sep_or_over(&solid.nodes[0], &solid.nodes[0], cut);
+            assert_eq!(s > cut, view.apart(&solid.nodes[0], &solid.nodes[0], cut));
+        }
     }
 }
 

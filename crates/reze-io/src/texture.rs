@@ -20,11 +20,19 @@ pub fn textured_material(id: &str) -> Result<(Arc<Model>, usize), String> {
     let bad = || format!("'{id}' does not name the textures of a model file");
     let mut parts = id.strip_prefix("file:").ok_or_else(bad)?.splitn(4, '|');
     let material: usize = parts.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
-    let unit = parts.next().ok_or_else(bad)?.parse().ok();
+    let unit = match parts.next().ok_or_else(bad)? {
+        "" => None,
+        value => Some(
+            value.parse::<f64>().ok()
+                .filter(|u| *u > 0.0 && u.is_finite())
+                .ok_or_else(|| format!("invalid texture id unit '{value}': expected positive finite meters per file unit or empty"))?,
+        ),
+    };
     let up = match parts.next().ok_or_else(bad)? {
         "y" => Some(Up::Y),
         "z" => Some(Up::Z),
-        _ => None,
+        "" => None,
+        value => return Err(format!("invalid texture id up axis '{value}': expected y, z or empty")),
     };
     let model = cached(Path::new(parts.next().ok_or_else(bad)?), Options { unit, up })?;
     if material >= model.materials.len() {

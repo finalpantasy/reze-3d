@@ -192,7 +192,10 @@ fn eval_flipbook_texel(kind: VfxKind, u: f32, v: f32, phase: f32, seed: u64) -> 
             }
             let turb = advected_field(u, v, phase, 1.8, 4.5, 4, seed);
             let heat = (env * 0.85 + (turb - 0.32) * 0.78 - h_norm * 0.22).clamp(0.0, 1.0);
-            let alpha = sm(0.16, 0.56, heat) * bottom_cap;
+            // Turbulence can stay hot even where the envelope tends to
+            // zero. Fade only that thin fringe before the hard zero cutoff;
+            // keep the bright interior and the periodic turbulence unchanged.
+            let alpha = sm(0.16, 0.56, heat) * bottom_cap * sm(1e-4, 0.05, env);
             let col = blackbody_fire(heat);
             [to_u8(col[0]), to_u8(col[1]), to_u8(col[2]), to_u8(alpha)]
         }
@@ -421,4 +424,60 @@ pub fn write_water_flow_maps(
     write_atomic(&out_dir.join("water_foam.png"), &foam_png?)?;
     write_atomic(&out_dir.join("water_flow.png"), &flow_png?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fire_env(u: f32, v: f32) -> f32 {
+        let h = (1.0 - v).clamp(0.0, 1.0);
+        let width = lerp(0.56, 0.14, h.powf(0.85));
+        let dx = (u - 0.5).abs() / width.max(0.05);
+        (1.0 - sm(0.15, 1.05, dx)) * sm(0.02, 0.22, h) * (1.0 - sm(0.68, 0.98, h))
+    }
+
+    #[test]
+    fn fire_atlas_fades_to_transparent_at_plume_boundary() {
+        let atlas = generate_flipbook(VfxKind::Fire, 2048, 7).unwrap();
+        let cell = (atlas.size / atlas.grid) as usize;
+        let side = atlas.size as usize;
+        let pix = |frame: usize, x: usize, y: usize| {
+            let i = (((frame/8)*cell+y)*side+(frame%8)*cell+x)*4;
+            [atlas.rgba[i],atlas.rgba[i+1],atlas.rgba[i+2],atlas.rgba[i+3]]
+        };
+        let mut max = (0u8,0usize,0usize,0usize);
+        let mut samples=0;
+        for y in 0..cell {
+            for x in 0..cell {
+                let env=fire_env(x as f32/cell as f32,y as f32/cell as f32);
+                if env > 1e-4 && env <= 0.002 {
+                    // Only the thin inner contour just above the transparent
+                    // cutoff, not the flame interior.
+                    for frame in 0..64 {
+                        let a=pix(frame,x,y)[3];
+                        if a>max.0 {max=(a,frame,x,y);}
+                        samples+=1;
+                    }
+                }
+            }
+        }
+        assert!(samples>1000, "native atlas must sample the actual thin boundary");
+        let core=pix(0,128,192);
+        assert!(core[0]>235 && core[1]>180 && core[3]>150, "hot core lost");
+        eprintln!("fire atlas near cutoff samples {samples}; max alpha {} frame {} pixel {},{}",max.0,max.1,max.2,max.3);
+        // The exact maximum known from the current atlas need not be preserved,
+        // but negligible coverage should never abruptly produce opaque color.
+        assert!(max.0 <= 1, "flame edge jumps from zero to alpha {}",max.0);
+    }
+
+    #[test]
+    fn fire_plume_boundary_stays_time_periodic() {
+        for seed in [7,31,123] {
+            for (u,v) in [(223.0/256.0,147.0/256.0),(39.0/256.0,133.0/256.0),(0.5,0.75),(0.0,0.0)] {
+                assert_eq!(eval_flipbook_texel(VfxKind::Fire,u,v,0.0,seed),
+                    eval_flipbook_texel(VfxKind::Fire,u,v,1.0,seed));
+            }
+        }
+    }
 }

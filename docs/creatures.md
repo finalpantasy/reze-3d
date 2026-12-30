@@ -71,4 +71,7 @@ Written as glTF morph targets (points and normals) with `targetNames`. Every mes
 `save_scene` and `load_scene` preserve valid shape keys and their animation tracks. If an edit changes the vertex count or
 triangle indices, Reze drops that mesh's keys and warns you. Recreate the keys after the edit, then use `export_glb`.
 
+## Recorded motion (`mocap`)
+`clip walk on rig = mocap("walk.bvh", loop: true, feet: true, floor: 0m)` loads a `.bvh`, `.glb` or `.gltf` file relative to the script, retargets it onto `rig` (biped or quadruped), locks planted feet with 2-bone IK, and optionally closes the loop. Optional: `clip: "name"` (for multi-clip glTF), `unit: 1cm`, `up: "z"`.
+
 `swim` needs a chain along z.

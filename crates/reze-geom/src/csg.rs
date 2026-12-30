@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod flush;
+mod precision;
 mod strip;
 
 /// Small and the same on every run, which keeps results the same too.
@@ -96,13 +97,22 @@ impl<'a> Solid<'a> {
         if let Some(i) = mesh.positions.iter().position(|p| !p.iter().all(|v| v.is_finite())) {
             return fail(format!("has a non-finite position at vertex {i}"));
         }
-        if let Some(t) = mesh.indices.iter().position(|t| t.iter().any(|&i| i as usize >= n)) {
-            return fail(format!("triangle {t} has an out-of-bounds vertex index (positions len {n})"));
-        }
         if mesh.indices.is_empty() {
             return fail("must be a closed non-empty mesh, but it has no triangles".into());
         }
-        let bounds = Aabb::of(mesh.positions.iter().map(|p| dvec(*p)));
+        // A loose vertex cannot set the precision of the cut or act as
+        // the representative of a rounded seam.
+        let mut used = vec![false; n];
+        for (t, tri) in mesh.indices.iter().enumerate() {
+            for &i in tri {
+                let Some(slot) = used.get_mut(i as usize) else {
+                    return fail(format!("triangle {t} has an out-of-bounds vertex index (positions len {n})"));
+                };
+                *slot = true;
+            }
+        }
+        let surface = mesh.positions.iter().enumerate().filter(|(i, _)| used[*i]);
+        let bounds = Aabb::of(surface.map(|(_, p)| dvec(*p)));
 
         let mut corner = equal_points(mesh);
         let mut edges = Edges::of(mesh, &corner);
@@ -111,6 +121,9 @@ impl<'a> Solid<'a> {
             let inv = (1e6 / bounds.size().max(1e-9)).clamp(1e5, 1e10);
             let mut first: FastMap<(i64, i64, i64), u32> = FastMap::default();
             let near = |(i, p): (usize, &[f32; 3])| {
+                if !used[i] {
+                    return i as u32;
+                }
                 let [x, y, z] = p.map(|v| (v as f64 * inv).round() as i64);
                 *first.entry((x, y, z)).or_insert(i as u32)
             };
@@ -267,6 +280,20 @@ fn name_faces(s: &Solid, tris: &[u32], keep_uv: bool, tol: f64) -> (Vec<u32>, Ve
             *k += 1;
         }
     }
+    // A split vertex can mark a texture or paint seam smaller than
+    // the interpolation tolerance. Never blend the two sides together.
+    let seam = |ta: u32, tb: u32| {
+        let a = s.mesh.indices[ta as usize];
+        let b = s.mesh.indices[tb as usize];
+        let canonical = |t: [u32; 3]| t.iter().all(|&i| s.corner[i as usize] == i);
+        if canonical(a) && canonical(b) {
+            return false;
+        }
+        a.into_iter().any(|i| b.iter().any(|&j| {
+            i != j && s.corner[i as usize] == s.corner[j as usize]
+                && ((keep_uv && s.uv(i) != s.uv(j)) || s.color(i) != s.color(j))
+        }))
+    };
     let mut order: Vec<u32> = (0..tris.len() as u32).collect();
     let by_size = |&a: &u32, &b: &u32| {
         let area = |i: u32| cross[i as usize].length_squared();
@@ -338,7 +365,9 @@ fn name_faces(s: &Solid, tris: &[u32], keep_uv: bool, tol: f64) -> (Vec<u32>, Ve
                 }
                 let tm = tris[m as usize];
                 let same_way = cross[m as usize].dot(unit) > 0.5 * cross[m as usize].length();
-                if same_way && s.slot(tm) == slot && s.mesh.indices[tm as usize].iter().all(|&i| fits(i)) {
+                if same_way && s.slot(tm) == slot && s.mesh.indices[tm as usize].iter().all(|&i| fits(i))
+                    && !seam(tris[t as usize], tm)
+                {
                     face[m as usize] = id;
                     stack.push(m);
                 }
@@ -705,6 +734,10 @@ pub fn boolean_csg(op: BooleanOp, lhs: &MeshData, rhs: &MeshData) -> RezeResult<
 }
 
 fn combine(op: BooleanOp, lhs: &MeshData, rhs: &MeshData, may_part: bool) -> RezeResult<(MeshData, Way)> {
+    combine_here(op, lhs, rhs, may_part, 0b111)
+}
+
+fn combine_here(op: BooleanOp, lhs: &MeshData, rhs: &MeshData, may_part: bool, axes: u8) -> RezeResult<(MeshData, Way)> {
     // waking another core takes longer than reading a small solid
     let small = lhs.indices.len().min(rhs.indices.len()) < 1000;
     let (a, b) = if small {
@@ -714,11 +747,23 @@ fn combine(op: BooleanOp, lhs: &MeshData, rhs: &MeshData, may_part: bool) -> Rez
     };
     let (a, b) = (a?, b?);
     let tol = rounding(&a.bounds, &b.bounds);
-    let near = slack(op, tol);
     // solids set against each other may stand a rounding step apart, which is no gap
-    if !a.bounds.overlaps(&b.bounds, if op == BooleanOp::Union { near } else { 0.0 }) {
+    if !a.bounds.overlaps(&b.bounds, if op == BooleanOp::Union { slack(op, tol) } else { 0.0 }) {
         return apart(op, lhs, rhs).map(|m| (m, Way::Apart));
     }
+    // A flush frame can move each end of an edge by 16 rounding steps.
+    // Look for isolated parts before choosing a tolerance for this cut.
+    let limit = 32.0 * tol;
+    if axes != 0 && (precision::small_edge(&a, limit) || precision::small_edge(&b, limit)) {
+        if let Some((remaining, groups)) = precision::bands(&a, &b, limit, axes) {
+            return precision::separate_cut(op, groups, may_part, remaining);
+        }
+    }
+    // A whole slab can be just one float step thick. A short edge on
+    // a chamfer must not turn off snapping on the rest of a turned box.
+    let thickness = (a.bounds.max - a.bounds.min).min(b.bounds.max - b.bounds.min).min_element();
+    let tol = if thickness > 0.0 && thickness <= limit { thickness * 2.0 * f32::EPSILON as f64 } else { tol };
+    let near = slack(op, tol);
     let big_is_lhs = lhs.indices.len() >= rhs.indices.len();
     let (big, small) = if big_is_lhs { (&a, &b) } else { (&b, &a) };
     if may_part {

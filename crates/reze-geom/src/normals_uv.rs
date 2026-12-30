@@ -1057,6 +1057,8 @@ mod bench_tests {
                 angle_threshold_deg: 42.0,
                 tex_size: 1024,
                 padding_px: 4,
+                hidden: false,
+                marked: false,
             },
             false,
         )
@@ -1163,6 +1165,8 @@ mod bench_tests {
                 angle_threshold_deg: 45.0,
                 tex_size: 512,
                 padding_px: 2,
+                hidden: false,
+                marked: false,
             },
             true,
         )

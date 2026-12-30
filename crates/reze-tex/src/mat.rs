@@ -136,29 +136,48 @@ pub(crate) struct Cell {
 pub(crate) fn cells(u: f32, v: f32, nx: i32, ny: i32, jitter: f32, seed: u64) -> Cell {
     let (x, y) = (u * nx as f32, v * ny as f32);
     let (ix, iy) = (x.floor() as i32, y.floor() as i32);
+    let axis = |p: f32, i: i32| {
+        [i, i - 1, i + 1].map(|j| {
+            let center = j as f32 + 0.5;
+            let gap = ((p - center).abs() - jitter.abs() * 0.5).max(0.0);
+            (center, gap * gap)
+        })
+    };
+    let (cols, rows) = (axis(x, ix), axis(y, iy));
+    let hash = crate::noise::neighbor_hashes(ix, iy, nx, ny, seed);
     let mut c = Cell { d1: 9.0, d2: 9.0, edge: 0.0, id: 0.0, dx: 0.0, dy: 0.0 };
-    // the home cell first, so most of the far ones can be skipped without hashing them
-    for (di, dj) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
-        let (i, j) = (ix + di, iy + dj);
-        let gap = |p: f32, cell: i32| ((p - (cell as f32 + 0.5)).abs() - jitter.abs() * 0.5).max(0.0);
-        let (lx, ly) = (gap(x, i), gap(y, j));
-        if lx * lx + ly * ly > c.d2 * c.d2 {
-            continue;
+    let mut visit = |i: usize, j: usize| {
+        let (cx, gx) = cols[i];
+        let (cy, gy) = rows[j];
+        if gx + gy > c.d2 * c.d2 {
+            return;
         }
-        let px = i as f32 + 0.5 + (hash2_u32(i, j, nx, ny, seed) - 0.5) * jitter;
-        let py = j as f32 + 0.5 + (hash2_u32(i, j, nx, ny, seed ^ 0x77) - 0.5) * jitter;
+        let px = cx + (hash(i, j, 0) - 0.5) * jitter;
+        let py = cy + (hash(i, j, 0x77) - 0.5) * jitter;
         let (dx, dy) = (x - px, y - py);
         let d = (dx * dx + dy * dy).sqrt();
         if d < c.d1 {
             c.d2 = c.d1;
             c.d1 = d;
-            c.id = hash2_u32(i, j, nx, ny, seed ^ 0x1234);
+            c.id = hash(i, j, 0x1234);
             c.dx = dx;
             c.dy = dy;
         } else if d < c.d2 {
             c.d2 = d;
         }
-    }
+    };
+    // Visit the home cell first, then sides and corners. Keep the order
+    // for equal distances. Constant indices let the compiler inline each
+    // visit without indexing a table in the inner loop.
+    visit(0, 0);
+    visit(1, 0);
+    visit(2, 0);
+    visit(0, 1);
+    visit(0, 2);
+    visit(1, 1);
+    visit(2, 1);
+    visit(1, 2);
+    visit(2, 2);
     c.edge = c.d2 - c.d1;
     c
 }
@@ -198,10 +217,8 @@ impl Ctx {
     }
     pub(crate) fn warp_offset(&self, u: f32, v: f32, m: f32, by: f32, k: u64) -> (f32, f32) {
         let s = by / self.repeat;
-        (
-            (self.f(u, v, m, 3, k) - 0.5) * s,
-            (self.f(u, v, m, 3, k + 1) - 0.5) * s,
-        )
+        let [x, y] = crate::noise::warp_noise(u, v, self.n(m) as u32, self.seed.wrapping_add(k));
+        ((x - 0.5) * s, (y - 0.5) * s)
     }
 }
 
@@ -663,5 +680,35 @@ pub fn texel(name: &str, x: &Ctx, u: f32, v: f32) -> Px {
 impl Ctx {
     fn even(&self, m: f32) -> i32 {
         (self.n(m) / 2).max(1) * 2
+    }
+}
+
+#[test]
+fn jittered_cells_keep_the_same_neighbor_and_edge_across_tile_seams() {
+    // Reference all nine points directly. Distance ties matter for both
+    // the material ID and the gradient used to shade the nearest point.
+    let at = [-1.0, -0.003, -f32::EPSILON, 0.0, 0.25, 0.5, 1.0 - f32::EPSILON, 1.0, 1.02];
+    for (nx, ny) in [(1, 1), (7, 13), (1, 125), (155, 72), (2000, 2000)] {
+        for jitter in [0.0, 0.4, 1.0, 1.25] {
+            for u in at {
+                for v in at {
+                    let seed = 0xFE76_4321_876A_5AAB;
+                    let actual = cells(u, v, nx, ny, jitter, seed);
+                    let (x, y) = (u * nx as f32, v * ny as f32);
+                    let mut points = [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1),
+                                      (-1, -1), (1, -1), (-1, 1), (1, 1)].map(|(di, dj)| {
+                        let (i, j) = (x.floor() as i32 + di, y.floor() as i32 + dj);
+                        let hash = |salt| hash2_u32(i, j, nx, ny, seed ^ salt);
+                        let dx = x - (i as f32 + 0.5 + (hash(0) - 0.5) * jitter);
+                        let dy = y - (j as f32 + 0.5 + (hash(0x77) - 0.5) * jitter);
+                        ((dx * dx + dy * dy).sqrt(), hash(0x1234), dx, dy)
+                    });
+                    points.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let (d, id, dx, dy) = points[0];
+                    assert_eq!((actual.d1, actual.d2, actual.edge), (d, points[1].0, points[1].0 - d));
+                    assert_eq!((actual.id, actual.dx, actual.dy), (id, dx, dy));
+                }
+            }
+        }
     }
 }

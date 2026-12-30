@@ -46,16 +46,49 @@ fn to_u8(v: f32) -> u8 {
     if x < 0.5 { 0 } else { (x + 0.5) as u8 }
 }
 
-/// The picture files a recipe reads by path. The files of a scan go by name: `scan::hash_files`.
-fn pictures(recipe: &reze_types::TextureRecipe) -> Vec<&str> {
+/// The scans that drive worn paint: a leak, streaks, dust and two kinds of scratch.
+pub const WORN_SCANS: [&str; 5] = ["leaking006", "leaking012a", "surfaceimperfections015", "scratches003", "scratches005"];
+
+/// Why worn paint goes without its scans, if the library lacks one of them.
+pub fn worn_scans_missing() -> Option<String> {
+    WORN_SCANS.iter().find_map(|name| {
+        let map = if *name == "leaking012a" { "rough" } else { "mask" };
+        let found = scan::map_path(name, map).and_then(|p| std::fs::File::open(p).map_err(|e| reze_types::RezeError::texture(e.to_string())));
+        found.err().map(|e| format!("{name}: {e}"))
+    })
+}
+
+/// A picture read directly, or the one scan map read by a picture mask.
+/// Complete scan materials have a separate key in `scan::hash_files`.
+enum PictureFile<'a> {
+    Path(&'a str),
+    Map(&'a str, &'a str),
+}
+
+fn mask_files<'a>(mask: &'a reze_types::mask::Mask, out: &mut Vec<PictureFile<'a>>) {
+    use reze_types::mask::Mask::*;
+    match mask {
+        Picture { scan, map, .. } => out.push(PictureFile::Map(scan, map)),
+        Spots { of, .. } | Chips { of, .. } | Not(of) | Times(_, of) => mask_files(of, out),
+        Any(parts) | Both(parts) => parts.iter().for_each(|part| mask_files(part, out)),
+        _ => {}
+    }
+}
+
+fn pictures(recipe: &reze_types::TextureRecipe) -> Vec<PictureFile<'_>> {
     use reze_types::TextureRecipe as R;
     match recipe {
         R::Mat { name, .. } if name == "scan" || name.starts_with("decal_") || name.starts_with("relief_") => Vec::new(),
-        R::Mat { path, .. } => path.iter().map(String::as_str).collect(),
+        R::Mat { path, .. } => path.as_deref().into_iter().map(PictureFile::Path).collect(),
         R::Finish { base, layers, marks } => {
             let mut all = pictures(base);
-            all.extend(layers.iter().filter_map(|l| l.coat.as_ref()?.look.as_deref()).flat_map(pictures));
-            all.extend(marks.iter().filter_map(|m| m.image.as_deref()));
+            for coat in layers.iter().filter_map(|layer| layer.coat.as_ref()) {
+                mask_files(&coat.mask, &mut all);
+                if let Some(look) = &coat.look {
+                    all.extend(pictures(look));
+                }
+            }
+            all.extend(marks.iter().filter_map(|m| m.image.as_deref()).map(PictureFile::Path));
             all
         }
         R::Composite { base, .. } => pictures(base),
@@ -65,13 +98,13 @@ fn pictures(recipe: &reze_types::TextureRecipe) -> Vec<&str> {
 
 /// True when the maps depend on files that may change, so a save has to hold the maps themselves.
 pub fn uses_pictures(recipe: &reze_types::TextureRecipe) -> bool {
-    scan::name_of(recipe).is_some() || !pictures(recipe).is_empty()
+    reads_images(recipe)
 }
 
 /// A small output may still decode several large sources, including scans
 /// in coats whose base is entirely procedural.
 pub fn reads_images(recipe: &reze_types::TextureRecipe) -> bool {
-    scan::has_scan(recipe) || !pictures(recipe).is_empty()
+    scan::has_scan(recipe) || finish::has_worn(recipe) || !pictures(recipe).is_empty()
 }
 
 /// Adds what is in the picture files now. A recipe without pictures keeps its old hash. A file
@@ -80,11 +113,29 @@ pub(crate) fn hash_pictures(recipe: &reze_types::TextureRecipe, h: &mut Sha256) 
     if let Some(name) = scan::name_of(recipe) {
         scan::hash_files(name, h)?;
     }
-    for path in pictures(recipe) {
-        h.update([1]);
-        h.update(file_digest(std::path::Path::new(path)).map_err(|e| {
-            RezeError::texture(format!("picture '{path}': {e} (use a PNG or JPEG file)"))
-        })?);
+    if finish::has_worn(recipe) && worn_scans_missing().is_none() {
+        // Older reductions lost the last row or column on odd-sized scans.
+        h.update(b"worn-scan-area-v1");
+        for name in WORN_SCANS {
+            scan::hash_files(name, h)?;
+        }
+    }
+    for picture in pictures(recipe) {
+        match picture {
+            PictureFile::Path(path) => {
+                h.update([1]);
+                h.update(file_digest(std::path::Path::new(path)).map_err(|e| {
+                    RezeError::texture(format!("picture '{path}': {e} (use a PNG or JPEG file)"))
+                })?);
+            }
+            PictureFile::Map(scan, map) => {
+                let path = scan::map_path(scan, map)?;
+                h.update([3]);
+                h.update(file_digest(&path).map_err(|e| {
+                    RezeError::texture(format!("picture mask '{scan}' map '{map}': {e}"))
+                })?);
+            }
+        }
     }
     Ok(())
 }
@@ -124,9 +175,10 @@ pub fn recipe_content_hash(def: &TextureDef) -> RezeResult<String> {
 
 
 /// Base color, normal and occlusion/roughness/metal pictures, packed side by side.
-fn encode_maps(size: u32, raw: &recipes::RawMaps) -> RezeResult<[Vec<u8>; 3]> {
+fn encode_maps(size: u32, raw: &recipes::RawMaps, grain: bool) -> RezeResult<[Vec<u8>; 3]> {
+    let color = if grain { png_enc::encode_grain } else { png_enc::encode_rgb8_png };
     let (albedo, (normal, orm)) = rayon::join(
-        || png_enc::encode_rgb8_png(size, &raw.albedo_rgb),
+        || color(size, &raw.albedo_rgb),
         || {
             rayon::join(
                 || png_enc::encode_rgb8_png(size, &raw.normal_rgb),
@@ -178,7 +230,11 @@ pub fn generate_with_fits(def: &TextureDef, fits: Option<&scan::Fits>) -> RezeRe
         if scan::is_scan(&def.recipe) {
             scan::encode(def.size, &def.recipe, &raw)
         } else {
-            encode_maps(def.size, &raw)
+            // Only procedural grain stores grey albedo for a material to tint.
+            // Bakes can carry colored wear, lettering or decals.
+            let grain = matches!(&def.recipe,
+                reze_types::TextureRecipe::Mat { name, path: None, .. } if name.starts_with("tint_"));
+            encode_maps(def.size, &raw, grain)
         }
     })?;
 
@@ -296,7 +352,7 @@ mod tests {
         }
     }
 
-    fn all_recipes() -> Vec<(&'static str, TextureRecipe)> {
+    pub(super) fn all_recipes() -> Vec<(&'static str, TextureRecipe)> {
         vec![
             (
                 "brushed_metal",

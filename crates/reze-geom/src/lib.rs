@@ -376,9 +376,11 @@ fn eval_op(op: &GeomOp, warnings: &mut Vec<String>) -> RezeResult<MeshData> {
             angle_threshold_deg,
             tex_size,
             padding_px,
+            hidden,
+            marked,
         } => {
             let base = eval_inner(inner, warnings)?;
-            reze_types::spent::on(reze_types::spent::Work::Uv, || uv_adapter::apply_unwrap_uv(&base, *angle_threshold_deg, *tex_size, *padding_px))
+            reze_types::spent::on(reze_types::spent::Work::Uv, || uv_adapter::apply_unwrap_uv_halving(&base, *angle_threshold_deg, *tex_size, *padding_px, reze_uv::Halve { hidden: *hidden, marked: *marked }))
         }
         GeomOp::Bevel {
             inner,
@@ -387,7 +389,9 @@ fn eval_op(op: &GeomOp, warnings: &mut Vec<String>) -> RezeResult<MeshData> {
             angle_threshold_deg,
         } => {
             let base = eval_inner(inner, warnings)?;
-            let mut out = bevel::bevel_mesh(&base, width.as_length_m()?, *segments, *angle_threshold_deg, warnings)?;
+            let mut out = bevel::bevel_with_charts(
+                &base, width.as_length_m()?, *segments, *angle_threshold_deg, imported::from_file(inner), warnings,
+            )?;
             edit::carry_tags(&mut out, &[&base]);
             Ok(imported::keep_normals(out, &[(inner, &base)]))
         }

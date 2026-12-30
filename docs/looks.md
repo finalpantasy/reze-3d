@@ -23,7 +23,7 @@ Plain `paint` is for small, clean or plastic parts. For the parts one sees first
 - Bowls, jars, bottles, lamps, clean panes: `clear_glass()`, a wall 2 to 5 mm thick: clear, with a bright rim and full reflections.
 - Window glass seen from outside, or a game that cannot show the above: `glass("#eef4f4", 0.08, 0.02)`, 3 to 6 mm thick, with something behind it. Above 0.2 it looks like a grey card. A dark room or vehicle: `dark_glass()`.
 - Two parts that touch differ in color, gloss or both. Rubber `paint("#1c1d1e", 0.8)`, plastic 0.4 to 0.55, polished 0.1 to 0.2. Nothing is pure black or white.
-- Join all parts of one paint first, then `|> weathered(0.45)`: grime gathers where the parts meet. Rubber, bare metal, tires: `|> grime(0.4)`. Bare chips where hands and boots hit: `|> coat(chips(8mm), paint("#4a4440", 0.5, 0.6))`. Keep `wear` at 0.15 to 0.3; more looks like camouflage.
+- Join all parts of one paint first, then `|> weathered(0.45)`: grime gathers where the parts meet. Rubber, bare metal, tires: `|> grime(0.4)`. Used, not new: `|> worn(0.5, touch: near(grip, 3cm))` before the grime: knocks, rubbed edges, a few scratches (`reze guide paint`). Keep `wear` at 0.15 to 0.3; more looks like camouflage.
 
 ## 2. Join parts the way they are made
 - No knife edges: `bevel(1mm, 2)` on small parts, 3 to 6 mm on furniture. It is what catches the light.

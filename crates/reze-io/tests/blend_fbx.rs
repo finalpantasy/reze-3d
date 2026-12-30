@@ -88,3 +88,75 @@ fn model_properties_declare_enums_for_blender() {
         assert_eq!((&*v[1].value_str, &*v[2].value_str, &*v[3].value_str, v[4].value_int), (kind, "", "", value), "{name}");
     }
 }
+
+#[test]
+fn coincident_fbx_faces_keep_distinct_control_points_materials_and_skin_weights() {
+    use std::collections::HashSet;
+    let d = dir("fbx_layers");
+    let (glb, fbx) = (d.join("panel.glb"), d.join("panel.fbx"));
+    let identity = glam::Mat4::IDENTITY.to_cols_array();
+    let panel = |material, indices, z| Prim {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]],
+        normals: vec![[0., 0., z]; 4],
+        uvs: vec![[material as f32 * 0.25, 0.75]; 4],
+        joints: vec![[0; 4]; 4],
+        weights: vec![[1., 0., 0., 0.]; 4],
+        indices,
+        material: Some(material),
+        ..Default::default()
+    };
+    let mut model = Model {
+        nodes: vec![
+            Node { name: "panel".into(), mesh: Some(0), skin: Some(0), ..Default::default() },
+            Node { name: "bone".into(), ..Default::default() },
+        ],
+        skins: vec![Skin { name: "skin".into(), joints: vec![1], inverse_bind: vec![identity] }],
+        materials: ["front", "back", "overlay"].map(|name| Material { name: name.into(), ..Default::default() }).into(),
+        ..Default::default()
+    };
+    for copies in [false, true] {
+        let prims = if copies {
+            vec![
+                panel(0, vec![0, 1, 2, 0, 2, 3], 1.),
+                panel(1, vec![3, 2, 0, 2, 1, 0], -1.),
+                panel(2, vec![1, 2, 0, 2, 3, 0], 1.),
+            ]
+        } else {
+            // Ordinary neighbors across a material boundary stay welded.
+            vec![panel(0, vec![0, 1, 2], 1.), panel(1, vec![0, 2, 3], 1.)]
+        };
+        model.meshes = vec![Mesh { name: "card".into(), prims }];
+        write_glb(&model, &glb).unwrap();
+        convert(&glb, &fbx, Default::default()).unwrap();
+        let scene = ufbx::load_memory(&fs::read(&fbx).unwrap(), Default::default()).unwrap();
+        let mesh = &scene.meshes[0];
+        // Blender removes polygons based on their set of control points,
+        // even when the winding or assigned material is different.
+        let mut unique = HashSet::new();
+        for face in mesh.vertex_indices.chunks_exact(3) {
+            let mut key = [face[0], face[1], face[2]];
+            key.sort_unstable();
+            assert!(unique.insert(key), "duplicate FBX control triangle {key:?}");
+        }
+        let layers = if copies { 3 } else { 1 };
+        assert_eq!(unique.len(), 2 * layers);
+        assert_eq!(mesh.num_vertices, 4 * layers);
+        let skin = &mesh.skin_deformers[0];
+        assert_eq!(skin.vertices.len(), mesh.num_vertices);
+        assert!(skin.vertices.iter().all(|v| v.num_weights == 1));
+        assert!(skin.weights.iter().all(|w| w.cluster_index == 0 && w.weight == 1.0));
+        assert_eq!(mesh.material_parts.len(), if copies { 3 } else { 2 });
+        for (slot, part) in mesh.material_parts.iter().enumerate() {
+            assert_eq!(part.num_triangles, if copies { 2 } else { 1 });
+            for &face in part.face_indices.iter() {
+                let start = mesh.faces[face as usize].index_begin as usize;
+                for i in start..start + 3 {
+                    let normal = mesh.vertex_normal.values[mesh.vertex_normal.indices[i] as usize];
+                    let uv = mesh.vertex_uv.values[mesh.vertex_uv.indices[i] as usize];
+                    assert_eq!(normal.z, if copies && slot == 1 { -1. } else { 1. });
+                    assert_eq!((uv.x, uv.y), (slot as f64 * 0.25, 0.25));
+                }
+            }
+        }
+    }
+}

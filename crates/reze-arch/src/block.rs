@@ -78,7 +78,34 @@ impl CityBlock {
                         p[2] * scl.z + pos.z,
                     ]);
                 }
-                mb.normals.extend_from_slice(&kit_md.normals);
+                // Normals transform by the inverse transpose of positive
+                // scale, not by the position transform. Keep the old path
+                // for uniform/invalid scales, and avoid a round trip when
+                // the active components have the same scale already.
+                let [sx, sy, sz] = inst.scale;
+                if inst.scale.iter().all(|v| v.is_finite() && *v > 0.0)
+                    && !(sx == sy && sy == sz)
+                {
+                    for &n in &kit_md.normals {
+                        let direction_changes =
+                            (n[0] != 0.0 && n[1] != 0.0 && sx != sy)
+                            || (n[0] != 0.0 && n[2] != 0.0 && sx != sz)
+                            || (n[1] != 0.0 && n[2] != 0.0 && sy != sz);
+                        if direction_changes && n.iter().all(|v| v.is_finite()) {
+                            // f64 avoids intermediate overflow/underflow at
+                            // finite but strongly anisotropic f32 scales.
+                            let x = f64::from(n[0]) / f64::from(sx);
+                            let y = f64::from(n[1]) / f64::from(sy);
+                            let z = f64::from(n[2]) / f64::from(sz);
+                            let len = x.hypot(y).hypot(z);
+                            mb.normals.push([(x / len) as f32, (y / len) as f32, (z / len) as f32]);
+                        } else {
+                            mb.normals.push(n);
+                        }
+                    }
+                } else {
+                    mb.normals.extend_from_slice(&kit_md.normals);
+                }
                 mb.uvs.extend_from_slice(&kit_md.uvs);
                 for tri in &kit_md.indices {
                     mb.indices.push([tri[0] + base, tri[1] + base, tri[2] + base]);
@@ -311,4 +338,79 @@ pub fn generate_main_street_block(num_buildings: usize, seed: u64) -> Result<Cit
         kit_meshes,
         instances,
     })
+}
+
+#[cfg(test)]
+mod instance_scale_normal_tests {
+    use super::*;
+
+    fn awning_fixture() -> (CityBlock,usize,usize,MeshData) {
+        let block=generate_main_street_block(1,7).unwrap();
+        let idx=block.instances.iter().position(|i|i.kit==KitAssetKind::AwningKit).expect("storefront awning instance");
+        let kit=block.kit_meshes.iter().find(|(k,_)|*k==KitAssetKind::AwningKit).unwrap().1.clone();
+        let base=block.streetscape.positions.len()+block.buildings.iter().map(|b|b.shell_mesh.positions.len()).sum::<usize>()
+            +block.instances[..idx].iter().map(|i|block.kit_meshes.iter().find(|(k,_)|*k==i.kit).unwrap().1.positions.len()).sum::<usize>();
+        (block,idx,base,kit)
+    }
+
+    #[test]
+    fn uneven_public_awning_scale_keeps_surface_normals_aligned() {
+        let (mut block,idx,base,kit)=awning_fixture();
+        block.instances[idx].scale=[1.0,2.0,0.5];
+        let baked=block.bake_combined_mesh();
+        // The top awning panel is a pair of triangles with a shared oblique
+        // planar normal. Use actual transformed triangle edges, not an assumed slope.
+        let mut worst=0.0f32;
+        let mut oblique=0;
+        for tri in &kit.indices {
+            let original=tri.map(|i|Vec3::from_array(kit.normals[i as usize]));
+            if original[0]!=original[1] || original[0]!=original[2] || original[0].y<=0.0
+                || original[0].z.abs()<1e-5 {continue;}
+            let [a,b,c]=tri.map(|i|Vec3::from_array(baked.positions[base+i as usize]));
+            let geometric=(b-a).cross(c-a).normalize();
+            for &i in tri {
+                let n=Vec3::from_array(baked.normals[base+i as usize]);
+                assert!((n.length()-1.0).abs()<1e-5);
+                worst=worst.max(n.dot(geometric).clamp(-1.0,1.0).acos().to_degrees());
+                oblique+=1;
+            }
+        }
+        eprintln!("actual custom awning: {oblique} top-vertex checks, largest normal error {worst:.6} deg");
+        assert!(oblique>=6,"fixture must include the real sloping awning face");
+        assert!(worst<0.05,"uneven scale misaligns actual awning normals by {worst} degrees");
+        // Normals along an axis do not need a float round-trip.
+        for (i,&n) in kit.normals.iter().enumerate() {
+            if n.iter().filter(|&&x|x!=0.0).count()==1 {
+                assert_eq!(baked.normals[base+i].map(f32::to_bits),n.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_or_direction_preserving_instances_keep_original_normal_bits() {
+        let (mut block,idx,base,kit)=awning_fixture();
+        for scale in [[2.0,2.0,2.0],[3.0,1.0,1.0],[-1.0,2.0,1.0],[0.0,2.0,1.0]] {
+            block.instances[idx].scale=scale;
+            let baked=block.bake_combined_mesh();
+            assert_eq!(&baked.normals[base..base+kit.normals.len()],&kit.normals[..],
+                "unchanged direction or pre-existing non-positive-scale policy changed at {scale:?}");
+        }
+    }
+    #[test]
+    fn finite_extreme_positive_scale_still_produces_finite_unit_normals() {
+        let (mut block,idx,base,kit)=awning_fixture();
+        block.instances[idx].scale=[1.0,1e-30,1e30];
+        let baked=block.bake_combined_mesh();
+        let mut oblique=0;
+        for (i,n) in kit.normals.iter().enumerate() {
+            if n[1]!=0.0 && n[2]!=0.0 {
+                let fixed=Vec3::from_array(baked.normals[base+i]);
+                assert!(fixed.is_finite() && (fixed.length()-1.0).abs()<1e-5);
+                assert!(fixed.y.abs()>0.999);
+                oblique+=1;
+            }
+        }
+        assert!(oblique>0);
+    }
+
 }

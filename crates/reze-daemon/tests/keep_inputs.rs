@@ -74,6 +74,24 @@ fn link_folder(to: &Path, link: &Path) {
 }
 
 #[test]
+fn a_directory_blocking_a_late_output_keeps_the_previous_delivery() {
+    for (blocked, previous, command) in [
+        ("stock.ship.json", "stock_lod0.glb", "ship stock.rz --for engine-a -o sub"),
+        ("variants.json", "A1.glb", "vary stock.rz --set w=2m,3m --size 128 --out sub"),
+        ("contact_sheet.png", "A1.glb", "vary stock.rz --set w=2m,3m --size 128 --out sub"),
+        ("A2.glb", "A1.glb", "vary stock.rz --set w=2m,3m --size 128 --out sub"),
+    ] {
+        let f = Folder::new(&format!("blocked-{blocked}"));
+        f.put("stock.rz", "let w = 1m\nshow box(w, 1m, 1m)\n");
+        let old = format!("sub/{previous}");
+        f.works(&format!("make stock.rz -o {old}"));
+        fs::create_dir(f.0.join("sub").join(blocked)).unwrap();
+        f.refuses(&old, command, "directory");
+        assert_eq!(fs::read_dir(f.0.join("sub")).unwrap().count(), 2);
+    }
+}
+
+#[test]
 fn make_never_replaces_its_script() {
     let f = Folder::new("make");
     f.put("a.rz", BOX);
@@ -153,4 +171,74 @@ fn the_other_commands_keep_their_inputs() {
     f.works("pack-ktx2 a.glb b.glb");
     f.works("convert a.glb -o b.glb");
     assert!(f.get("a.glb") == model);
+}
+
+#[test]
+fn vary_keeps_imports_in_built_and_failed_cells() {
+    for (cell, axis) in [("A1", "w=1m,2m"), ("A2", "w=1m,2kg")] {
+        let f = Folder::new(&format!("vary-{cell}"));
+        let model = format!("sub/{cell}.glb");
+        f.put("box.rz", BOX);
+        f.works(&format!("make box.rz -o {model}"));
+        let source = format!("let w = 1m\nshow import(\"{model}\")\nshow box(w, 10cm, 10cm) |> move(y: 2m)\n");
+        f.put("model.rz", source);
+        f.keeps(&model, &format!("vary model.rz --set {axis} --size 128 --out sub"));
+        // Neither a partial sheet nor a stray successful cell was published.
+        assert_eq!(fs::read_dir(f.0.join("sub")).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn vary_preflights_the_sheet_and_manifest_before_writing_any_cell() {
+    for name in ["contact_sheet.png", "variants.json", "A2.glb"] {
+        let f = Folder::new(&format!("vary-{name}"));
+        let source = "let w = 1m\nshow box(w, 10cm, 10cm)\n";
+        f.put("model.rz", source);
+        let alias = format!("sub/{name}");
+        fs::hard_link(f.0.join("model.rz"), f.0.join(&alias)).unwrap();
+        f.keeps(&alias, "vary model.rz --set w=1m,2m --size 128 --out sub");
+        assert_eq!(fs::read_dir(f.0.join("sub")).unwrap().count(), 1);
+        assert_eq!(f.get("model.rz"), source.as_bytes());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_locked_sheet_never_costs_the_older_model_of_a_failed_cell() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = Folder::new("vary-locked");
+    f.put("stock.rz", "let w = 1m\nshow box(w, 1m, 1m)\n");
+    f.works("vary stock.rz --set w=2m,3m --size 128 --out sub");
+    let older = f.get("sub/A1.glb");
+    // others may read it, nobody may replace it
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(f.0.join("sub/contact_sheet.png")).unwrap();
+    let r = f.reze("vary stock.rz --set w=unknown_width,3m --size 128 --out sub");
+    drop(held);
+    let said = String::from_utf8_lossy(&r.stderr);
+    assert!(!r.status.success() && said.contains("contact_sheet.png"), "{said}");
+    assert!(fs::read(f.0.join("sub/A1.glb")).is_ok_and(|now| now == older), "A1.glb went although the sheet still names it");
+    f.tidy();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_read_only_sheet_or_cell_keeps_every_earlier_variant_file() {
+    let f = Folder::new("vary-read-only");
+    f.put("stock.rz", "let w = 1m\nshow box(w, 1m, 1m)\n");
+    f.works("vary stock.rz --set w=2m,3m --size 128 --out sub");
+    let files = ["sub/A1.glb", "sub/A2.glb", "sub/contact_sheet.png", "sub/variants.json"];
+    let lock = |name: &str, on: bool| {
+        let mut p = fs::metadata(f.0.join(name)).unwrap().permissions();
+        p.set_readonly(on);
+        fs::set_permissions(f.0.join(name), p).unwrap();
+    };
+    for target in ["sub/A2.glb", "sub/contact_sheet.png", "sub/variants.json"] {
+        let before = files.map(|n| f.get(n));
+        lock(target, true);
+        let r = f.reze("vary stock.rz --set w=4m,5m --size 128 --out sub");
+        lock(target, false);
+        assert!(!r.status.success(), "vary said it worked over a read-only {target}");
+        assert!(files.map(|n| f.get(n)) == before, "an earlier file changed although {target} is read-only");
+        f.tidy();
+    }
 }

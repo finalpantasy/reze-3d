@@ -47,18 +47,35 @@ pub(crate) fn read(args: &Value) -> Result<Vec<Query<'_>>, String> {
     items.iter().enumerate().map(|(i, item)| parse(item).map_err(|why| format!("query {}: {why}", i + 1))).collect()
 }
 
-pub(crate) fn answer(store: &SceneStore, queries: &[Query<'_>]) -> Result<Value, String> {
+pub(crate) fn answer(
+    store: &SceneStore, queries: &[Query<'_>], shapes: Option<&crate::changes::Shapes>,
+) -> Result<Value, String> {
     let mut names = HashSet::new();
     let mut all = false;
     for q in queries {
         match *q {
-            Query::Part(name) => { names.insert(name); }
+            Query::Part(name) => {
+                if shapes.is_none_or(|s| !s.contains_key(name)) {
+                    names.insert(name);
+                }
+            }
             Query::Gap(a, b) => { names.extend([a, b]); }
             Query::At(_) => all = true,
         }
     }
-    let parts = selected_parts(store, |name| all || names.contains(name));
-    answers(queries, |q, target| row(&parts, q, target))
+    let parts = if all || !names.is_empty() {
+        selected_parts(store, |name| all || names.contains(name))
+    } else {
+        Vec::new()
+    };
+    answers(queries, |q, target| {
+        if let Query::Part(name) = *q {
+            if let Some((bounds, count)) = super::built_bounds(shapes, name) {
+                return part_row(name, bounds, super::part_pivot(store, name), count);
+            }
+        }
+        row(&parts, q, target)
+    })
 }
 
 fn answers(
@@ -100,6 +117,18 @@ fn answers(
     Ok(json!({"unit":"m", "results":rows}))
 }
 
+fn part_row(name: &str, b: Aabb, pivot: DVec3, count: usize) -> Result<Value, String> {
+    if count == 0 {
+        return Err(format!("no triangles for part '{name}'. Use a part name listed by make."));
+    }
+    let size = b.hi - b.lo;
+    if !size.is_finite() || !pivot.is_finite() {
+        return Err("no finite measurement for this geometry".into());
+    }
+    Ok(json!({"part":name, "size":size.to_array(), "min":b.lo.to_array(), "max":b.hi.to_array(),
+        "pivot":pivot.to_array(), "triangles":count}))
+}
+
 fn row(parts: &[Part], query: &Query<'_>, target: &mut Option<GapTarget>) -> Result<Value, String> {
     let find = |name: &str| {
         parts.iter().find(|p| p.name == name && !p.tris.is_empty())
@@ -109,13 +138,7 @@ fn row(parts: &[Part], query: &Query<'_>, target: &mut Option<GapTarget>) -> Res
     Ok(match *query {
         Query::Part(name) => {
             let p = find(name)?;
-            let b = Aabb::of(&p.tris);
-            let size = b.hi - b.lo;
-            if !size.is_finite() || !p.pivot.is_finite() {
-                return Err(invalid.into());
-            }
-            json!({"part":name, "size":size.to_array(), "min":b.lo.to_array(), "max":b.hi.to_array(),
-                "pivot":p.pivot.to_array(), "triangles":p.tris.len()})
+            return part_row(name, Aabb::of(&p.tris), p.pivot, p.tris.len());
         }
         Query::Gap(a, b) => {
             let (d, p, q, relation) = clearance(find(a)?, find(b)?, target);

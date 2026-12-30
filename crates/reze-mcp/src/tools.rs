@@ -168,7 +168,7 @@ impl Server {
             "make" => &Server::make,
             "edit" => &Server::edit,
             "look" => &|s, a| { s.warm()?; s.look(a) },
-            "measure" => &|s, a| if a["picture"].is_null() { s.warm()?; measure::measure(s.scene()?, a).map(Answer::from) } else { s.measure_picture(a) },
+            "measure" => &|s, a| if a["picture"].is_null() { s.warm()?; measure::measure_built(s.scene()?, a, s.built_shapes()).map(Answer::from) } else { s.measure_picture(a) },
             "check" => &Server::paged_check,
             "excerpt" => &Server::excerpt,
             "vary" => &Server::vary,
@@ -208,7 +208,7 @@ impl Server {
                 }
                 let Some(queries) = &batch else { return single(s, args) };
                 s.warm()?;
-                let data = measure::batch::answer(s.scene()?, queries)?;
+                let data = measure::batch::answer(s.scene()?, queries, s.built_shapes())?;
                 let text = data.to_string();
                 structured = Some(data);
                 Ok(Answer::from(text))

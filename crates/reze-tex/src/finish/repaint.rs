@@ -71,7 +71,7 @@ pub(super) fn stride(layers: &[super::Layer]) -> usize {
 
 // Font data is external to the recipe. Avoid carrying lettering into a
 // different paint job, including lettering under a composite mask.
-fn has_letters(mask: &reze_types::mask::Mask) -> bool {
+pub(super) fn has_letters(mask: &reze_types::mask::Mask) -> bool {
     use reze_types::mask::Mask::*;
     match mask {
         Letters { .. } => true,

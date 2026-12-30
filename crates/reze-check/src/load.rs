@@ -298,9 +298,9 @@ pub fn check_inputs(bytes: &[u8]) -> Option<(Value, &[u8])> {
     Some((root, &bytes[20 + n..]))
 }
 
-/// Stores joint notes in a .glb, and marks looping clips. Other viewers ignore them.
-pub fn attach(bytes: &[u8], notes: &Value) -> Result<Vec<u8>, String> {
-    let (n, mut root) = json_chunk(bytes)?;
+/// Stores joint notes in a .glb JSON chunk without touching any binary payload.
+pub fn attach_json(json_bytes: &[u8], notes: &Value) -> Result<Vec<u8>, String> {
+    let mut root: Value = serde_json::from_slice(json_bytes).map_err(|e| format!("bad gltf json: {e}"))?;
     root["extras"]["reze_motion"] = notes.clone();
     let loops = notes["clips"].as_array().into_iter().flatten().filter(|c| c["loop"] == true);
     for c in loops {
@@ -310,6 +310,13 @@ pub fn attach(bytes: &[u8], notes: &Value) -> Result<Vec<u8>, String> {
     }
     let mut text = serde_json::to_vec(&root).map_err(|e| e.to_string())?;
     text.resize(text.len().next_multiple_of(4), b' ');
+    Ok(text)
+}
+
+/// Stores joint notes in a .glb, and marks looping clips. Other viewers ignore them.
+pub fn attach(bytes: &[u8], notes: &Value) -> Result<Vec<u8>, String> {
+    let (n, _) = json_chunk(bytes)?;
+    let text = attach_json(&bytes[20..20 + n], notes)?;
     let rest = &bytes[20 + n..];
     let mut out = Vec::with_capacity(20 + text.len() + rest.len());
     out.extend_from_slice(&bytes[..8]);
@@ -335,6 +342,12 @@ fn local(n: &glb::GltfNode) -> (DVec3, DQuat, DVec3) {
 }
 
 pub fn load(bytes: &[u8]) -> Result<Model, String> {
+    with_shading(bytes).map(|(model, _, _)| model)
+}
+
+/// Shading uses the same header and embedded BIN as geometry. Release
+/// decoded data URI buffers before building the acceleration structures.
+pub(super) fn with_shading(bytes: &[u8]) -> Result<(Model, glb::GltfRoot, &[u8]), String> {
     let (_, header) = json_chunk(bytes)?;
     let notes: Notes = match header.pointer("/extras/reze_motion") {
         Some(v) => Notes::deserialize(v).map_err(|e| format!("the joint notes in this .glb are broken: {e}"))?,
@@ -604,7 +617,8 @@ pub fn load(bytes: &[u8]) -> Result<Model, String> {
         clip.jumps.dedup();
         clips.push(clip);
     }
-    Ok(Model { notes, part_names, movers, soups, clips, skipped, skins, flaws, shown })
+    let model = Model { notes, part_names, movers, soups, clips, skipped, skins, flaws, shown };
+    Ok((model, parsed.root, parsed.bin_chunk.unwrap_or_default()))
 }
 
 /// When a node is switched off: its size jumps between nothing and what it is at rest. None for any other change of size.

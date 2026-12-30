@@ -80,8 +80,9 @@ impl<'a> Painted<'a> {
                     key.add(rep.to_le_bytes());
                     key.add((mesh.uvs.len() as u64).to_le_bytes());
                     for f in mesh.uvs.iter().flatten() { key.add(f.to_le_bytes()); }
-                    key.add((s.old.len() as u64).to_le_bytes());
-                    for f in s.old.iter().flatten() { key.add(f.to_le_bytes()); }
+                    let frame = super::source_frame(mesh, &s.old);
+                    key.add((frame.len() as u64).to_le_bytes());
+                    for f in frame.iter().flatten() { key.add(f.to_le_bytes()); }
                 } else {
                     key.add([0]);
                 }

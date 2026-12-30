@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+mod etc1s;
+
 use rayon::prelude::*;
 
 use crate::gltf::{Doc, Res};
@@ -539,7 +541,7 @@ fn ktx_layout(b:&[u8])->Option<(ktx2::Reader<&[u8]>,bool)> {
     let r=ktx2::Reader::new(b).ok()?;
     let h=r.header();
     if h.face_count!=1 || h.pixel_depth>1 || h.layer_count>1 || h.pixel_width==0 || h.pixel_height==0 { return None; }
-    let rgba=matches!(h.format,Some(ktx2::Format::R8G8B8A8_UNORM | ktx2::Format::R8G8B8A8_SRGB));
+    let rgba=etc1s::matches(&r) || matches!(h.format,Some(ktx2::Format::R8G8B8A8_UNORM | ktx2::Format::R8G8B8A8_SRGB));
     let block=matches!(h.format,Some(ktx2::Format::BC7_UNORM_BLOCK | ktx2::Format::BC7_SRGB_BLOCK)) || (h.format.is_none() && r.color_model()==Some(ktx2::ColorModel::UASTC));
     (rgba||block).then_some((r,rgba))
 }
@@ -575,12 +577,13 @@ fn ktx(b: &[u8], role: Role, edge: u32) -> Res<Texture> {
     if h.face_count != 1 || h.pixel_depth > 1 || h.layer_count > 1 || h.pixel_width==0 || h.pixel_height==0 {
         return Err("only flat KTX2 pictures are read".into());
     }
+    if etc1s::matches(&r) { return etc1s::load(&r, role, edge); }
     let mixed = r.color_model() == Some(ktx2::ColorModel::UASTC);
     let form = match h.format {
         Some(ktx2::Format::BC7_UNORM_BLOCK | ktx2::Format::BC7_SRGB_BLOCK) => Form::Bc7,
         Some(ktx2::Format::R8G8B8A8_UNORM | ktx2::Format::R8G8B8A8_SRGB) => Form::Rgba8,
         None if mixed => Form::Bc7,
-        _ => return Err("this KTX2 packing is not read (BC7, UASTC and RGBA8 are)".into()),
+        _ => return Err("this KTX2 packing is not read (BC7, ETC1S, UASTC and RGBA8 are)".into()),
     };
     let (mut width, mut height) = (0, 0);
     let mut levels = Vec::new();

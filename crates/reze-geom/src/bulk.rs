@@ -187,6 +187,38 @@ impl Xf {
         }
     }
 
+    fn tangent(&self, mut t: [f32; 4]) -> [f32; 4] {
+        let v = DVec3::new(t[0] as f64, t[1] as f64, t[2] as f64);
+        let v = (self.mat * v).normalize_or_zero();
+        if v.length_squared() >= 1e-12 {
+            (t[0], t[1], t[2]) = (v.x as f32, v.y as f32, v.z as f32);
+        }
+        if self.flip {
+            t[3] = -t[3];
+        }
+        t
+    }
+
+    /// A corner corrected after a squeeze needs its tangent projected into
+    /// the corrected shading plane too.
+    fn correct_frames(
+        normals: &mut [[f32; 3]],
+        tangents: &mut [[f32; 4]],
+        corrections: Vec<(usize, [f32; 3])>,
+    ) {
+        for (i, normal) in corrections {
+            normals[i] = normal;
+            if let Some(t) = tangents.get_mut(i) {
+                let n = DVec3::from_array(normal.map(f64::from)).normalize();
+                let v = DVec3::new(t[0] as f64, t[1] as f64, t[2] as f64);
+                let v = (v - n * n.dot(v))
+                    .try_normalize()
+                    .unwrap_or_else(|| n.any_orthonormal_vector());
+                (t[0], t[1], t[2]) = (v.x as f32, v.y as f32, v.z as f32);
+            }
+        }
+    }
+
     /// Transform into one copy's final slices, with indices relative to the joined mesh.
     pub(crate) fn write_copy(
         &self,
@@ -194,13 +226,15 @@ impl Xf {
         base: u32,
         positions: &mut [[f32; 3]],
         normals: &mut [[f32; 3]],
+        tangents: &mut [[f32; 4]],
         indices: &mut [[u32; 3]],
     ) {
         fill(positions, &m.positions, |p| self.point(p));
         fill(normals, &m.normals, |n| self.normal(n));
-        for (i, normal) in self.squeezed_normals(m) {
-            normals[i] = normal;
+        if !tangents.is_empty() {
+            fill(tangents, &m.tangents, |t| self.tangent(t));
         }
+        Self::correct_frames(normals, tangents, self.squeezed_normals(m));
         if self.flip {
             fill(indices, &m.indices, |t| [base + t[0], base + t[2], base + t[1]]);
         } else {
@@ -213,26 +247,9 @@ impl Xf {
         m.positions.par_iter_mut().with_min_len(GRAIN).for_each(|p| *p = self.point(*p));
         m.normals.par_iter_mut().with_min_len(GRAIN).for_each(|n| *n = self.normal(*n));
         for t in &mut m.tangents {
-            let v = DVec3::new(t[0] as f64, t[1] as f64, t[2] as f64);
-            let v = (self.mat * v).normalize_or_zero();
-            if v.length_squared() >= 1e-12 {
-                (t[0], t[1], t[2]) = (v.x as f32, v.y as f32, v.z as f32);
-            }
-            if self.flip {
-                t[3] = -t[3];
-            }
+            *t = self.tangent(*t);
         }
-        for (i, normal) in corrections {
-            m.normals[i] = normal;
-            if let Some(t) = m.tangents.get_mut(i) {
-                let n = DVec3::from_array(normal.map(f64::from)).normalize();
-                let v = DVec3::new(t[0] as f64, t[1] as f64, t[2] as f64);
-                let v = (v - n * n.dot(v))
-                    .try_normalize()
-                    .unwrap_or_else(|| n.any_orthonormal_vector());
-                (t[0], t[1], t[2]) = (v.x as f32, v.y as f32, v.z as f32);
-            }
-        }
+        Self::correct_frames(&mut m.normals, &mut m.tangents, corrections);
         if self.flip {
             m.indices.par_iter_mut().with_min_len(GRAIN).for_each(|t| t.swap(1, 2));
         }
@@ -263,6 +280,7 @@ impl Batch {
 
 /// Joins everything into one mesh, written once into memory of exactly the right size.
 pub(crate) fn join(mut parts: Vec<Batch>) -> RezeResult<MeshData> {
+    let has_skin = crate::ops::joined_skin(parts.iter().map(|b| &b.mesh))?;
     let mut has_colors = false;
     for b in &parts {
         let m = &b.mesh;
@@ -281,12 +299,19 @@ pub(crate) fn join(mut parts: Vec<Batch>) -> RezeResult<MeshData> {
     if has_uv1 && parts.iter().any(|b|!b.mesh.positions.is_empty()&&b.mesh.uvs1.is_empty()) {
         return Err(RezeError::geom("merge/placed: mixed TEXCOORD_1 presence; refusing implicit UV fabrication"));
     }
+    let has_tangents = parts.iter().any(|b| !b.mesh.tangents.is_empty());
+    if has_tangents {
+        for b in &mut parts {
+            if let std::borrow::Cow::Owned(frames) = crate::ops::joined_tangents(&b.mesh)? {
+                b.mesh.tangents = frames;
+            }
+        }
+    }
     if parts.len() == 1 && parts[0].at.is_none() {
         let mut m = parts.remove(0).mesh;
         if m.mat_slots.len() != m.indices.len() {
             m.mat_slots = vec![0; m.indices.len()];
         }
-        (m.tangents, m.joints, m.weights) = Default::default();
         return Ok(m);
     }
     let sum = |f: fn(&MeshData) -> usize| -> usize {
@@ -303,13 +328,15 @@ pub(crate) fn join(mut parts: Vec<Batch>) -> RezeResult<MeshData> {
     let mut out = MeshData {
         positions: vec![[0.0; 3]; verts],
         normals: vec![[0.0; 3]; normals],
+        tangents: if has_tangents { vec![[0.0; 4]; verts] } else { Vec::new() },
         uvs: vec![[0.0; 2]; uvs],
         uvs1: if has_uv1 {vec![[0.0;2];verts]}else{Vec::new()},
         colors: if has_colors { vec![[0.0; 4]; verts] } else { Vec::new() },
+        joints: if has_skin { Vec::with_capacity(verts) } else { Vec::new() },
+        weights: if has_skin { Vec::with_capacity(verts) } else { Vec::new() },
         indices: vec![[0; 3]; tris],
         mat_slots: vec![0; tris],
         closed: !parts.is_empty() && parts.iter().all(|b| b.mesh.closed),
-        ..Default::default()
     };
     struct Slot<'a> {
         m: &'a MeshData,
@@ -317,6 +344,7 @@ pub(crate) fn join(mut parts: Vec<Batch>) -> RezeResult<MeshData> {
         base: u32,
         p: &'a mut [[f32; 3]],
         n: &'a mut [[f32; 3]],
+        tangent: &'a mut [[f32; 4]],
         uv: &'a mut [[f32; 2]],
         uv1: &'a mut [[f32; 2]],
         colors: &'a mut [[f32; 4]],
@@ -331,18 +359,24 @@ pub(crate) fn join(mut parts: Vec<Batch>) -> RezeResult<MeshData> {
     let mut slots = Vec::with_capacity(parts.iter().map(Batch::copies).sum());
     let (mut p, mut n, mut uv) = (&mut out.positions[..], &mut out.normals[..], &mut out.uvs[..]);
     let mut uv1=&mut out.uvs1[..];
+    let mut tangent = &mut out.tangents[..];
     let mut colors = &mut out.colors[..];
     let (mut t, mut s) = (&mut out.indices[..], &mut out.mat_slots[..]);
     let mut base = 0u32;
     for b in &parts {
         let m = &b.mesh;
         for k in 0..b.copies() {
+            if has_skin {
+                out.joints.extend_from_slice(&m.joints);
+                out.weights.extend_from_slice(&m.weights);
+            }
             slots.push(Slot {
                 m,
                 xf: b.at.as_ref().map(|a| a[k]),
                 base,
                 p: take(&mut p, m.positions.len()),
                 n: take(&mut n, m.normals.len()),
+                tangent: take(&mut tangent, m.tangents.len()),
                 uv: take(&mut uv, m.uvs.len()),
                 uv1: take(&mut uv1,m.uvs1.len()),
                 colors: if has_colors { take(&mut colors, m.positions.len()) } else { &mut [] },
@@ -355,16 +389,12 @@ pub(crate) fn join(mut parts: Vec<Batch>) -> RezeResult<MeshData> {
     slots.into_par_iter().for_each(|c| {
         let (m, base) = (c.m, c.base);
         match c.xf {
-            Some(x) => {
-                fill(c.p, &m.positions, |p| x.point(p));
-                fill(c.n, &m.normals, |n| x.normal(n));
-                for (i, normal) in x.squeezed_normals(m) {
-                    c.n[i] = normal;
-                }
-            }
+            Some(x) => x.write_copy(m, base, c.p, c.n, c.tangent, c.t),
             None => {
                 fill(c.p, &m.positions, |p| p);
                 fill(c.n, &m.normals, |n| n);
+                c.tangent.copy_from_slice(&m.tangents);
+                fill(c.t, &m.indices, |t| t.map(|v| base + v));
             }
         }
         fill(c.uv, &m.uvs, |u| u);
@@ -376,11 +406,6 @@ pub(crate) fn join(mut parts: Vec<Batch>) -> RezeResult<MeshData> {
             } else {
                 c.colors.copy_from_slice(&m.colors);
             }
-        }
-        if c.xf.is_some_and(|x| x.flip) {
-            fill(c.t, &m.indices, |t| [base + t[0], base + t[2], base + t[1]]);
-        } else {
-            fill(c.t, &m.indices, |t| t.map(|v| base + v));
         }
         if m.mat_slots.len() == m.indices.len() {
             c.s.copy_from_slice(&m.mat_slots);

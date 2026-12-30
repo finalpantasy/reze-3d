@@ -397,6 +397,33 @@ fn lacquer_stays_level_under_paint_and_dirt() {
     assert!(leaning("paint", json!([coat(look("paint", red), 0.0)])) > 5000, "paint keeps its grain");
 }
 
+#[test]
+fn a_picture_is_read_at_its_place_wraps_and_moves_with_turn_and_seed() {
+    let dir = std::env::temp_dir().join(format!("reze-mask-picture-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("corner")).unwrap();
+    // white in the upper left quarter only
+    let rgb: Vec<u8> = (0..16u32).flat_map(|i| [if i % 4 < 2 && i / 4 < 2 { 255u8 } else { 0 }; 3]).collect();
+    std::fs::write(dir.join("corner/mask.png"), reze_tex::png_enc::encode_rgb8_png(4, &rgb).unwrap()).unwrap();
+    let list = r#"{"materials":[{"name":"corner","size_m":[1,1],"maps":{"mask":"mask.png"}}]}"#;
+    std::fs::write(dir.join("manifest.json"), list).unwrap();
+    let scan = dir.join("corner").to_string_lossy().replace('\\', "/");
+    let read = |turn: f32, seed: u32, x: f32, y: f32| {
+        let m = Mask::Picture { scan: scan.clone(), map: "mask".into(), size: 0.4, turn, seed };
+        Field::new(&m, None, &slope(0.0), 0.001).unwrap().at([x, y, 0.0], [0.0, 0.0, 1.0])
+    };
+    // across is x and down is -y: 0.1 m is a quarter of the picture
+    assert!(read(0.0, 0, 0.1, -0.1) > 0.99);
+    assert!(read(0.0, 0, 0.3, -0.1) < 0.01);
+    assert!(read(0.0, 0, 0.5, -0.5) > 0.99);
+    assert!(read(0.0, 0, -0.3, 0.3) > 0.99);
+    assert!(read(180.0, 0, -0.1, 0.1) > 0.99);
+    assert!(read(180.0, 0, 0.1, -0.1) < 0.01);
+    let row = |seed| (0..16).map(|i| read(0.0, seed, i as f32 * 0.025, -i as f32 * 0.013)).collect::<Vec<_>>();
+    assert_eq!(row(3), row(3));
+    assert_ne!(row(0), row(3));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Four sharp longitudinal edges, with the same paint on the broad faces.
 fn worn_drum(name: &str, layer: serde_json::Value) -> Vec<u8> {
     let mut base = json!({"kind":"mat", "name":name, "repeat":0.4, "colors":[[0.5, 0.08, 0.05]]});

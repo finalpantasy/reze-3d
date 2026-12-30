@@ -30,6 +30,12 @@ extension and attributes, including when changing units or up axis.
 For a static file, `import` flattens the node tree into one mesh per material, keeping colors, UVs and supported PNG/JPEG maps.
 It moves, rotates, mirrors, joins and paints like any shape. Example: `let a = import("a.obj")  show a + (a |> move(2m,0m,0m))`
 
+Imported material maps can be up to 512 MiB per file and 16,384 pixels per edge.
+Reze validates static PNGs one row at a time and keeps the original bytes.
+The 1 GiB PNG decode limit allows an 8K square RGBA image at 16 bits per channel
+or a 16K square RGBA image at 8 bits per channel. JPEGs still use a 256 MiB
+decode budget with four bytes reserved per pixel.
+
 For a `.glb` or `.gltf` with skins or animation, `import` keeps the node hierarchy, textures, skins and transform clips by default.
 For a static copy, use `import("hero.glb", rig: false)` or `import("hero.glb") |> still()`.
 Script imports do not support morph targets or their weight tracks.

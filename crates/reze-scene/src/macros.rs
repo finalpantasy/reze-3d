@@ -1890,6 +1890,8 @@ pub(crate) fn handle_clevis_linkage(
         angle_threshold_deg: 45.0,
         tex_size: 512,
         padding_px: 4,
+        hidden: false,
+        marked: false,
     };
     register_mesh(
         store,
@@ -1934,6 +1936,8 @@ pub(crate) fn handle_clevis_linkage(
         angle_threshold_deg: 45.0,
         tex_size: 512,
         padding_px: 4,
+        hidden: false,
+        marked: false,
     };
     register_mesh(
         store,

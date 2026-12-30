@@ -1,6 +1,8 @@
 mod shape_pack;
 pub use shape_pack::pack_shapes;
+mod spare;
 mod strips;
+pub use spare::HALF_SLOT;
 
 use glam::{DVec3, Vec2};
 pub mod charts;
@@ -95,11 +97,38 @@ fn ordered_edge(a: usize, b: usize) -> (usize, usize) {
     }
 }
 
+/// Which islands may get half the texels.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Halve {
+    /// Those no eye can reach. Only for a mesh whose faces all hide what is behind them.
+    pub hidden: bool,
+    /// Those whose faces all carry [`HALF_SLOT`], set by the maker.
+    pub marked: bool,
+}
+
+/// What [`unwrap_and_pack_halving`] gives.
+pub struct Unwrapped {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<[u32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    /// With [`HALF_SLOT`] on the faces of half islands, when there are any.
+    pub mat_slots: Vec<u16>,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+    pub stats: UvChartStats,
+    /// Points that were one before a long island was cut, in groups: shade each group alike.
+    pub seams: Vec<Vec<u32>>,
+}
+
 /// Charts longer than this many times their width are laid with the long side along u.
 const STRIP_ASPECT: f64 = 2.0;
 
+#[derive(Clone)]
 struct ChartProjection {
     follow_u: bool,
+    /// Gets half the texels of the others.
+    half: bool,
     tri_indices: Vec<usize>,
     /// Local vertex indices `[0..orig_verts.len()]` per triangle in `tri_indices`
     local_tris: Vec<[u32; 3]>,
@@ -433,6 +462,42 @@ pub fn unwrap_and_pack_mesh(
     Vec<[f32; 4]>,
     UvChartStats,
 )> {
+    // no new points: the triangles stay the ones given
+    let r = unwrap(positions, normals, indices, mat_slots, joints, weights, cfg, Halve::default(), false)?;
+    Ok((r.positions, r.normals, r.indices, r.uvs, r.mat_slots, r.joints, r.weights, r.stats))
+}
+
+/// [`unwrap_and_pack_mesh`], with more texels where they are seen: half density for the islands `halve`
+/// names, and a strip so long that it alone sets the scale is cut across. A cut adds points on old
+/// edges and triangles with them, only when `may_cut` and never on a skinned mesh. Islands of full density never get fewer
+/// pixels per metre than without; when nothing is gained the layout is the same.
+#[allow(clippy::too_many_arguments)]
+pub fn unwrap_and_pack_halving(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    mat_slots: &[u16],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    cfg: &UvUnwrapConfig,
+    halve: Halve,
+    may_cut: bool,
+) -> RezeResult<Unwrapped> {
+    unwrap(positions, normals, indices, mat_slots, joints, weights, cfg, halve, may_cut && joints.is_empty())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn unwrap(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    mat_slots: &[u16],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    cfg: &UvUnwrapConfig,
+    halve: Halve,
+    may_cut: bool,
+) -> RezeResult<Unwrapped> {
     if !cfg.angle_threshold_deg.is_finite()
         || cfg.tex_size == 0
         || cfg.tex_size > (i32::MAX as u32) / 4
@@ -480,15 +545,16 @@ pub fn unwrap_and_pack_mesh(
     }
 
     if indices.is_empty() || positions.is_empty() {
-        return Ok((
-            positions.to_vec(),
-            normals.to_vec(),
-            indices.to_vec(),
-            vec![[0.0, 0.0]; positions.len()],
-            mat_slots.to_vec(),
-            joints.to_vec(),
-            weights.to_vec(),
-            UvChartStats {
+        return Ok(Unwrapped {
+            positions: positions.to_vec(),
+            normals: normals.to_vec(),
+            indices: indices.to_vec(),
+            uvs: vec![[0.0, 0.0]; positions.len()],
+            mat_slots: mat_slots.to_vec(),
+            joints: joints.to_vec(),
+            weights: weights.to_vec(),
+            seams: Vec::new(),
+            stats: UvChartStats {
                 chart_count: 0,
                 coverage: 0.0,
                 padding_px: cfg.padding_px.max(4),
@@ -496,7 +562,7 @@ pub fn unwrap_and_pack_mesh(
                 median_density_px_per_m: 0.0,
                 overlap_detected: false,
             },
-        ));
+        });
     }
 
     // 1. Compute bounds & weld vertices for topological adjacency (in f64 to avoid huge-coord overflow)
@@ -601,6 +667,7 @@ pub fn unwrap_and_pack_mesh(
     let cone_deg = (angle_deg * 1.35).clamp(angle_deg, 89.0);
     let cos_cone = cone_deg.to_radians().cos();
 
+    let half_face = |ti: usize| halve.marked && mat_slots.get(ti).is_some_and(|s| s & HALF_SLOT != 0);
     let mut tri_chart = vec![usize::MAX; num_tris];
     // Reserve only a fully verified sweep wall. Caps still use ordinary planar charts.
     let mut charts = if any_degen {
@@ -633,7 +700,7 @@ pub fn unwrap_and_pack_mesh(
             let n_mean_unit = mean_n.normalize_or_zero();
             for &nb_opt in &tri_adj[cur] {
                 let Some(nb) = nb_opt else { continue };
-                if tri_chart[nb] != usize::MAX {
+                if tri_chart[nb] != usize::MAX || half_face(nb) != half_face(seed) {
                     continue;
                 }
                 let n_nb = tri_unit_n[nb];
@@ -698,7 +765,7 @@ pub fn unwrap_and_pack_mesh(
                 let n_mean_unit = mean_n.normalize_or_zero();
                 for &nb_opt in &tri_adj[cur] {
                     let Some(nb) = nb_opt else { continue };
-                    if tri_chart[nb] != usize::MAX {
+                    if tri_chart[nb] != usize::MAX || half_face(nb) != half_face(seed) {
                         continue;
                     }
                     let n_nb = tri_unit_n[nb];
@@ -841,6 +908,7 @@ pub fn unwrap_and_pack_mesh(
 
         charts.push(ChartProjection {
             follow_u: false,
+            half: false,
             tri_indices: tri_list,
             local_tris,
             orig_verts,
@@ -851,16 +919,295 @@ pub fn unwrap_and_pack_mesh(
         });
     }
 
-    // 5. Gutter-padded Skyline Bottom-Left Atlas Packing
+    for c in &mut charts {
+        c.half = !c.tri_indices.is_empty() && c.tri_indices.iter().all(|&ti| half_face(ti));
+    }
     let tex_size = cfg.tex_size.max(32);
+    let mut mesh = spare::Mesh {
+        positions: positions.into(),
+        normals: normals.into(),
+        indices: indices.into(),
+        slots: mat_slots.into(),
+        welded: vert_to_wv,
+        next_welded: next_wv,
+        seam: Default::default(),
+    };
+    let packed = spread(&mut mesh, &mut charts, tex_size, cfg.padding_px, halve, may_cut && !any_degen);
+    let Packed { scale: final_scale, boxes: placed_boxes, pad: final_pad, active_pad, shaped } = packed;
+    let (positions, normals, indices) = (&mesh.positions[..], &mesh.normals[..], &mesh.indices[..]);
+    let num_tris = indices.len();
+
+    // 6. Emit split vertices & packed UVs (pre-sized buffers)
+    let total_out_verts: usize = charts.iter().map(|c| c.orig_verts.len()).sum();
+    let mut out_positions = Vec::with_capacity(total_out_verts);
+    let mut out_normals = Vec::with_capacity(total_out_verts);
+    let mut out_uvs = Vec::with_capacity(total_out_verts);
+    let mut out_joints = Vec::with_capacity(if has_skin { total_out_verts } else { 0 });
+    let mut out_weights = Vec::with_capacity(if has_skin { total_out_verts } else { 0 });
+    let mut out_indices = vec![[0u32; 3]; num_tris];
+    let mut out_mat_slots = if mesh.slots.is_empty() {
+        vec![0; num_tris]
+    } else {
+        mesh.slots.to_vec()
+    };
+    // what bakes into these islands has to know their texels are larger
+    if charts.iter().any(|c| c.half) {
+        out_mat_slots.iter_mut().for_each(|s| *s &= !HALF_SLOT);
+        for &ti in charts.iter().filter(|c| c.half).flat_map(|c| &c.tri_indices) {
+            out_mat_slots[ti] |= HALF_SLOT;
+        }
+    }
+    let mut seams: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+
+    let tex_f = tex_size as f64;
+    let pad_f = final_pad as f64;
+    let margin_uv = (pad_f / tex_f).clamp(0.0, 0.45);
+
+    for (ci, c) in charts.iter().enumerate() {
+        let base_v = out_positions.len() as u32;
+        let pb = placed_boxes[ci];
+
+        let final_scale = final_scale * if c.half { HALF } else { 1.0 };
+        // If chart is sub-pixel degenerate (< 1px), map its local coords inside [0, 1] px span
+        let sx = if c.width_m * final_scale < 1e-6 {
+            0.0
+        } else {
+            final_scale
+        };
+        let sy = if c.height_m * final_scale < 1e-6 {
+            0.0
+        } else {
+            final_scale
+        };
+
+        for (li, &vi) in c.orig_verts.iter().enumerate() {
+            let p = positions[vi as usize];
+            let n = normals[vi as usize];
+            if mesh.seam.contains(&vi) {
+                seams.entry(vi).or_default().push(out_positions.len() as u32);
+            }
+            out_positions.push([norm_f32(p[0]), norm_f32(p[1]), norm_f32(p[2])]);
+            out_normals.push([norm_f32(n[0]), norm_f32(n[1]), norm_f32(n[2])]);
+            if has_skin {
+                out_joints.push(joints[vi as usize]);
+                out_weights.push(weights[vi as usize]);
+            }
+            // a shaped place already scales what it is given
+            let lxy = c.local_uv_m[li];
+            let lxy = if c.half && shaped.is_some() { lxy.map(|x| x * HALF) } else { lxy };
+            let (u, v) = if let Some((_, places)) = &shaped {
+                let q = places[ci].apply(Vec2::new(lxy[0] as f32, lxy[1] as f32));
+                let span = 1.0 - 2.0 * margin_uv;
+                ((margin_uv + q.x as f64 * span) as f32, (margin_uv + q.y as f64 * span) as f32)
+            } else {
+                let px_x = pb.x + pad_f + (lxy[0] * sx).min(pb.rw);
+                let px_y = pb.y + pad_f + (lxy[1] * sy).min(pb.rh);
+                (
+                    (px_x / tex_f).clamp(margin_uv, 1.0 - margin_uv) as f32,
+                    (px_y / tex_f).clamp(margin_uv, 1.0 - margin_uv) as f32,
+                )
+            };
+            out_uvs.push([norm_f32(u), norm_f32(v)]);
+        }
+
+        for (&ti, &lt) in c.tri_indices.iter().zip(c.local_tris.iter()) {
+            out_indices[ti] = [base_v + lt[0], base_v + lt[1], base_v + lt[2]];
+        }
+    }
+
+    // 7. Compute deterministic UvChartStats
+    let mut uv_tri_area_px2_total = 0.0f64;
+    let mut densities: Vec<f32> = Vec::with_capacity(charts.len());
+    for c in &charts {
+        let mut uv_area_uv2 = 0.0f64;
+        for &ti in &c.tri_indices {
+            let tri = out_indices[ti];
+            let a = Vec2::from_array(out_uvs[tri[0] as usize]);
+            let b = Vec2::from_array(out_uvs[tri[1] as usize]);
+            let d = Vec2::from_array(out_uvs[tri[2] as usize]);
+            let area2 = ((b - a).perp_dot(d - a)).abs() as f64;
+            uv_area_uv2 += 0.5 * area2;
+        }
+        uv_tri_area_px2_total += uv_area_uv2;
+        if c.world_area_m2 > 1e-10 {
+            let px_area = uv_area_uv2 * tex_f * tex_f;
+            let dens = (px_area / c.world_area_m2).sqrt() as f32;
+            if dens.is_finite() {
+                densities.push(dens);
+            }
+        } else {
+            densities.push((final_scale * if c.half { HALF } else { 1.0 }) as f32);
+        }
+    }
+    densities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let min_density = densities.first().copied().unwrap_or(final_scale as f32);
+    let median_density = if densities.is_empty() {
+        final_scale as f32
+    } else {
+        densities[densities.len() / 2]
+    };
+
+    // Check box disjointness via O(N log N) sweep-and-prune on x0
+    let mut overlap_detected = false;
+    // Shaped islands may share a box; the packer never gives a cell to two of them.
+    let mut box_bounds: Vec<(f64, f64, f64, f64)> = placed_boxes
+        .iter()
+        .take(if shaped.is_some() { 0 } else { usize::MAX })
+        .map(|b| {
+            let x0 = b.x + pad_f;
+            let y0 = b.y + pad_f;
+            (x0, x0 + b.rw, y0, y0 + b.rh)
+        })
+        .collect();
+    box_bounds.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    'chk: for i in 0..box_bounds.len() {
+        let (ax0, ax1, ay0, ay1) = box_bounds[i];
+        let x_limit = ax1 - 1e-6;
+        for j in (i + 1)..box_bounds.len() {
+            let (bx0, bx1, by0, by1) = box_bounds[j];
+            if bx0 >= x_limit {
+                break;
+            }
+            if ax0 < bx1 - 1e-6 && ay0 < by1 - 1e-6 && ay1 > by0 + 1e-6 {
+                overlap_detected = true;
+                break 'chk;
+            }
+        }
+    }
+
+    let stats = UvChartStats {
+        chart_count: charts.len(),
+        coverage: uv_tri_area_px2_total.clamp(0.0, 1.0) as f32,
+        padding_px: active_pad,
+        min_density_px_per_m: min_density,
+        median_density_px_per_m: median_density,
+        overlap_detected,
+    };
+
+    Ok(Unwrapped {
+        positions: out_positions,
+        normals: out_normals,
+        indices: out_indices,
+        uvs: out_uvs,
+        mat_slots: out_mat_slots,
+        joints: out_joints,
+        weights: out_weights,
+        stats,
+        seams: seams.into_values().filter(|g| g.len() > 1).collect(),
+    })
+}
+
+/// The density of a half island against the rest.
+const HALF: f64 = 0.5;
+/// A layout must gain this much in scale to take the place of the plain one.
+const PAYS: f64 = 1.02;
+/// One round of cuts must gain this much.
+const CUT_PAYS: f64 = 1.12;
+
+struct Packed {
+    /// Pixels per metre of a full island.
+    scale: f64,
+    boxes: Vec<PlacedBox>,
+    pad: u32,
+    active_pad: u32,
+    shaped: Option<(f64, Vec<shape_pack::Place>)>,
+}
+
+/// The layout of the islands: the plain one, or one with half islands and cuts where that gives the
+/// full islands more pixels per metre.
+fn spread(
+    mesh: &mut spare::Mesh,
+    charts: &mut Vec<ChartProjection>,
+    tex_size: u32,
+    padding_px: u32,
+    halve: Halve,
+    may_cut: bool,
+) -> Packed {
+    let marked: Vec<bool> = charts.iter().map(|c| c.half).collect();
+    charts.iter_mut().for_each(|c| c.half = false);
+    let plain = pack_charts(charts, tex_size, padding_px);
+    // the fallback grid gives each island its own scale: leave it alone
+    if plain.pad == 0 {
+        return plain;
+    }
+    let extent = |c: &ChartProjection| c.width_m.max(c.height_m) * if c.half { HALF } else { 1.0 };
+    let spans = |charts: &[ChartProjection], p: &Packed| {
+        charts.iter().filter(|c| spare::strip(c)).map(extent).fold(0.0, f64::max) * p.scale >= 0.85 * (tex_size - 2 * p.pad) as f64
+    };
+    if !halve.hidden && !halve.marked && !(may_cut && spans(charts, &plain)) {
+        return plain;
+    }
+    let walls = (halve.hidden || may_cut).then(|| spare::Walls::new(&mesh.positions, &mesh.indices));
+    let (was_mesh, was_charts) = (mesh.clone(), charts.clone());
+    let unseen = match &walls {
+        Some(w) if halve.hidden => spare::hidden_islands(mesh, w, charts),
+        _ => vec![false; charts.len()],
+    };
+    for (c, (m, u)) in charts.iter_mut().zip(marked.iter().zip(unseen)) {
+        c.half = *m || u;
+    }
+    let halved = charts.iter().any(|c| c.half) && !charts.iter().all(|c| c.half);
+    if !halved {
+        charts.iter_mut().for_each(|c| c.half = false);
+    }
+    let mut best = if halved {
+        pack_charts(charts, tex_size, padding_px)
+    } else {
+        pack_charts(&was_charts, tex_size, padding_px)
+    };
+    if let Some(walls) = walls.as_ref().filter(|_| may_cut) {
+        for _ in 0..3 {
+            if best.pad == 0 || !spans(charts, &best) {
+                break;
+            }
+            let (kept_mesh, kept_charts) = (mesh.clone(), charts.clone());
+            let next = spare::cut_long(mesh, walls, charts).then(|| pack_charts(charts, tex_size, padding_px));
+            match next {
+                Some(p) if p.scale >= best.scale * CUT_PAYS => best = p,
+                _ => {
+                    (*mesh, *charts) = (kept_mesh, kept_charts);
+                    break;
+                }
+            }
+        }
+    }
+    if best.pad > 0 && best.scale >= plain.scale * PAYS {
+        return best;
+    }
+    (*mesh, *charts) = (was_mesh, was_charts);
+    charts.iter_mut().for_each(|c| c.half = false);
+    plain
+}
+
+/// Packs the islands as they are, a half one at half its size.
+fn pack_charts(charts: &[ChartProjection], tex_size: u32, padding_px: u32) -> Packed {
+    let small: Vec<ChartProjection>;
+    let charts = if charts.iter().any(|c| c.half) {
+        small = charts
+            .iter()
+            .map(|c| {
+                let mut c = c.clone();
+                if c.half {
+                    c.local_uv_m.iter_mut().for_each(|p| *p = p.map(|x| x * HALF));
+                    c.width_m *= HALF;
+                    c.height_m *= HALF;
+                }
+                c
+            })
+            .collect();
+        &small[..]
+    } else {
+        charts
+    };
+    // 5. Gutter-padded Skyline Bottom-Left Atlas Packing
     // Padding: 8 px for each 2048 px of the longer side, at least 4 px
     let min_intake_pad = ((tex_size as u64 * 8).div_ceil(2048) as u32).max(4);
-    let req_pad_px = cfg.padding_px.max(min_intake_pad);
+    let req_pad_px = padding_px.max(min_intake_pad);
     let mut active_pad = req_pad_px;
 
     let mut total_box_area_m2 = 0.0f64;
     let mut max_extent_m = 1e-6f64;
-    for c in &charts {
+    for c in charts {
         total_box_area_m2 += c.width_m * c.height_m;
         max_extent_m = max_extent_m.max(c.width_m).max(c.height_m);
     }
@@ -879,19 +1226,19 @@ pub fn unwrap_and_pack_mesh(
         let mut s_lo = 0.0f64;
 
         // Verify minimal scale = 0 fits at this padding
-        if !skyline_pack_core(&charts, tex_size as i32, cand_pad as i32, 0.0, &mut scratch, None) {
+        if !skyline_pack_core(charts, tex_size as i32, cand_pad as i32, 0.0, &mut scratch, None) {
             continue;
         }
         // Tighten upper bound if needed
         while s_hi < 1e7
-            && skyline_pack_core(&charts, tex_size as i32, cand_pad as i32, s_hi, &mut scratch, None)
+            && skyline_pack_core(charts, tex_size as i32, cand_pad as i32, s_hi, &mut scratch, None)
         {
             s_lo = s_hi;
             s_hi *= 1.5;
         }
         for _ in 0..26 {
             let mid = 0.5 * (s_lo + s_hi);
-            if skyline_pack_core(&charts, tex_size as i32, cand_pad as i32, mid, &mut scratch, None)
+            if skyline_pack_core(charts, tex_size as i32, cand_pad as i32, mid, &mut scratch, None)
             {
                 s_lo = mid;
             } else {
@@ -945,155 +1292,13 @@ pub fn unwrap_and_pack_mesh(
     // Real outlines instead of boxes, when there are few enough islands: kept only when it
     // gives more texels than the skyline did at the same gap.
     let shaped = if charts.len() <= SHAPE_PACK_MAX && final_pad > 0 {
-        shape_layout(&charts, tex_size, final_pad).filter(|s| s.0 > final_scale)
+        shape_layout(charts, tex_size, final_pad).filter(|s| s.0 > final_scale)
     } else {
         None
     };
-    let final_scale = shaped.as_ref().map_or(final_scale, |s| s.0);
 
-    // 6. Emit split vertices & packed UVs (pre-sized buffers)
-    let total_out_verts: usize = charts.iter().map(|c| c.orig_verts.len()).sum();
-    let mut out_positions = Vec::with_capacity(total_out_verts);
-    let mut out_normals = Vec::with_capacity(total_out_verts);
-    let mut out_uvs = Vec::with_capacity(total_out_verts);
-    let mut out_joints = Vec::with_capacity(if has_skin { total_out_verts } else { 0 });
-    let mut out_weights = Vec::with_capacity(if has_skin { total_out_verts } else { 0 });
-    let mut out_indices = vec![[0u32; 3]; num_tris];
-    let out_mat_slots = if mat_slots.is_empty() {
-        vec![0; num_tris]
-    } else {
-        mat_slots.to_vec()
-    };
-
-    let tex_f = tex_size as f64;
-    let pad_f = final_pad as f64;
-    let margin_uv = (pad_f / tex_f).clamp(0.0, 0.45);
-
-    for (ci, c) in charts.iter().enumerate() {
-        let base_v = out_positions.len() as u32;
-        let pb = placed_boxes[ci];
-
-        // If chart is sub-pixel degenerate (< 1px), map its local coords inside [0, 1] px span
-        let sx = if c.width_m * final_scale < 1e-6 {
-            0.0
-        } else {
-            final_scale
-        };
-        let sy = if c.height_m * final_scale < 1e-6 {
-            0.0
-        } else {
-            final_scale
-        };
-
-        for (li, &vi) in c.orig_verts.iter().enumerate() {
-            let p = positions[vi as usize];
-            let n = normals[vi as usize];
-            out_positions.push([norm_f32(p[0]), norm_f32(p[1]), norm_f32(p[2])]);
-            out_normals.push([norm_f32(n[0]), norm_f32(n[1]), norm_f32(n[2])]);
-            if has_skin {
-                out_joints.push(joints[vi as usize]);
-                out_weights.push(weights[vi as usize]);
-            }
-            let lxy = c.local_uv_m[li];
-            let (u, v) = if let Some((_, places)) = &shaped {
-                let q = places[ci].apply(Vec2::new(lxy[0] as f32, lxy[1] as f32));
-                let span = 1.0 - 2.0 * margin_uv;
-                ((margin_uv + q.x as f64 * span) as f32, (margin_uv + q.y as f64 * span) as f32)
-            } else {
-                let px_x = pb.x + pad_f + (lxy[0] * sx).min(pb.rw);
-                let px_y = pb.y + pad_f + (lxy[1] * sy).min(pb.rh);
-                (
-                    (px_x / tex_f).clamp(margin_uv, 1.0 - margin_uv) as f32,
-                    (px_y / tex_f).clamp(margin_uv, 1.0 - margin_uv) as f32,
-                )
-            };
-            out_uvs.push([norm_f32(u), norm_f32(v)]);
-        }
-
-        for (&ti, &lt) in c.tri_indices.iter().zip(c.local_tris.iter()) {
-            out_indices[ti] = [base_v + lt[0], base_v + lt[1], base_v + lt[2]];
-        }
-    }
-
-    // 7. Compute deterministic UvChartStats
-    let mut uv_tri_area_px2_total = 0.0f64;
-    let mut densities: Vec<f32> = Vec::with_capacity(charts.len());
-    for c in &charts {
-        let mut uv_area_uv2 = 0.0f64;
-        for &ti in &c.tri_indices {
-            let tri = out_indices[ti];
-            let a = Vec2::from_array(out_uvs[tri[0] as usize]);
-            let b = Vec2::from_array(out_uvs[tri[1] as usize]);
-            let d = Vec2::from_array(out_uvs[tri[2] as usize]);
-            let area2 = ((b - a).perp_dot(d - a)).abs() as f64;
-            uv_area_uv2 += 0.5 * area2;
-        }
-        uv_tri_area_px2_total += uv_area_uv2;
-        if c.world_area_m2 > 1e-10 {
-            let px_area = uv_area_uv2 * tex_f * tex_f;
-            let dens = (px_area / c.world_area_m2).sqrt() as f32;
-            if dens.is_finite() {
-                densities.push(dens);
-            }
-        } else {
-            densities.push(final_scale as f32);
-        }
-    }
-    densities.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let min_density = densities.first().copied().unwrap_or(final_scale as f32);
-    let median_density = if densities.is_empty() {
-        final_scale as f32
-    } else {
-        densities[densities.len() / 2]
-    };
-
-    // Check box disjointness via O(N log N) sweep-and-prune on x0
-    let mut overlap_detected = false;
-    // Shaped islands may share a box; the packer never gives a cell to two of them.
-    let mut box_bounds: Vec<(f64, f64, f64, f64)> = placed_boxes
-        .iter()
-        .take(if shaped.is_some() { 0 } else { usize::MAX })
-        .map(|b| {
-            let x0 = b.x + pad_f;
-            let y0 = b.y + pad_f;
-            (x0, x0 + b.rw, y0, y0 + b.rh)
-        })
-        .collect();
-    box_bounds.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    'chk: for i in 0..box_bounds.len() {
-        let (ax0, ax1, ay0, ay1) = box_bounds[i];
-        let x_limit = ax1 - 1e-6;
-        for j in (i + 1)..box_bounds.len() {
-            let (bx0, bx1, by0, by1) = box_bounds[j];
-            if bx0 >= x_limit {
-                break;
-            }
-            if ax0 < bx1 - 1e-6 && ay0 < by1 - 1e-6 && ay1 > by0 + 1e-6 {
-                overlap_detected = true;
-                break 'chk;
-            }
-        }
-    }
-
-    let stats = UvChartStats {
-        chart_count: charts.len(),
-        coverage: uv_tri_area_px2_total.clamp(0.0, 1.0) as f32,
-        padding_px: active_pad,
-        min_density_px_per_m: min_density,
-        median_density_px_per_m: median_density,
-        overlap_detected,
-    };
-
-    Ok((
-        out_positions,
-        out_normals,
-        out_indices,
-        out_uvs,
-        out_mat_slots,
-        out_joints,
-        out_weights,
-        stats,
-    ))
+    let shaped_scale = shaped.as_ref().map(|s| s.0);
+    Packed { scale: shaped_scale.unwrap_or(final_scale), boxes: placed_boxes, pad: final_pad, active_pad, shaped }
 }
 
 /// Above this the outlines cost more time than they are worth.

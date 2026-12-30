@@ -28,7 +28,7 @@ fn same(a: &GeneratedTextureMaps, b: &GeneratedTextureMaps) -> bool {
 fn baked(s: &mut SceneStore, base: TextureRecipe) -> std::sync::Arc<GeneratedTextureMaps> {
     let one = || ScalarInput::Number(1.0);
     let cube = GeomOp::Box { w: one(), h: one(), d: one(), segs: [1, 1, 1] };
-    let recipe = GeomOp::UnwrapUv { inner: Box::new(cube), angle_threshold_deg: 45.0, tex_size: 128, padding_px: 8 };
+    let recipe = GeomOp::UnwrapUv { inner: Box::new(cube), angle_threshold_deg: 45.0, tex_size: 128, padding_px: 8, hidden: false, marked: false };
     let r = s.apply(Request::CreateMesh { id: "m".into(), closed: true, recipe, material_id: None });
     assert!(r.ok, "{:?}", r.message);
     let r = s.apply(Request::CreateTexture { id: "base".into(), size: 64, recipe: base });

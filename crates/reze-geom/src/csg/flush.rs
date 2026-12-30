@@ -23,11 +23,14 @@ fn place(p: DVec3) -> Place {
 pub(super) struct Frame {
     into: DMat3,
     back: DMat3,
-    /// by axis, where the flush faces are
-    flat: [Vec<f64>; 3],
-    near: f64,
+    /// By axis, the level and local rounding allowance of each flush face.
+    flat: [Vec<(f64, f64)>; 3],
     /// corners of flush faces, seen along the axes
     known: FastMap<Place, DVec3>,
+}
+
+fn snap(levels: &[(f64, f64)], x: f64) -> f64 {
+    levels.iter().find(|&&(y, near)| (x - y).abs() <= near).map_or(x, |&(y, _)| y)
 }
 
 impl Frame {
@@ -37,9 +40,7 @@ impl Frame {
         }
         let mut q = self.into * p;
         for k in 0..3 {
-            if let Some(x) = self.flat[k].iter().find(|x| (**x - q[k]).abs() <= self.near) {
-                q[k] = *x;
-            }
+            q[k] = snap(&self.flat[k], q[k]);
         }
         q
     }
@@ -126,13 +127,25 @@ fn planes(s: &Solid, tris: &[u32], near: f64) -> Vec<Flat> {
     all
 }
 
+/// A distant part can widen the search, but cannot close a real gap here.
+/// Project each coordinate's rounding onto the face normal. Translating a
+/// face in its own plane need not make the distance to it less precise.
+fn local_slack(p: [DVec3; 3], q: [DVec3; 3], normal: DVec3, near: f64) -> f64 {
+    if near <= WRITTEN {
+        return near;
+    }
+    let reach = p.into_iter().chain(q).fold(DVec3::ZERO, |v, x| v.max(x.abs()));
+    near.min(WRITTEN.max(reach.dot(normal.abs()) * 2.0 * f32::EPSILON as f64))
+}
+
 /// Do the two lie in one plane, as far as single precision can tell?
-fn flush(f: &Flat, g: &Flat, near: f64) -> bool {
+fn flush(f: &Flat, g: &Flat, near: f64) -> Option<f64> {
     if f.normal.dot(g.normal).abs() < 0.9999 || !f.bounds.overlaps(&g.bounds, near) {
-        return false;
+        return None;
     }
     let (wide, other) = if f.area >= g.area { (f, g) } else { (g, f) };
-    other.points.iter().all(|p| (*p - wide.points[0]).dot(wide.normal).abs() <= near)
+    let near = local_slack(f.points, g.points, wide.normal, near);
+    other.points.iter().all(|p| (*p - wide.points[0]).dot(wide.normal).abs() <= near).then_some(near)
 }
 
 /// Along which axis of the world do both lie at the very same number?
@@ -149,13 +162,26 @@ struct Pair {
     normal: DVec3,
     at: DVec3,
     weight: f64,
+    near: f64,
 }
 
-/// The axes that make flush faces of the two solids equal, or None when they already are or there
-/// are none.
-pub(super) fn frame(a: (&Solid, &[u32]), b: (&Solid, &[u32]), tol: f64) -> Option<Frame> {
-    let near = tol;
-    let ((fine, tris), (other, few)) = if a.1.len() >= b.1.len() { (a, b) } else { (b, a) };
+/// A frame may move both ends of an edge by up to 16 rounding steps.
+/// A detail outside the other solid cannot constrain a join here.
+fn frame_slack((s, tris): (&Solid, &[u32]), other: &Aabb, near: f64) -> f64 {
+    let mut shortest = (32.0 * near).powi(2);
+    for &t in tris {
+        let p = s.points(t);
+        for k in 0..3 {
+            let d = p[k].distance_squared(p[(k + 1) % 3]);
+            if d > 0.0 && d < shortest && Aabb::of(p.into_iter()).overlaps(other, near) {
+                shortest = d;
+            }
+        }
+    }
+    shortest.sqrt() / 32.0
+}
+
+fn matches((fine, tris): (&Solid, &[u32]), (other, few): (&Solid, &[u32]), near: f64) -> (Vec<Flat>, Vec<Pair>) {
     let planes = planes(other, few, near);
     let find = |&t: &u32| -> Vec<Pair> {
         let Some(f) = flat(fine, t).filter(|f| f.bounds.overlaps(&other.bounds, near)) else { return Vec::new() };
@@ -163,22 +189,36 @@ pub(super) fn frame(a: (&Solid, &[u32]), b: (&Solid, &[u32]), tol: f64) -> Optio
         for x in [f.normal.x, -f.normal.x] {
             let from = planes.partition_point(|g| g.normal.x < x - 0.015);
             for (i, g) in planes[from..].iter().enumerate().take_while(|(_, g)| g.normal.x <= x + 0.015) {
-                if !flush(&f, g, near) {
-                    continue;
-                }
+                let Some(near) = flush(&f, g, near) else { continue };
                 let wide = if f.area >= g.area { &f } else { g };
                 let world = exact(&f, g);
                 let normal = world.map_or(wide.normal, |k| DVec3::AXES[k]);
-                out.push(Pair { tri: t, plane: (from + i) as u32, exact: world.is_some(), normal, at: wide.points[0], weight: f.area.min(g.area) });
+                out.push(Pair { tri: t, plane: (from + i) as u32, exact: world.is_some(), normal, at: wide.points[0], weight: f.area.min(g.area), near });
             }
         }
         out
     };
-    let mut pairs: Vec<Pair> =
-        if tris.len() < 4000 { tris.iter().flat_map(find).collect() } else { tris.par_iter().flat_map_iter(find).collect() };
+    let pairs = if tris.len() < 4000 { tris.iter().flat_map(find).collect() } else { tris.par_iter().flat_map_iter(find).collect() };
+    (planes, pairs)
+}
+
+/// The axes that make flush faces of the two solids equal, or None when they already are or there
+/// are none.
+pub(super) fn frame(a: (&Solid, &[u32]), b: (&Solid, &[u32]), tol: f64) -> Option<Frame> {
+    let (a, b) = if a.1.len() >= b.1.len() { (a, b) } else { (b, a) };
+    let (mut planes, mut pairs) = matches(a, b, tol);
     if pairs.iter().all(|p| p.exact) {
         return None;
     }
+    // Only cuts that move a plane need a check for very short edges.
+    let near = frame_slack(a, &b.0.bounds, tol).min(frame_slack(b, &a.0.bounds, tol));
+    if near < tol {
+        (planes, pairs) = matches(a, b, near);
+        if pairs.iter().all(|p| p.exact) {
+            return None;
+        }
+    }
+    let (fine, other) = (a.0, b.0);
     // What is equal already must stay so; of the rest the largest faces count most.
     pairs.sort_by(|p, q| q.exact.cmp(&p.exact).then(q.weight.total_cmp(&p.weight)));
     let mut axes: Vec<DVec3> = Vec::new();
@@ -204,20 +244,21 @@ pub(super) fn frame(a: (&Solid, &[u32]), b: (&Solid, &[u32]), tol: f64) -> Optio
         w = -w;
     }
     let into = DMat3::from_cols(u, v, w).transpose();
-    let mut f = Frame { into, back: into.inverse(), flat: Default::default(), near, known: FastMap::default() };
+    let mut f = Frame { into, back: into.inverse(), flat: Default::default(), known: FastMap::default() };
     let mut helps = false;
     let mut seen: FastMap<(u32, usize, u64), ()> = FastMap::default();
     for p in &pairs {
         let Some(k) = (0..3).find(|&k| into.row(k).cross(p.normal).length() < 1e-3) else { continue };
         let x = (into * p.at)[k];
-        let x = f.flat[k].iter().copied().find(|y| (x - y).abs() <= 2.0 * near).unwrap_or_else(|| {
-            f.flat[k].push(x);
+        let near = p.near;
+        let x = f.flat[k].iter().copied().find(|&(y, r)| (x - y).abs() <= near + r).map_or_else(|| {
+            f.flat[k].push((x, near));
             x
-        });
+        }, |(y, _)| y);
         helps |= !p.exact;
         // once is enough for all corners of a plane, unless another plane lies so close that its number took over
         let again = seen.insert((p.plane, k, x.to_bits()), ()).is_some();
-        let contested = f.flat[k].iter().any(|y| *y != x && (x - y).abs() <= 32.0 * near);
+        let contested = f.flat[k].iter().any(|&(y, _)| y != x && (x - y).abs() <= 32.0 * near);
         let whole: &[u32] = if again && !contested { &[] } else { &planes[p.plane as usize].tris };
         let corners = fine.points(p.tri).into_iter().chain(whole.iter().flat_map(|&t| other.points(t)));
         for c in corners {
@@ -235,9 +276,7 @@ pub(super) fn frame(a: (&Solid, &[u32]), b: (&Solid, &[u32]), tol: f64) -> Optio
     for c in done {
         let q = f.known.get_mut(&c).expect("just listed");
         for k in 0..3 {
-            if let Some(x) = f.flat[k].iter().find(|x| (**x - q[k]).abs() <= near) {
-                q[k] = *x;
-            }
+            q[k] = snap(&f.flat[k], q[k]);
         }
     }
     Some(f)
@@ -272,7 +311,17 @@ fn against(p: [DVec3; 3], q: [DVec3; 3], tol: f64) -> bool {
         return false;
     }
     let (wide, other, up) = if size_p >= size_q { (p, q, m / size_p) } else { (q, p, n / size_q) };
-    if other.iter().any(|x| (*x - wide[0]).dot(up).abs() > tol) {
+    let local = local_slack(p, q, up, tol);
+    let offset = other.iter().map(|x| (*x - wide[0]).dot(up).abs()).fold(0.0, f64::max);
+    if offset > local {
+        return false;
+    }
+    let long = |t: [DVec3; 3]| (0..3).map(|k| t[k].distance_squared(t[(k + 1) % 3])).fold(0.0, f64::max).sqrt();
+    let (a, b) = (long(p), long(q));
+    // The written rounding step may itself be wider than a thin face. Use
+    // the smaller altitude as an upper bound on the scale of contact.
+    let tol = local.min((size_p / a).min(size_q / b) / 32.0);
+    if offset > tol {
         return false;
     }
     // what is left of the one inside the three sides of the other
@@ -297,7 +346,7 @@ fn against(p: [DVec3; 3], q: [DVec3; 3], tol: f64) -> bool {
         }
     }
     let area = (1..left.len() - 1).map(|i| cross([left[0], left[i], left[i + 1]])).sum::<DVec3>().length();
-    let long = |t: [DVec3; 3]| (0..3).map(|k| t[k].distance(t[(k + 1) % 3])).fold(0.0, f64::max);
-    // a strip no wider than the rounding is an edge
-    area > 16.0 * tol * long(p).min(long(q))
+    // Reject strips along an edge, without masking a substantial fraction
+    // of the smaller triangle when the contact itself is microscopic.
+    area > (16.0 * tol * a.min(b)).min(size_p.min(size_q) / 256.0)
 }

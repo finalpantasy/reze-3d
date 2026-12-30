@@ -93,11 +93,16 @@ impl Pair<'_> {
         };
         let lo = (x.mid - x.half).max(yl - slack);
         let hi = (x.mid + x.half).min(yh + slack);
-        let (mid, radius) = ((lo + hi) / 2.0, (hi - lo).max(DVec3::ZERO).length() / 2.0);
+        let half_c = (hi - lo).max(DVec3::ZERO) / 2.0;
+        let mid = (lo + hi) / 2.0;
         self.allowed.iter().any(|r| {
             let (own, other, to) = if r.on_b { (y, x, view.to_b) } else { (x, y, view.to_a) };
             let common = if r.on_b { r.off(put(to, mid)) + slack } else { r.off(mid) };
-            common + radius <= r.within || r.off(own.mid) + own.radius <= r.within || r.off(put(to, other.mid)) + other.radius + slack <= r.within
+            let axis_in_a = if r.on_b { r.axis.map(|a| view.to_a.0 * a) } else { r.axis };
+            let axis_other = r.axis.map(|a| to.0.conjugate() * a);
+            common + off_radius(half_c, axis_in_a) <= r.within
+                || r.off(own.mid) + off_radius(own.half, r.axis) <= r.within
+                || r.off(put(to, other.mid)) + off_radius(other.half, axis_other) + slack <= r.within
         })
     }
 
@@ -140,24 +145,34 @@ impl Pair<'_> {
         }
         (out, false)
     }
-    fn test(&self, a: u32, b: u32, view: &View, out: &mut Vec<Touch>) {
-        let (ta, tb) = (&self.a.tris[a as usize], view.tri(&self.b.tris[b as usize]));
-        if tris_apart(ta, &tb, 1e-9) {
+    fn test_tri(&self, a: u32, b: u32, tb: &[DVec3; 3], view: &View, out: &mut Vec<Touch>) {
+        let ta = &self.a.tris[a as usize];
+        if tris_apart(ta, tb, 1e-9) {
             return;
         }
-        pierce(ta, &tb, |at, poke| {
+        pierce(ta, tb, |at, poke| {
             if !self.is_allowed(at, view) {
                 out.push(Touch { a, b, at, poke });
             }
         });
     }
+    fn test(&self, a: u32, b: u32, view: &View, out: &mut Vec<Touch>) {
+        let tb = view.tri(&self.b.tris[b as usize]);
+        self.test_tri(a, b, &tb, view, out);
+    }
 
     /// The deepest point found of one body in the other, starting from where the surfaces meet.
     /// Stops early once deeper than `enough`.
     fn deepest(&self, view: &View, touch: &[Touch], enough: f64) -> (f64, DVec3) {
+        let mut buf = DeepBuf::default();
+        self.deepest_with(view, touch, enough, &mut buf)
+    }
+
+    fn deepest_with(&self, view: &View, touch: &[Touch], enough: f64, buf: &mut DeepBuf) -> (f64, DVec3) {
         let mut best = (0.0, touch.first().map_or(DVec3::ZERO, |t| t.at));
         let every = touch.len().div_ceil(160).max(1);
-        let few: Vec<&Touch> = touch.iter().step_by(every).collect();
+        buf.few.clear();
+        buf.few.extend(touch.iter().step_by(every).map(|t| (t.a, t.b)));
         // an open sheet has no inside, so take how far it pokes through
         if !(self.a.all_closed && self.b.all_closed) {
             for t in touch {
@@ -168,12 +183,19 @@ impl Pair<'_> {
             }
         }
         // points in the middle of the overlap: they must be inside both
-        let center = few.iter().map(|t| t.at).sum::<DVec3>() / few.len().max(1) as f64;
-        let mut inner = vec![center];
-        for k in 0..few.len().min(12) {
-            inner.push((few[k].at + few[(k * 7 + few.len() / 2) % few.len()].at) / 2.0);
+        let few_len = buf.few.len();
+        let center = touch.iter().step_by(every).map(|t| t.at).sum::<DVec3>() / few_len.max(1) as f64;
+        let mut inner = [center; 13];
+        let mut inner_len = 1usize;
+        if few_len > 0 {
+            for k in 0..few_len.min(12) {
+                let a = touch[k * every].at;
+                let b = touch[((k * 7 + few_len / 2) % few_len) * every].at;
+                inner[inner_len] = (a + b) / 2.0;
+                inner_len += 1;
+            }
         }
-        for p in inner {
+        for &p in &inner[..inner_len] {
             let q = put(view.to_b, p);
             if best.0 <= enough && !self.is_allowed(p, view) && self.a.inside(p) && self.b.inside(q) {
                 let d = self.a.distance(p, f64::MAX, |_| false).min(self.b.distance(q, f64::MAX, |_| false));
@@ -191,10 +213,12 @@ impl Pair<'_> {
                 }
                 Some((other.distance(there, f64::MAX, |_| false), pa))
             };
-            let mut seen = FastU32Set::default();
-            let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::new();
+            buf.seen.clear();
+            buf.seen_tris.clear();
+            buf.seen_edges.clear();
+            buf.heap.clear();
             let mut push = |v: u32, heap: &mut BinaryHeap<(u64, u32)>, best: &mut (f64, DVec3)| {
-                if seen.len() < 6000 && seen.insert(v) {
+                if buf.seen.len() < 6000 && buf.seen.insert(v) {
                     if let Some((d, p)) = depth(own.points[v as usize]) {
                         if d > best.0 {
                             *best = (d, p);
@@ -203,16 +227,28 @@ impl Pair<'_> {
                     }
                 }
             };
-            for t in &few {
-                let k = if flip { t.b } else { t.a } as usize;
+            for &(ta, tb) in &buf.few {
+                let k = if flip { tb } else { ta };
+                if !buf.seen_tris.insert(k) {
+                    continue;
+                }
+                let k = k as usize;
                 let c = own.tris[k];
-                for p in [(c[0] + c[1] + c[2]) / 3.0, (c[0] + c[1]) / 2.0, (c[1] + c[2]) / 2.0, (c[2] + c[0]) / 2.0] {
-                    if let Some((d, p)) = depth(p).filter(|d| d.0 > best.0) {
-                        best = (d, p);
+                if let Some((d, p)) = depth((c[0] + c[1] + c[2]) / 3.0).filter(|d| d.0 > best.0) {
+                    best = (d, p);
+                }
+                let corner = own.corner[k];
+                for e in 0..3 {
+                    let (u, v) = (corner[e], corner[(e + 1) % 3]);
+                    let key = if u <= v { (u, v) } else { (v, u) };
+                    if buf.seen_edges.insert(key) {
+                        if let Some((d, p)) = depth((c[e] + c[(e + 1) % 3]) / 2.0).filter(|d| d.0 > best.0) {
+                            best = (d, p);
+                        }
                     }
                 }
-                for v in own.corner[k] {
-                    push(v, &mut heap, &mut best);
+                for v in corner {
+                    push(v, &mut buf.heap, &mut best);
                 }
                 if best.0 > enough {
                     return best;
@@ -220,13 +256,13 @@ impl Pair<'_> {
             }
             // climb along the surface toward deeper points
             let mut steps = 0;
-            while let Some((_, v)) = heap.pop() {
+            while let Some((_, v)) = buf.heap.pop() {
                 steps += 1;
                 if best.0 > enough || steps > if enough < f64::MAX { 60 } else { 1500 } {
                     break;
                 }
                 for &w in own.neighbors(v) {
-                    push(w, &mut heap, &mut best);
+                    push(w, &mut buf.heap, &mut best);
                 }
             }
         }
@@ -359,6 +395,30 @@ impl Pair<'_> {
         }
         worst
     }
+}
+
+/// Half-diagonal of a box `[mid - half, mid + half]` projected perpendicular to `axis`.
+#[inline]
+fn off_radius(half: DVec3, axis: Option<DVec3>) -> f64 {
+    let Some(a) = axis else {
+        return half.length();
+    };
+    let lsq = a.length_squared();
+    let a = if (lsq - 1.0).abs() < 1e-12 {
+        a
+    } else if lsq > 0.0 {
+        a / lsq.sqrt()
+    } else {
+        return half.length();
+    };
+    let a2 = a * a;
+    let xy = (a.x * a.y).abs();
+    let xz = (a.x * a.z).abs();
+    let yz = (a.y * a.z).abs();
+    let cx = (1.0 - a2.x).abs() * half.x + xy * half.y + xz * half.z;
+    let cy = xy * half.x + (1.0 - a2.y).abs() * half.y + yz * half.z;
+    let cz = xz * half.x + yz * half.y + (1.0 - a2.z).abs() * half.z;
+    DVec3::new(cx, cy, cz).length()
 }
 
 /// The joints between two groups in one clip.
@@ -590,6 +650,23 @@ fn drift(joints: &[Joint], skip: usize, mid: DVec3, radius: f64, h: f64) -> f64 
     if spin < 0.5 { h * sum / (1.0 - spin) } else { f64::INFINITY }
 }
 
+#[derive(Default)]
+struct DeepBuf {
+    few: Vec<(u32, u32)>,
+    seen: FastU32Set,
+    seen_tris: FastU32Set,
+    seen_edges: HashSet<(u32, u32), BuildHasherDefault<FastU32Hasher>>,
+    heap: BinaryHeap<(u64, u32)>,
+}
+
+#[derive(Default)]
+struct LookBuf {
+    arena: Vec<(u32, u32)>,
+    stack: Vec<(u32, u32)>,
+    touch: Vec<Touch>,
+    deep: DeepBuf,
+}
+
 impl Scan<'_> {
     /// Whether the budget ran out, and not the room for touching triangles.
     pub fn spent(&self) -> bool {
@@ -602,15 +679,20 @@ impl Scan<'_> {
         if self.pair.a.is_empty() || self.pair.b.is_empty() {
             return None;
         }
-        self.narrow(t0, t1, vec![0], 0)
+        let mut buf = LookBuf::default();
+        self.narrow(t0, t1, vec![0], 0, &mut buf)
     }
 
     /// Clears what it can with the outline of a spinning part, then looks closely at the rest.
-    fn narrow(&mut self, t0: f64, t1: f64, left: Vec<u32>, deep: u32) -> Option<Hit> {
+    fn narrow(&mut self, t0: f64, t1: f64, left: Vec<u32>, deep: u32, buf: &mut LookBuf) -> Option<Hit> {
         if self.done() {
             return None;
         }
-        let Some((own_a, line)) = self.outline else { return self.look(t0, t1, &[(0, 0)]) };
+        let Some((own_a, line)) = self.outline else {
+            buf.arena.clear();
+            buf.arena.push((0, 0));
+            return self.look(t0, t1, 0..1, buf);
+        };
         let (tm, h) = ((t0 + t1) / 2.0, (t1 - t0) / 2.0);
         let b_in_a = self.moving.b_in_a(tm);
         let (to_own, to_other) = if own_a { (b_in_a, undo(b_in_a)) } else { (undo(b_in_a), b_in_a) };
@@ -626,8 +708,10 @@ impl Scan<'_> {
             }
         });
         if !fits {
-            let front: Vec<(u32, u32)> = left.iter().map(|&k| if own_a { (0, k) } else { (k, 0) }).collect();
-            return self.look(t0, t1, &front);
+            buf.arena.clear();
+            buf.arena.extend(left.iter().map(|&k| if own_a { (0, k) } else { (k, 0) }));
+            let end = buf.arena.len();
+            return self.look(t0, t1, 0..end, buf);
         }
         let most = std::cell::Cell::new(0.0f64);
         let slack = |n: &Node| {
@@ -643,13 +727,58 @@ impl Scan<'_> {
             return None;
         }
         if deep < 8 && most.get() > 2e-3 {
-            return self.narrow(t0, tm, left.clone(), deep + 1).or_else(|| self.narrow(tm, t1, left, deep + 1));
+            return self.narrow(t0, tm, left.clone(), deep + 1, buf).or_else(|| self.narrow(tm, t1, left, deep + 1, buf));
         }
-        let front: Vec<(u32, u32)> = left.iter().map(|&k| if own_a { (0, k) } else { (k, 0) }).collect();
-        self.look(t0, t1, &front)
+        let own_solid = if own_a { self.pair.a } else { self.pair.b };
+        let (at_other, dir_other) = (put(to_other, line.at), to_other.0 * line.dir);
+        let mut bounds: Option<(f64, f64, f64, f64)> = Some((f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY));
+        for &k in &left {
+            let n = &other.nodes[k as usize];
+            let gap = slack(n);
+            if !gap.is_finite() {
+                bounds = None;
+                break;
+            }
+            let r = if n.count == 1 {
+                ring_tri(&other.tris[n.start as usize], at_other, dir_other)
+            } else {
+                let (along, half, across, wide) = ring_box(n, at_other, dir_other);
+                (along - half, along + half, (across - wide).max(0.0), across + wide)
+            };
+            if let Some(b) = &mut bounds {
+                b.0 = b.0.min(r.0 - gap);
+                b.1 = b.1.max(r.1 + gap);
+                b.2 = b.2.min((r.2 - gap).max(0.0));
+                b.3 = b.3.max(r.3 + gap);
+            }
+        }
+        let mut own_root = 0u32;
+        if let Some((alo, ahi, rlo, rhi)) = bounds {
+            let overlaps = |m: u32| {
+                let n = &own_solid.nodes[m as usize];
+                let (along, half, across, wide) = ring_box(n, line.at, line.dir);
+                along + half >= alo && along - half <= ahi && across + wide >= rlo && (across - wide).max(0.0) <= rhi
+            };
+            if !overlaps(0) {
+                return None;
+            }
+            while own_solid.nodes[own_root as usize].count > 1 {
+                let (l, r) = kids(&own_solid.nodes, own_root);
+                match (overlaps(l), overlaps(r)) {
+                    (true, false) => own_root = l,
+                    (false, true) => own_root = r,
+                    (false, false) => return None,
+                    (true, true) => break,
+                }
+            }
+        }
+        buf.arena.clear();
+        buf.arena.extend(left.iter().map(|&k| if own_a { (own_root, k) } else { (k, own_root) }));
+        let end = buf.arena.len();
+        self.look(t0, t1, 0..end, buf)
     }
 
-    fn look(&mut self, t0: f64, t1: f64, front: &[(u32, u32)]) -> Option<Hit> {
+    fn look(&mut self, t0: f64, t1: f64, front: std::ops::Range<usize>, buf: &mut LookBuf) -> Option<Hit> {
         if self.done() {
             return None;
         }
@@ -673,7 +802,13 @@ impl Scan<'_> {
         let joints: &[Joint] = if j_spill.is_empty() { &j_fixed[..j_len] } else { &j_spill };
         let turn: f64 = joints.iter().map(|j| j.spin).sum::<f64>() * h;
         let fine = self.pair.tol * 0.2;
+        let one = joints.len() == 1;
+        let pure_slide = one && joints[0].spin == 0.0;
+        let slide_go = if pure_slide { h * joints[0].slide } else { 0.0 };
         let reach = |n: &Node, mid: DVec3| {
+            if pure_slide {
+                return slide_go;
+            }
             let mut sum = 0.0;
             for j in joints {
                 let d = mid - j.at;
@@ -687,7 +822,6 @@ impl Scan<'_> {
                 _ => f64::INFINITY,
             }
         };
-        let one = joints.len() == 1;
         // The last joint of a group leaves something unchanged: a turning point keeps its distance
         // to the axis and its place along it, a sliding point keeps its place across the slide.
         // Only the other joints can bring the two groups together in that sense.
@@ -713,66 +847,99 @@ impl Scan<'_> {
         }
         let tracks = &tracks_buf[..tracks_len];
         let slack = |l: &Lane, x: &Node, y: &Node| {
+            if one {
+                return 0.0;
+            }
             let (n, mid) = if l.own_a { (y, put(view.to_a, y.mid)) } else { (x, x.mid) };
             drift(joints, l.mover, mid, n.radius, h)
         };
         let last = h < 2e-7;
-        let mut next: Vec<(u32, u32)> = Vec::new();
-        let mut touch: Vec<Touch> = Vec::new();
+        let next_start = buf.arena.len();
+        buf.stack.clear();
+        buf.stack.extend_from_slice(&buf.arena[front]);
+        buf.touch.clear();
         let mut omitted_touch = false;
-        let mut stack = Pile::<_, PAIR_STACK_CAP>::of(front);
-        while let Some((i, j)) = stack.pop() {
+        while let Some((i, j)) = buf.stack.pop() {
             self.work += 1;
             let (x, y) = (&a.nodes[i as usize], &b.nodes[j as usize]);
             // how far any point of these boxes can travel, seen from the other, to either end
             let mut go = reach(y, put(view.to_a, y.mid));
-            if one {
+            if one && !pure_slide {
                 go = go.min(reach(x, x.mid));
             }
-            if go.is_finite() && (view.apart(x, y, go) || self.pair.box_allowed(x, y, &view, go)) {
-                continue;
-            }
+            let min_sep = if go.is_finite() {
+                let s = view.sep_or_over(x, y, go);
+                if s > go || self.pair.box_allowed(x, y, &view, go) {
+                    continue;
+                }
+                Some(s)
+            } else {
+                None
+            };
             let small = go <= fine || last;
+            let is_leaf = x.count == 1 && y.count == 1;
+            let mut tb_cache = None;
             let mut pull = go;
             let mut clear = false;
             for l in tracks {
                 let s = slack(l, x, y);
                 pull = pull.min(s);
-                clear |= s.is_finite() && (l.apart(x, y, &view, s) || (x.count == 1 && y.count == 1 && l.tris_apart(&a.tris[x.start as usize], &view.tri(&b.tris[y.start as usize]), s)));
+                if s.is_finite() {
+                    if l.apart(x, y, &view, s) {
+                        clear = true;
+                        break;
+                    }
+                    if is_leaf {
+                        let tb = tb_cache.get_or_insert_with(|| view.tri(&b.tris[y.start as usize]));
+                        if l.tris_apart(&a.tris[x.start as usize], tb, s) {
+                            clear = true;
+                            break;
+                        }
+                    }
+                }
             }
             if clear {
                 continue;
             }
-            if x.count == 1 && y.count == 1 {
+            if is_leaf {
+                let tb = tb_cache.get_or_insert_with(|| view.tri(&b.tris[y.start as usize]));
                 if small {
-                    if touch.len() < 40_000 {
-                        self.pair.test(x.start, y.start, &view, &mut touch);
+                    if buf.touch.len() < 40_000 {
+                        self.pair.test_tri(x.start, y.start, tb, &view, &mut buf.touch);
                     } else {
                         // A remaining eligible leaf did not receive the narrow-phase test.
                         // Reaching the cap alone is not proof that any leaf was omitted.
                         omitted_touch = true;
                     }
-                } else if !go.is_finite() || !tris_apart(&a.tris[x.start as usize], &view.tri(&b.tris[y.start as usize]), go) {
-                    next.push((i, j));
+                } else if !go.is_finite() || !tris_apart(&a.tris[x.start as usize], tb, go) {
+                    buf.arena.push((i, j));
                 }
-            } else if !small && go > 0.5 * x.radius.max(y.radius) && (pull > 0.5 * x.radius.max(y.radius) || view.apart(x, y, 0.5 * x.radius.max(y.radius))) {
-                next.push((i, j));
+            } else if !small
+                && go > 0.5 * x.radius.max(y.radius)
+                && (pull > 0.5 * x.radius.max(y.radius)
+                    || min_sep.map_or_else(|| view.apart(x, y, 0.5 * x.radius.max(y.radius)), |s| s > 0.5 * x.radius.max(y.radius)))
+            {
+                buf.arena.push((i, j));
             } else if y.count == 1 || (x.count > 1 && x.radius > y.radius) {
                 let (l, r) = kids(&a.nodes, i);
-                stack.extend([(l, j), (r, j)]);
+                buf.stack.push((l, j));
+                buf.stack.push((r, j));
             } else {
                 let (l, r) = kids(&b.nodes, j);
-                stack.extend([(i, l), (i, r)]);
+                buf.stack.push((i, l));
+                buf.stack.push((i, r));
             }
         }
         if self.work > BUDGET {
             self.gave_up = Some(t0);
+            buf.touch.clear();
+            buf.arena.truncate(next_start);
             return None;
         }
         let mut hit = None;
-        if !touch.is_empty() {
-            let (depth, at) = self.pair.deepest(&view, &touch, self.pair.tol);
-            self.work += touch.len() as u64 * 4;
+        if !buf.touch.is_empty() {
+            let (depth, at) = self.pair.deepest_with(&view, &buf.touch, self.pair.tol, &mut buf.deep);
+            self.work += buf.touch.len() as u64 * 4;
             if depth > self.pair.tol {
                 hit = Some(Hit { t: tm, depth, at });
                 if self.work <= FIRST_TRY {
@@ -780,16 +947,21 @@ impl Scan<'_> {
                 }
             }
         }
+        buf.touch.clear();
         if omitted_touch {
             // Preserve any confirmed witness from collected contacts; the
             // unvisited eligible leaf(s) prevent certifying the whole stretch.
             self.gave_up = Some(t0);
+            buf.arena.truncate(next_start);
             return hit;
         }
-        if next.is_empty() {
+        let next_end = buf.arena.len();
+        if next_end == next_start {
             return hit;
         }
-        self.look(t0, tm, &next).or(hit).or_else(|| self.look(tm, t1, &next))
+        let res = self.look(t0, tm, next_start..next_end, buf).or(hit).or_else(|| self.look(tm, t1, next_start..next_end, buf));
+        buf.arena.truncate(next_start);
+        res
     }
 }
 
@@ -965,5 +1137,43 @@ mod dot_touch_cap_tests {
         let mut scan=Scan{pair:&p,moving:&moving,outline:None,work:0,gave_up:None,stop:&never,late:&never,soon:None};
         assert!(scan.first_hit(0.,1.).is_some_and(|h|h.depth>0.01));
         assert!(scan.gave_up.is_none());
+    }
+}
+
+#[cfg(test)]
+mod opt_parity_tests {
+    use super::*;
+
+    #[test]
+    fn off_radius_bounds_box_corners_along_arbitrary_axis() {
+        let half = DVec3::new(0.02, 0.03, 1.6);
+        let axes = [
+            DVec3::Z,
+            DVec3::X,
+            DVec3::Y,
+            DVec3::new(0.4, -0.7, 0.583).normalize(),
+            DVec3::new(-0.3, 0.8, 0.52).normalize(),
+        ];
+        for axis in axes {
+            let bound = off_radius(half, Some(axis));
+            for sx in [-1.0, 1.0] {
+                for sy in [-1.0, 1.0] {
+                    for sz in [-1.0, 1.0] {
+                        let d = DVec3::new(sx * half.x, sy * half.y, sz * half.z);
+                        let perp = (d - axis * d.dot(axis)).length();
+                        assert!(perp <= bound + 1e-12, "perp={perp} bound={bound} axis={axis:?}");
+                    }
+                }
+            }
+        }
+        // Long axial cylinder triangle inside cylindrical tolerance stays allowed.
+        let r = Allowed { on_b: false, near: DVec3::ZERO, axis: Some(DVec3::Z), within: 0.095 };
+        let tri = [DVec3::new(0.08, -0.005, -0.8), DVec3::new(0.08, 0.005, -0.8), DVec3::new(0.08, 0.0, 0.8)];
+        let lo = tri[0].min(tri[1]).min(tri[2]);
+        let hi = tri[0].max(tri[1]).max(tri[2]);
+        let node = Node { mid: (lo + hi) / 2.0, half: (hi - lo) / 2.0, radius: ((hi - lo) / 2.0).length(), start: 0, count: 1, piece: 0 };
+        let solid = Solid::new(&crate::load::Soup { tris: vec![tri], part: vec![0] });
+        let pair = Pair { a: &solid, b: &solid, allowed: &[r], tol: 0.0005 };
+        assert!(pair.box_allowed(&node, &node, &View::new(STILL), 0.001));
     }
 }

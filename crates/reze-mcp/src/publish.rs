@@ -64,6 +64,7 @@ pub(crate) struct Follow {
     script: Option<Out>,
     backup: Option<Out>,
     save: PathBuf,
+    before: Option<reze_files::Digest>,
 }
 
 fn stage(path: &Path, data: &[u8]) -> io::Result<Out> {
@@ -72,8 +73,15 @@ fn stage(path: &Path, data: &[u8]) -> io::Result<Out> {
     Ok(file)
 }
 
+fn changed(save: &Path) -> Failure {
+    Failure::Save(format!(
+        "the followed script '{}' changed outside Reze or is missing. Load it with make(file, save) or choose a different save.",
+        save.display()
+    ))
+}
+
 impl Follow {
-    pub(crate) fn prepare(out: &Path, save: &Path, source: &str) -> Result<Self, Failure> {
+    pub(crate) fn prepare(out: &Path, save: &Path, source: &str, expected: Option<reze_files::Digest>) -> Result<Self, Failure> {
         let fail = |e: io::Error| Failure::Save(format!("'{}': {e}", save.display()));
         if let Some(parent) = save.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(fail)?;
@@ -96,8 +104,14 @@ impl Follow {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(fail(e)),
         };
-        let mut pair = Self { script: None, backup: None, save: save.to_owned() };
+        let before = previous.as_deref().map(reze_files::digest_bytes);
+        let mut pair = Self { script: None, backup: None, save: save.to_owned(), before };
         if previous.as_deref() != Some(source.as_bytes()) {
+            // Reloading the file with make(file, save) needs no write. An
+            // implicit rebuild must never replace edits made in another app.
+            if expected.is_some() && expected != before {
+                return Err(changed(save));
+            }
             pair.script = Some(stage(save, source.as_bytes()).map_err(fail)?);
             pair.backup = previous.as_deref().map(|b| stage(save, b)).transpose().map_err(fail)?;
         }
@@ -105,6 +119,15 @@ impl Follow {
     }
 
     pub(crate) fn commit(self, model: Out) -> Result<(), Failure> {
+        // A long build may have raced an editor since preparation. Check
+        // before the first rename, including a first save to a new path.
+        let same = match self.before {
+            Some(digest) => reze_files::fresh_digest(&self.save).ok() == Some(digest),
+            None => fs::symlink_metadata(&self.save).is_err_and(|e| e.kind() == ErrorKind::NotFound),
+        };
+        if !same {
+            return Err(changed(&self.save));
+        }
         let changed = self.script.is_some();
         if let Some(script) = self.script {
             script.done().map_err(|e| Failure::Save(format!("'{}': {e}", self.save.display())))?;
@@ -142,10 +165,12 @@ mod tests {
             if had_script {
                 fs::write(&save, b"old script").unwrap();
             }
-            // Do not create the staged GLB. Its rename must fail after the
+            // Remove the reserved GLB. Its rename must fail after the
             // new script has been installed, even on a writable filesystem.
-            let pair = Follow::prepare(&out, &save, "new script").unwrap();
-            assert!(pair.commit(Out::new(&out).unwrap()).is_err());
+            let pair = Follow::prepare(&out, &save, "new script", None).unwrap();
+            let model = Out::new(&out).unwrap();
+            fs::remove_file(model.path()).unwrap();
+            assert!(pair.commit(model).is_err());
             assert_eq!(fs::read(&out).unwrap(), b"old model");
             assert_eq!(save.exists(), had_script);
             if had_script {
@@ -153,7 +178,7 @@ mod tests {
             }
         }
         // A failed first rename leaves the old GLB untouched too.
-        let pair = Follow::prepare(&out, &save, "new script").unwrap();
+        let pair = Follow::prepare(&out, &save, "new script", None).unwrap();
         let model = Out::new(&out).unwrap();
         fs::write(model.path(), b"new model").unwrap();
         fs::remove_file(pair.script.as_ref().unwrap().path()).unwrap();
@@ -164,5 +189,28 @@ mod tests {
         fs::remove_file(save).unwrap();
         fs::remove_file(out).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn changes_during_a_build_abort_before_publishing_either_file() {
+        let dir = std::env::temp_dir().join(format!("reze-follow-race-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("model.glb");
+        let save = dir.join("model.rz");
+        fs::write(&out, b"first model").unwrap();
+        for previous in [None, Some("first"), Some("agent")] {
+            if let Some(previous) = previous {
+                fs::write(&save, previous).unwrap();
+            }
+            let pair = Follow::prepare(&out, &save, "agent", None).unwrap();
+            let model = Out::new(&out).unwrap();
+            fs::write(model.path(), b"second model").unwrap();
+            fs::write(&save, b"human").unwrap();
+            assert!(pair.commit(model).is_err());
+            assert_eq!(fs::read(&out).unwrap(), b"first model");
+            assert_eq!(fs::read(&save).unwrap(), b"human");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }
