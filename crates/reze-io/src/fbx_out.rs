@@ -118,6 +118,7 @@ fn geometry(model: &Model, mesh: usize) -> (Vec<R>, Vec<Option<usize>>, Vec<BTre
     let has = |f: fn(&crate::Prim) -> bool| prims.iter().any(f);
     let (normals, uvs, uvs1, colors) = (has(|p| !p.normals.is_empty()), has(|p| !p.uvs.is_empty()), has(|p| !p.uvs1.is_empty()), has(|p| !p.colors.is_empty()));
     let mut welded: HashMap<([u32; 3], [u16; 4], [u32; 4]), i32> = HashMap::new();
+    let mut extended = HashMap::new();
     let (mut points, mut index, mut weights) = (Vec::<f64>::new(), Vec::<i32>::new(), Vec::new());
     let (mut n, mut u, mut u1, mut c, mut slot) = (Vec::<f64>::new(), Vec::<f64>::new(), Vec::<f64>::new(), Vec::<f64>::new(), Vec::<i32>::new());
     let mut slots: Vec<Option<usize>> = Vec::new();
@@ -134,19 +135,30 @@ fn geometry(model: &Model, mesh: usize) -> (Vec<R>, Vec<Option<usize>>, Vec<BTre
                 let i = i as usize;
                 if control[i] < 0 {
                     let position = prim.positions[i];
-                    let joints = prim.joints.get(i).copied().unwrap_or_default();
-                    let weight = prim.weights.get(i).copied().unwrap_or_default();
-                    control[i] = *welded.entry((position.map(f32::to_bits), joints, weight.map(f32::to_bits))).or_insert_with(|| {
+                    let add_point = || {
                         points.extend(position.map(f64::from));
                         let mut held = BTreeMap::new();
-                        for (j, w) in joints.into_iter().zip(weight) {
-                            if w > 0.0 {
-                                *held.entry(j).or_insert(0.0) += w as f64;
+                        for (joints, weights) in prim.skin_sets() {
+                            for (j, w) in joints[i].into_iter().zip(weights[i]) {
+                                if w > 0.0 {
+                                    *held.entry(j).or_insert(0.0) += w as f64;
+                                }
                             }
                         }
                         weights.push(held);
                         weights.len() as i32 - 1
-                    });
+                    };
+                    // Keep the common key compact. All sets must agree before
+                    // vertices on a skinned seam can share an FBX control point.
+                    let p = position.map(f32::to_bits);
+                    control[i] = if prim.extra_skin.is_empty() {
+                        let joints = prim.joints.get(i).copied().unwrap_or_default();
+                        let weight = prim.weights.get(i).copied().unwrap_or_default();
+                        *welded.entry((p, joints, weight.map(f32::to_bits))).or_insert_with(add_point)
+                    } else {
+                        let sets: Vec<_> = prim.skin_sets().map(|(j, w)| (j[i], w[i].map(f32::to_bits))).collect();
+                        *extended.entry((p, sets)).or_insert_with(add_point)
+                    };
                 }
                 let v = control[i];
                 index.push(if k == 2 { !v } else { v });

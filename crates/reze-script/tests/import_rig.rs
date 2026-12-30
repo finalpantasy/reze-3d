@@ -845,12 +845,62 @@ skeleton rig on body {
 }
 clip expr 1s = key(smile, from: 0, to: 1)
 "#;
-    let (adoc, _) = run_and_export(src_anim, &t.0, None);
-    let expr = adoc["animations"].as_array().unwrap().iter().find(|a| a["name"] == "expr").expect("expr clip");
-    assert!(
-        expr["channels"].as_array().unwrap().iter().any(|c| c["target"]["path"] == "weights"),
-        "expected weights animation channel in expr clip"
-    );
+    let (adoc, original) = run_and_export(src_anim, &t.0, None);
+    let source = t.0.join("face.glb");
+    fs::write(&source, &original).unwrap();
+    let (copy, exported) = run_and_export(r#"show import("face.glb")"#, &t.0, Some(&source));
+    assert!(!source.exists());
+    let (_, bin) = inspect_glb(&original);
+    let (_, copied_bin) = inspect_glb(&exported);
+    let before = &adoc["meshes"][0]["primitives"][0];
+    let after = &copy["meshes"][0]["primitives"][0];
+    assert_eq!(copy["meshes"][0]["extras"]["targetNames"], json!(["smile"]));
+    for key in ["POSITION", "NORMAL"] {
+        assert_eq!(floats(&adoc, bin, &before["targets"][0][key], 3), floats(&copy, copied_bin, &after["targets"][0][key], 3));
+    }
+    for key in ["WEIGHTS_0", "JOINTS_0"] {
+        let (a, n, kind) = accessor_bytes(&adoc, bin, before["attributes"][key].as_u64().unwrap() as usize);
+        let (b, m, kind2) = accessor_bytes(&copy, copied_bin, after["attributes"][key].as_u64().unwrap() as usize);
+        let size = match kind { 5121 => 1, 5123 => 2, 5126 => 4, _ => panic!("unexpected skin type") };
+        assert_eq!((n, kind), (m, kind2));
+        assert_eq!(&a[..4*n*size], &b[..4*n*size]);
+    }
+    let binds = |doc: &Value, bin: &[u8]| floats(doc, bin, &doc["skins"][0]["inverseBindMatrices"], 16);
+    assert_eq!(binds(&adoc, bin), binds(&copy, copied_bin));
+
+    let deltas = floats(&adoc, bin, &before["targets"][0]["POSITION"], 3);
+    let axis = (0..deltas.len()).max_by(|&a, &b| deltas[a].abs().total_cmp(&deltas[b].abs())).unwrap();
+    assert!(deltas[axis].abs() > 1e-5);
+    let sample = |doc: &Value, bin: &[u8], t: f32| {
+        let expr = doc["animations"].as_array().unwrap().iter().find(|a| a["name"] == "expr").unwrap();
+        let channel = expr["channels"].as_array().unwrap().iter().find(|c| c["target"]["path"] == "weights").unwrap();
+        let node = channel["target"]["node"].as_u64().unwrap() as usize;
+        assert_eq!(doc["nodes"][node]["mesh"], 0);
+        let sampler = &expr["samplers"][channel["sampler"].as_u64().unwrap() as usize];
+        let times = floats(doc, bin, &sampler["input"], 1);
+        let values = floats(doc, bin, &sampler["output"], 1);
+        let i = times.windows(2).position(|w| t <= w[1]).unwrap();
+        let f = (t-times[i])/(times[i+1]-times[i]);
+        let w = values[i] + f*(values[i+1]-values[i]);
+        let prim = &doc["meshes"][0]["primitives"][0];
+        floats(doc, bin, &prim["attributes"]["POSITION"], 3)[axis] + w*floats(doc, bin, &prim["targets"][0]["POSITION"], 3)[axis]
+    };
+    let neutral = floats(&adoc, bin, &before["attributes"]["POSITION"], 3)[axis];
+    assert!((sample(&adoc, bin, 0.) - neutral).abs() < 1e-6);
+    for t in [0., 0.5, 1.] {
+        assert!((sample(&adoc, bin, t)-sample(&copy, copied_bin, t)).abs() < 1e-6);
+    }
+    // key(smile) is one full cycle. It reaches "to" halfway through,
+    // then returns to "from" at the loop boundary.
+    let rest = sample(&copy, copied_bin, 0.);
+    assert!((sample(&copy, copied_bin, 0.5) - rest - deltas[axis]).abs() < 1e-6);
+    assert!((sample(&copy, copied_bin, 1.) - rest).abs() < 1e-6);
+}
+
+fn floats(doc: &Value, bin: &[u8], accessor: &Value, width: usize) -> Vec<f32> {
+    let (data, count, kind) = accessor_bytes(doc, bin, accessor.as_u64().unwrap() as usize);
+    assert_eq!(kind, 5126);
+    read_f32_slice(data, count * width)
 }
 
 #[test]
@@ -891,4 +941,173 @@ show hero + ({sheet} |> move(0,2m,0) |> drape(hero, 0.1))
         let pos = attrs["POSITION"].as_u64().unwrap() as usize;
         assert!(doc["accessors"][pos]["count"].as_u64().unwrap() > 4);
     }
+}
+
+/// Two instances with matching key names. Each has two primitives, one sparse
+/// delta and one dense delta. Node B overrides the mesh defaults.
+fn morph_pair(path: &Path, animated: bool) {
+    let mut bin = vec![];
+    let mut views = Vec::new();
+    let mut view = |(byte_offset, byte_length)| {
+        views.push(json!({"buffer":0,"byteOffset":byte_offset,"byteLength":byte_length}));
+        views.len()-1
+    };
+    let positions = view(push_f32s(&mut bin, &[0.,0.,0., 1.,0.,0., 0.,1.,0.]));
+    let index = view(push_bytes(&mut bin, &[1]));
+    let sparse = view(push_f32s(&mut bin, &[0.,0.,2.]));
+    let dense = view(push_f32s(&mut bin, &[0.,1.,0., 0.,0.,0., 0.,0.,0.]));
+    let time = view(push_f32s(&mut bin, &[0.,1.]));
+    let step = view(push_f32s(&mut bin, &[0.,1.,1.,0.]));
+    let cubic = view(push_f32s(&mut bin, &[0.,0., 1.,0., -2.,1., 0.,1., 0.,1., 0.,0.]));
+    let movement = view(push_f32s(&mut bin, &[0.,0.,0., 1.,0.,0.]));
+    let prim = json!({"attributes":{"POSITION":0},"targets":[{"POSITION":1},{"POSITION":2}]});
+    let mut doc = json!({
+        "asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+        "nodes":[{"mesh":0,"name":"left"},{"mesh":0,"name":"right","weights":[0.75,0.25]}],
+        "meshes":[{"primitives":[prim,prim],"weights":[0.25,0.5],"extras":{"targetNames":["smile","blink"]}}],
+        "buffers":[{"byteLength":bin.len()}],"bufferViews":views,
+        "accessors":[
+            {"bufferView":positions,"type":"VEC3","count":3,"componentType":5126,"min":[0,0,0],"max":[1,1,0]},
+            {"type":"VEC3","count":3,"componentType":5126,"min":[0,0,0],"max":[0,0,2],
+             "sparse":{"count":1,"indices":{"bufferView":index,"componentType":5121},"values":{"bufferView":sparse}}},
+            {"bufferView":dense,"type":"VEC3","count":3,"componentType":5126,"min":[0,0,0],"max":[0,1,0]},
+            {"bufferView":time,"type":"SCALAR","count":2,"componentType":5126,"min":[0],"max":[1]},
+            {"bufferView":step,"type":"SCALAR","count":4,"componentType":5126},
+            {"bufferView":cubic,"type":"SCALAR","count":12,"componentType":5126},
+            {"bufferView":movement,"type":"VEC3","count":2,"componentType":5126}
+        ]
+    });
+    if animated {
+        doc["animations"] = json!([
+            {"name":"expressions","samplers":[
+                {"input":3,"output":4,"interpolation":"STEP"},
+                {"input":3,"output":5,"interpolation":"CUBICSPLINE"}],
+             "channels":[{"sampler":0,"target":{"node":0,"path":"weights"}},
+                         {"sampler":1,"target":{"node":1,"path":"weights"}}]},
+            {"name":"mixed","samplers":[{"input":3,"output":4},{"input":3,"output":6}],
+             "channels":[{"sampler":0,"target":{"node":1,"path":"weights"}},
+                         {"sampler":1,"target":{"node":0,"path":"translation"}}]}
+        ]);
+    }
+    write_glb(path, &doc, &bin);
+}
+
+#[test]
+fn weight_samplers_follow_each_instance_and_all_its_primitives() {
+    let t = Temp::new();
+    let file = t.0.join("pair.glb");
+    morph_pair(&file, true);
+    let (doc, bytes) = run_and_export(r#"show import("pair.glb")"#, &t.0, Some(&file));
+    let (_, bin) = inspect_glb(&bytes);
+    assert_eq!(doc["meshes"].as_array().unwrap().len(), 4);
+    let clips = doc["animations"].as_array().unwrap();
+    assert_eq!(clips.len(), 2);
+    for clip in clips {
+        let mixed = clip["name"] == "mixed";
+        let channels = clip["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), if mixed { 3 } else { 4 });
+        let mut seen = std::collections::HashSet::new();
+        for c in channels {
+            let n = &doc["nodes"][c["target"]["node"].as_u64().unwrap() as usize];
+            let right = n["name"].as_str().unwrap().starts_with("right");
+            if c["target"]["path"] == "translation" {
+                assert!(mixed && !right);
+                continue;
+            }
+            assert_eq!(c["target"]["path"], "weights");
+            assert!(!mixed || right);
+            assert!(seen.insert(n["mesh"].as_u64().unwrap()));
+            let m = &doc["meshes"][n["mesh"].as_u64().unwrap() as usize];
+            assert_eq!(m["extras"]["targetNames"], json!(["smile","blink"]));
+            assert_eq!(m["weights"], json!([0.25,0.5]));
+            if right { assert_eq!(n["weights"], json!([0.75,0.25])); } else { assert!(n.get("weights").is_none()); }
+            let targets = &m["primitives"][0]["targets"];
+            assert_eq!(floats(&doc, bin, &targets[0]["POSITION"], 3), [0.,0.,0.,0.,0.,2.,0.,0.,0.]);
+            assert_eq!(floats(&doc, bin, &targets[1]["POSITION"], 3), [0.,1.,0.,0.,0.,0.,0.,0.,0.]);
+            let s = &clip["samplers"][c["sampler"].as_u64().unwrap() as usize];
+            assert_eq!(floats(&doc, bin, &s["input"], 1), [0.,1.]);
+            let values = floats(&doc, bin, &s["output"], 1);
+            if right && !mixed {
+                assert_eq!(s["interpolation"], "CUBICSPLINE");
+                assert_eq!(values, [0.,0., 1.,0., -2.,1., 0.,1., 0.,1., 0.,0.]);
+            } else {
+                assert_eq!(s["interpolation"], if mixed { "LINEAR" } else { "STEP" });
+                assert_eq!(values, [0.,1.,1.,0.]);
+            }
+        }
+        assert_eq!(seen.len(), if mixed { 2 } else { 4 });
+    }
+}
+
+#[test]
+fn static_copy_uses_node_overrides_and_mesh_defaults_even_without_clips() {
+    let t = Temp::new();
+    let file = t.0.join("pair.glb");
+    morph_pair(&file, false);
+    let (doc, _) = run_and_export(r#"show import("pair.glb")"#, &t.0, None);
+    assert_eq!(doc["meshes"][0]["primitives"][0]["targets"].as_array().unwrap().len(), 2);
+    for source in [r#"show import("pair.glb") |> still()"#, r#"show import("pair.glb", rig: false)"#] {
+        let (doc, bytes) = run_and_export(source, &t.0, None);
+        let (_, bin) = inspect_glb(&bytes);
+        let mut vertices = vec![];
+        for m in doc["meshes"].as_array().unwrap() {
+            let prim = &m["primitives"][0];
+            assert!(prim.get("targets").is_none());
+            vertices.extend(floats(&doc, bin, &prim["attributes"]["POSITION"], 3));
+        }
+        for v in [[1.,0.,0.5], [1.,0.,1.5], [0.,0.5,0.], [0.,0.25,0.]] {
+            assert!(vertices.chunks_exact(3).any(|p| p == v), "missing {v:?} in {vertices:?}");
+        }
+    }
+}
+
+#[test]
+fn skinned_targets_follow_bind_and_placement_scale_without_translation() {
+    let t = Temp::new();
+    let file = t.0.join("hero.glb");
+    build_2bone_rig_glb(&file, false);
+    let bytes = fs::read(&file).unwrap();
+    let (mut doc, bin) = inspect_glb(&bytes);
+    // Rigidly place both bones with a translated, scaled ancestor. The source
+    // bind matrices remain unchanged, so this transform acts on the mesh too.
+    doc["nodes"][0]["translation"] = json!([1,2,3]);
+    doc["nodes"][0]["scale"] = json!([2,2,2]);
+    doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0,"NORMAL":1}]);
+    doc["meshes"][0]["extras"] = json!({"targetNames":["stretch"]});
+    write_glb(&file, &doc, bin);
+    let (out, bytes) = run_and_export(r#"show import("hero.glb") |> scale(3) |> move(5m,0m,0m)"#, &t.0, Some(&file));
+    let (_, bin) = inspect_glb(&bytes);
+    let p = &out["meshes"][0]["primitives"][0];
+    let base = floats(&out, bin, &p["attributes"]["POSITION"], 3);
+    let delta = floats(&out, bin, &p["targets"][0]["POSITION"], 3);
+    assert!((base[0] - 7.4).abs() < 1e-5, "{base:?}");
+    assert!((delta[0] + 0.6).abs() < 1e-5, "{delta:?}");
+    assert_eq!(&delta[7..9], &[6.,0.]);
+    let normal = floats(&out, bin, &p["targets"][0]["NORMAL"], 3);
+    assert_eq!(&normal[..3], &[0.,0.,1.]);
+}
+
+#[test]
+fn imported_samplers_survive_snapshot_and_undo_without_leaking_to_reused_clips() {
+    let t = Temp::new();
+    morph_pair(&t.0.join("pair.glb"), true);
+    let made = compile_in(r#"show import("pair.glb")"#, &[], &t.0).unwrap();
+    let mut s = SceneStore::new();
+    let send = |s: &mut SceneStore, raw: Value| {
+        let result = s.apply_wire(parse_wire_request(&raw.to_string()).unwrap());
+        assert!(result.ok, "{:?}", result.message);
+    };
+    for c in made.commands { send(&mut s, c); }
+    let snap = s.state.to_snapshot();
+    assert_eq!(snap.imported_weights.len(), 4);
+    let raw = serde_json::to_vec(&snap).unwrap();
+    let copy = reze_scene::SceneData::from_snapshot(serde_json::from_slice(&raw).unwrap()).unwrap();
+    assert_eq!(copy.to_snapshot().imported_weights, snap.imported_weights);
+    send(&mut s, json!({"op":"delete_clip","id":"expressions"}));
+    send(&mut s, json!({"op":"undo"}));
+    assert_eq!(s.state.to_snapshot().imported_weights, snap.imported_weights);
+    send(&mut s, json!({"op":"redo"}));
+    send(&mut s, json!({"op":"create_clip","id":"expressions","duration_s":1,"tracks":[]}));
+    assert!(s.state.to_snapshot().imported_weights.values()
+        .all(|b| b.tracks.iter().all(|t| t.clip != "expressions")));
 }

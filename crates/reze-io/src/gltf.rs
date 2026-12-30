@@ -6,6 +6,9 @@ use std::{borrow::Cow, path::{Path,PathBuf,Component},collections::HashMap,io::R
 
 mod basis;
 mod instances;
+mod morphs;
+pub use morphs::{load_with_morphs, MeshMorphs, MorphData};
+mod skin;
 
 use glam::DMat4;
 use rayon::prelude::*;
@@ -335,13 +338,7 @@ fn primitive(doc: &Doc, p: &Value) -> Result<Option<Prim>, String> {
         }
         c => arrays::<4>(doc, c)?,
     };
-    let joints = if at["JOINTS_0"].is_null() {
-        Vec::new()
-    } else {
-        unsigned_stream(doc, &at["JOINTS_0"], "JOINTS_0", "VEC4", &[5121, 5123])?;
-        let flat: Vec<u16> = read(doc, &at["JOINTS_0"], 4, 5123, |b, c, _| integer(b, c) as u16)?;
-        flat.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
-    };
+    let (first, extra_skin) = skin::sets(doc, at, positions.len())?;
     let mut indices = match &p["indices"] {
         Value::Null => (0..positions.len() as u32).collect(),
         i => {
@@ -367,8 +364,9 @@ fn primitive(doc: &Doc, p: &Value) -> Result<Option<Prim>, String> {
         uvs1: vec_of(doc, &at["TEXCOORD_1"])?,
         colors,
         tangents: directions(doc, &at["TANGENT"])?,
-        joints,
-        weights: vec_of(doc, &at["WEIGHTS_0"])?,
+        joints: first.joints,
+        weights: first.weights,
+        extra_skin,
         indices,
         material: p["material"].as_u64().map(|m| m as usize),
     }))
@@ -434,6 +432,16 @@ pub(super) enum Use {
     Geometry,
     Rebuild,
     Repack,
+    RigImport(usize),
+}
+
+impl Use {
+    pub(super) fn skin_budget(self) -> crate::SkinBudget {
+        match self {
+            Use::RigImport(bytes) => crate::SkinBudget { remaining: bytes, skip: 0 },
+            _ => crate::SkinBudget { remaining: CAPTURE_BYTES, skip: 1 },
+        }
+    }
 }
 
 pub(super) fn load(path: &Path, options: Options, usage: Use) -> Result<Model, String> {
@@ -501,6 +509,7 @@ fn model_from_doc(doc: &Doc<'_>, path: &Path, options: Options, is_glb: bool, st
 
 fn read_model(doc: &Doc<'_>, path: &Path, options: Options, is_glb: bool, strict_capture: bool, usage: Use) -> Result<(Model, Vec<Option<usize>>), String> {
     let root = &doc.root;
+    skin::preflight(root, usage)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     for required in list(root, "extensionsRequired") {
         if required == "KHR_draco_mesh_compression" {
@@ -630,6 +639,7 @@ fn read_model(doc: &Doc<'_>, path: &Path, options: Options, is_glb: bool, strict
         model.clips.push(Clip { name: name(a, "clip", i), channels });
     }
     select_scene(root, &mut model)?;
+    skin::check_bindings(&model)?;
     instances::place(doc, &mut model, usage)?;
     if let Some(unit) = options.unit {
         model.units = format!("glTF scaled by {unit}");

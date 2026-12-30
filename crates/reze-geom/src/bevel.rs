@@ -273,8 +273,74 @@ impl BevelPaint<'_> {
     }
 }
 
+// A face that kept its triangles can keep its texture placement too.
+// Strips and refilled faces still use the generated projection. Separate
+// their vertices from a retained chart, and keep both sides of a UV seam.
+fn keep_patch_uvs(mesh: &mut MeshData, source: impl Iterator<Item = Option<[[f32; 2]; 3]>> + Clone) {
+    let mut taken = vec![false; mesh.positions.len()];
+    for (t, old) in mesh.indices.iter().zip(source.clone()) {
+        if old.is_none() {
+            for &v in t {
+                taken[v as usize] = true;
+            }
+        }
+    }
+    let mut copies = csg::FastMap::default();
+    for (t, old) in mesh.indices.iter_mut().zip(source) {
+        let Some(uvs) = old else { continue };
+        for (v, uv) in t.iter_mut().zip(uvs) {
+            let i = *v as usize;
+            if !taken[i] {
+                mesh.uvs[i] = uv;
+                taken[i] = true;
+            } else if mesh.uvs[i] != uv {
+                *v = *copies.entry((*v, uv.map(f32::to_bits))).or_insert_with(|| {
+                    let id = mesh.positions.len() as u32;
+                    mesh.positions.push(mesh.positions[i]);
+                    mesh.normals.push(mesh.normals[i]);
+                    mesh.uvs.push(uv);
+                    if !mesh.colors.is_empty() {
+                        mesh.colors.push(mesh.colors[i]);
+                    }
+                    id
+                });
+            }
+        }
+    }
+}
+
 /// The most steps a rounded edge can have; scripts are held to the same.
 pub const MAX_STEPS: u32 = 32;
+
+// A narrow triangle can appear to turn through a large angle when its
+// height is only one coordinate step. Use a shared flat normal only if
+// rounding the positions and the normal can explain every edge's tilt.
+fn face_normal([a, b, c]: [DVec3; 3], raw: [u32; 3], normals: &[[f32; 3]]) -> DVec3 {
+    let (ab, ac) = (b - a, c - a);
+    let cross = ab.cross(ac);
+    let measured = cross.normalize_or_zero();
+    let span2 = ab.length_squared().max(ac.length_squared()).max((c - b).length_squared());
+    // Keep the geometric result for ordinary faces, including smooth shading.
+    if normals.is_empty() || cross.length_squared() >= 1e-6 * span2 * span2 {
+        return measured;
+    }
+    let [u, v, w] = raw.map(|i| normals[i as usize]);
+    if u != v || u != w {
+        return measured;
+    }
+    let flat = DVec3::from_array(u.map(f64::from)).normalize_or_zero();
+    if flat.dot(measured) <= 0.0 {
+        return measured;
+    }
+    let fits = |p: DVec3, q: DVec3| {
+        let edge = q - p;
+        // Project the rounding error of each endpoint onto the normal,
+        // plus the rounding error of the normal onto the edge.
+        let error = (p.abs() + q.abs() + edge.abs()).dot(flat.abs()) * (0.5 * f32::EPSILON as f64);
+        edge.dot(flat).abs() <= error
+    };
+    if fits(a, b) && fits(b, c) && fits(c, a) { flat } else { measured }
+}
 
 /// Pure-Rust topological edge-bevel/chamfer over closed 2-manifold triangle meshes.
 /// Shrinks smooth surface patches along sharp edges (> angle_threshold_deg), stitches each
@@ -306,17 +372,24 @@ pub(crate) fn bevel_with_charts(
     if !base.joints.is_empty() || !base.weights.is_empty() {
         base.validate()?;
     }
-    let at_width = |w: f64, narrows: bool, notes: &mut Vec<String>| -> RezeResult<(MeshData, f64, Option<DVec3>)> {
-        let (m, got) = bevel_at((base, keep_charts), w, segments, angle_threshold_deg, narrows, true, notes)?;
+    let at_width = |w: f64, narrows: bool, notes: &mut Vec<String>| -> RezeResult<_> {
+        let (m, got, known) = bevel_at((base, keep_charts), w, segments, angle_threshold_deg, narrows, true, notes)?;
         // corners move up to 2.2 widths
         let at = fold::worse(&m, &[base], fold::Step::Moves(got * 2.2));
-        Ok((m, got, at))
+        Ok(((m, known), got, at))
     };
     if segments == 0 || segments > MAX_STEPS {
         return Err(reze_types::RezeError::invalid(format!(
             "bevel steps must be 1 to {MAX_STEPS}, not {segments}"
         )));
     }
+    // Only the new strips and caps need a surface lookup, and only on the accepted result.
+    let finish = |(mut mesh, known): (MeshData, usize)| {
+        if known < mesh.indices.len() {
+            crate::edit::carry_tags_after(&mut mesh, &[base], known);
+        }
+        mesh
+    };
     let mut notes = Vec::new();
     let (mut out, mut got, mut folded) = at_width(requested_width, true, &mut notes)?;
     if folded.is_some() && !notes.is_empty() {
@@ -325,7 +398,7 @@ pub(crate) fn bevel_with_charts(
     }
     let Some(at) = folded else {
         warnings.append(&mut notes);
-        return Ok(out);
+        return Ok(finish(out));
     };
     let (mut fits, mut too_wide, mut best) = (0.0, got, None);
     for _ in 0..7 {
@@ -344,11 +417,11 @@ pub(crate) fn bevel_with_charts(
         ),
         None => format!("BevelWarning: requested bevel {asked:.3} mm cannot fit near {}; skipped", fold::place(at)),
     });
-    Ok(best.unwrap_or_else(|| base.clone()))
+    Ok(best.map(finish).unwrap_or_else(|| base.clone()))
 }
 
-/// The beveled shape and the largest width it really got. With `narrows` the width may differ from
-/// corner to corner, else the tightest place sets it for all.
+/// The beveled shape, its largest actual width and how many leading faces have a known source.
+/// With `narrows` the width may differ from corner to corner, else the tightest place sets it for all.
 fn bevel_at(
     (base, keep_charts): (&MeshData, bool),
     requested_width: f64,
@@ -357,7 +430,7 @@ fn bevel_at(
     narrows: bool,
     refill: bool,
     warnings: &mut Vec<String>,
-) -> RezeResult<(MeshData, f64)> {
+) -> RezeResult<(MeshData, f64, usize)> {
     if requested_width <= 0.0 || !requested_width.is_finite() {
         return Err(reze_types::RezeError::invalid(
             "bevel width must be positive and finite",
@@ -369,7 +442,7 @@ fn bevel_at(
         ));
     }
     if base.indices.is_empty() {
-        return Ok((base.clone(), 0.0));
+        return Ok((base.clone(), 0.0, base.indices.len()));
     }
     let n_pos = base.positions.len();
     for (vi, p) in base.positions.iter().enumerate() {
@@ -416,19 +489,20 @@ fn bevel_at(
     tris.extend(base.indices.iter().filter_map(welded));
     if tris.is_empty() {
         warnings.push("BevelWarning: mesh has no non-degenerate triangles".into());
-        return Ok((base.clone(), 0.0));
+        return Ok((base.clone(), 0.0, base.indices.len()));
     }
     let n_tris = tris.len();
 
     // 2. Parallel face normals + flat sorted half-edge adjacency (zero BTreeMap / HashMap)
+    let mut kept = std::borrow::Cow::Borrowed(base.indices.as_slice());
+    if n_tris != base.indices.len() {
+        kept.to_mut().retain(|t| welded(t).is_some());
+    }
+    let normals = if base.normals.len() == n_pos { base.normals.as_slice() } else { &[] };
     let face_normals: Vec<DVec3> = tris
         .par_iter()
-        .map(|tri| {
-            let p0 = v_pos[tri[0] as usize];
-            let p1 = v_pos[tri[1] as usize];
-            let p2 = v_pos[tri[2] as usize];
-            (p1 - p0).cross(p2 - p0).normalize_or_zero()
-        })
+        .zip(kept.par_iter())
+        .map(|(tri, raw)| face_normal(tri.map(|v| v_pos[v as usize]), *raw, normals))
         .collect();
 
     let mut half_edges: Vec<HalfEdge> = Vec::with_capacity(n_tris * 3);
@@ -508,7 +582,7 @@ fn bevel_at(
     drop(half_edges);
 
     if sharp_edges.is_empty() {
-        return Ok((base.clone(), 0.0));
+        return Ok((base.clone(), 0.0, base.indices.len()));
     }
 
     let mut skin = skin::Skin::bind(base, &orig_to_v, n_verts)?;
@@ -539,6 +613,24 @@ fn bevel_at(
         }
     }
     drop(face_opp);
+
+    // A new set of diagonals cannot recover an interior material or
+    // face name from the outline. Keep the triangles of mixed patches.
+    let source_faces = || base.indices.iter().enumerate()
+        .filter(|(_, t)| n_tris == base.indices.len() || welded(t).is_some())
+        .zip(&patch_of_face);
+    let tag = |i: usize| base.mat_slots.get(i).copied().unwrap_or(0);
+    let mut mixed = std::collections::HashSet::new();
+    let mut patch_tags = Vec::new();
+    if base.mat_slots.iter().any(|&s| s != 0) {
+        patch_tags.resize(num_patches as usize, None);
+        for ((i, _), &pid) in source_faces() {
+            let slot = tag(i);
+            if patch_tags[pid as usize].replace(slot).is_some_and(|other| other != slot) {
+                mixed.insert(pid);
+            }
+        }
+    }
 
     // 5. Compute offset positions ONLY for vertices on sharp edges (interior vertices have step = 0)
     let mut patch_vert_sharp_dirs: HashMap<(u32, u32), Vec<(DVec3, DVec3)>> = HashMap::new();
@@ -604,18 +696,11 @@ fn bevel_at(
     }
 
     let segs = segments as usize;
-    let source = || {
-        let mut kept = std::borrow::Cow::Borrowed(base.indices.as_slice());
-        if n_tris != base.indices.len() {
-            kept.to_mut().retain(|t| welded(t).is_some());
-        }
-        kept
-    };
     let mut charts = (keep_charts && base.uvs.len() == n_pos && base.uvs.iter().any(|uv| *uv != [0.; 2]))
-        .then(|| charts::Charts::new(base, source()));
+        .then(|| charts::Charts::new(base, kept.clone()));
     let mut paint = (!base.colors.is_empty()).then(|| BevelPaint {
         source: &base.colors,
-        kept: source(),
+        kept,
         fresh: None,
         colors: Vec::with_capacity(sharp_edges.len() * (segs - 1) * 2),
         faces: Vec::with_capacity(sharp_edges.len() * segs * 2),
@@ -677,6 +762,9 @@ fn bevel_at(
             }
         }
         for (pid, (least, faces)) in thin {
+            if mixed.contains(&pid) {
+                continue;
+            }
             let Some(flat) = refill::Flat::new(pid, &faces, &tris, &v_pos, &face_sharp, reach) else { continue };
             if paint.as_ref().is_some_and(|p| !p.even(&faces, &tris, &v_pos))
                 || skin.as_ref().is_some_and(|s| !s.uniform(&faces, &tris))
@@ -724,7 +812,7 @@ fn bevel_at(
             requested_width * 1000.0,
             near()
         ));
-        return Ok((base.clone(), 0.0));
+        return Ok((base.clone(), 0.0, base.indices.len()));
     }
 
     let told = warnings.len();
@@ -1096,7 +1184,19 @@ fn bevel_at(
 
     let uvs = vec![[0.0, 0.0]; out_positions.len()];
     let normals = vec![[0.0, 1.0, 0.0]; out_positions.len()];
-    let mat_slots = vec![0; out_indices.len()];
+    let mut mat_slots = vec![0; out_indices.len()];
+    if !patch_tags.is_empty() {
+        // A shrunken triangle can move over a different source triangle.
+        // Keep exact tags on surviving faces and the common tag on each refill.
+        let mut old = source_faces().filter(|(_, pid)| !renewed.contains(*pid));
+        for (slot, &pid) in mat_slots.iter_mut().zip(left_patch.iter()) {
+            *slot = if renewed.contains(&pid) {
+                patch_tags[pid as usize].unwrap_or(0)
+            } else {
+                old.next().map_or(0, |((i, _), _)| tag(i))
+            };
+        }
+    }
     let made = out_indices.clone();
     let mut mesh = MeshData {
         positions: out_positions,
@@ -1112,17 +1212,30 @@ fn bevel_at(
     }
     let crease = angle_threshold_deg.max(50.0);
     let mut mesh = crate::normals_uv::apply_weighted_normals(&mesh, crease, true)?;
-    set_shading(&mut mesh, &made, left.len(), &shade, crease.to_radians().cos());
+    set_shading(&mut mesh, &made, left.len(), &shade, crease.to_radians().cos())?;
+    let kept_charts = charts.is_some();
     if let Some(c) = charts {
         c.attach(&mut mesh);
     }
     if let Some(p) = paint {
         p.attach(&mut mesh);
     }
+    // Kept charts have already placed every corner.
+    if !kept_charts && !mixed.is_empty() && base.uvs.len() == n_pos {
+        // The original triangles still present come first, in source order.
+        let charts = source_faces().filter(|(_, pid)| !renewed.contains(*pid)).map(|((_, t), &pid)| {
+            if !mixed.contains(&pid) {
+                return None;
+            }
+            let uv = t.map(|v| base.uvs[v as usize]);
+            (uv.iter().any(|p| *p != [0.; 2]) && uv.iter().flatten().all(|x| x.is_finite())).then_some(uv)
+        });
+        keep_patch_uvs(&mut mesh, charts.chain(std::iter::repeat(None)));
+    }
     if let Some(s) = skin {
         s.attach(&mut mesh, &made);
     }
-    Ok((mesh, eff_width))
+    Ok((mesh, eff_width, left.len()))
 }
 
 /// A width for each corner: `asked`, and less only around `limits` too small for it: triangles, or a
@@ -1163,17 +1276,24 @@ fn narrowed(
 
 /// Gives every corner of `mesh` the shading of the point it was `made` from. The first `faces`
 /// triangles are what is left of the old faces; the others stay hard where they turn too far.
-fn set_shading(mesh: &mut MeshData, made: &[[u32; 3]], faces: usize, shade: &[DVec3], crease: f64) {
+fn set_shading(mesh: &mut MeshData, made: &[[u32; 3]], faces: usize, shade: &[DVec3], crease: f64) -> RezeResult<()> {
     let old = mesh.normals.clone();
     let mut first: Vec<Option<[f32; 3]>> = vec![None; mesh.positions.len()];
     let mut copies: HashMap<(u32, [u32; 3]), u32> = HashMap::new();
     for t in 0..mesh.indices.len() {
         let p = mesh.indices[t].map(|i| DVec3::from_array(mesh.positions[i as usize].map(f64::from)));
         let flat = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+        // Separate steps of the arc can land on the same stored point.
+        // Check the actual face without imposing a minimum feature size.
+        if flat == DVec3::ZERO {
+            return Err(reze_types::RezeError::geom(
+                "bevel: a triangle collapses at this coordinate precision. Move closer to the origin, use fewer steps or increase the width",
+            ));
+        }
         for k in 0..3 {
             let i = mesh.indices[t][k];
             let want = shade[made[t][k] as usize];
-            let keep = want == DVec3::ZERO || t >= faces && flat != DVec3::ZERO && want.dot(flat) < crease;
+            let keep = want == DVec3::ZERO || t >= faces && want.dot(flat) < crease;
             let n = if keep { old[i as usize] } else { pos3(want) };
             match first[i as usize] {
                 None => {
@@ -1192,6 +1312,7 @@ fn set_shading(mesh: &mut MeshData, made: &[[u32; 3]], faces: usize, shade: &[DV
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

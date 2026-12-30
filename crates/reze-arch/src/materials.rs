@@ -157,41 +157,67 @@ fn awning_weather(v: f32) -> f32 {
     0.94 + (base - 0.94) * blend
 }
 
+fn awning_cloth(size: u32, seed: u64, linen: &str) -> (recipes::RawMaps, bool) {
+    if let Ok(found) = scan::find(linen) {
+        let base = TextureRecipe::Mat {
+            name: "scan".to_string(),
+            colors: vec![],
+            repeat: found.side(),
+            rough: Some(0.84),
+            metal: Some(0.0),
+            path: Some(linen.to_string()),
+            emissive_strength: None,
+            relief: None,
+            seed,
+        };
+        if let Ok(raw) = recipes::try_generate_raw_maps(size, &base) {
+            return (raw, true);
+        }
+    }
+    let cloth = proc_mat_def(
+        "arch_awning_cloth",
+        size,
+        "cloth",
+        vec![[0.78, 0.22, 0.18], [0.56, 0.14, 0.12]],
+        0.16,
+        Some(0.84),
+        Some(0.0),
+        seed,
+    );
+    (recipes::generate_raw_maps(size, &cloth.recipe), false)
+}
+
+#[test]
+fn damaged_linen_uses_the_same_woven_cloth_as_absent_linen() {
+    let dir = std::env::temp_dir().join(format!("reze-awning-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let cloth = dir.join("rough_linen");
+    std::fs::create_dir(&cloth).unwrap();
+    let path = cloth.to_string_lossy().replace('\\', "/");
+    let (fallback, scanned) = awning_cloth(64, 167, &path);
+    assert!(!scanned);
+
+    let manifest = json!({"materials":[{"name":"rough_linen","size_m":[1,1],"px":64,"maps":{"color":"source.jpg"}}]});
+    std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    let source = cloth.join("source.jpg");
+    std::fs::write(&source, b"broken jpeg").unwrap();
+    assert!(scan::find(&path).is_ok());
+    let (damaged, scanned) = awning_cloth(64, 167, &path);
+    assert!(!scanned);
+    assert_eq!(damaged.albedo_rgb, fallback.albedo_rgb);
+    assert_eq!(damaged.normal_rgb, fallback.normal_rgb);
+    assert_eq!(damaged.orm_rgb, fallback.orm_rgb);
+
+    let valid = reze_tex::picture::encode_jpeg(64, 64, &[57, 92, 103].repeat(64 * 64)).unwrap();
+    std::fs::write(&source, valid).unwrap();
+    assert!(awning_cloth(64, 167, &path).1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Generate a striped woven canvas awning texture (red & cream vertical stripes over
 /// scanned `rough_linen` or `reze-tex` woven cloth normal/ORM relief).
 fn generate_striped_awning(size: u32, seed: u64) -> (GeneratedTextureMaps, bool) {
-    let (base_recipe, used_scan) = if let Ok(found) = scan::find("rough_linen") {
-        (
-            TextureRecipe::Mat {
-                name: "scan".to_string(),
-                colors: vec![],
-                repeat: found.side(),
-                rough: Some(0.84),
-                metal: Some(0.0),
-                path: Some(found.name),
-                emissive_strength: None,
-                relief: None,
-                seed,
-            },
-            true,
-        )
-    } else {
-        (
-            proc_mat_def(
-                "arch_awning_cloth",
-                size,
-                "cloth",
-                vec![[0.78, 0.22, 0.18], [0.56, 0.14, 0.12]],
-                0.16,
-                Some(0.84),
-                Some(0.0),
-                seed,
-            )
-            .recipe,
-            false,
-        )
-    };
-    let raw = recipes::generate_raw_maps(size, &base_recipe);
+    let (raw, used_scan) = awning_cloth(size, seed, "rough_linen");
     let mut striped_rgb = raw.albedo_rgb.clone();
     let s = size as usize;
     let stripes = 8usize;

@@ -2,7 +2,7 @@ use crate::composite::{
     add_normal_slope, apply_decals, sanitize_f32, sanitize_rgb, CompositeSurface,
 };
 use crate::noise::{ensure_metal_srgb_luminance, tile_aniso_fbm, tile_fbm};
-use crate::recipes::{generate_raw_maps, RawMaps};
+use crate::recipes::{try_generate_raw_maps, RawMaps};
 use reze_types::{
     DecalSpec, GeneratedTextureMaps, MeshData, RezeError, RezeResult, TextureRecipe,
 };
@@ -936,7 +936,7 @@ fn raw_maps(mesh: &MeshData, opts: &MeshBakeOptions, cache: Option<&dyn crate::P
     });
 
     // 5. Generate base surface & apply geometry-aware wear, cavity AO, height mud & decals
-    let base_raw = generate_raw_maps(opts.size, &opts.base_recipe);
+    let base_raw = try_generate_raw_maps(opts.size, &opts.base_recipe)?;
     let mut surf = CompositeSurface::from_raw_maps(opts.size, &base_raw);
 
     let ew_amt = sanitize_f32(opts.edge_wear, 0.45, 0.0, 1.0);

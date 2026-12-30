@@ -202,7 +202,7 @@ Reading the tables
 |---|---|---|---|---|---|
 | GLB export, deterministic | yes | R:export_glb (`reze-export/src/lib.rs`) | must | the deliverable | 10 |
 | GLB import: meshes, UVs, material factors, nodes | yes | S:import; R:import_glb; `reze convert` | must | reuse and edit assets | 10 |
-| GLB import: textures, skins, clips | partly | S:import keeps colors, maps, UVs, nodes, skins and clips (default `rig: true`; `rig: false` drops the rig); `reze convert` keeps morph targets too, a script does not | must | otherwise editing loses them | 10 |
+| GLB import: textures, skins, clips | partly | S:import keeps colors, maps, UVs, nodes, skins and clips (default `rig: true`; `rig: false` drops the rig); position and normal morph targets and their weight clips survive script import | must | otherwise editing loses them | 10 |
 | OBJ, STL, PLY, FBX | yes | S:import; `reze convert` (`docs/io.md`) | useful | outside assets (OBJ first) | 10 |
 | USD, Alembic, BVH, SVG | partly | usd, usda, usdc, usdz are read (no textures or clips), and usda is written with pictures and one clip (no bones); no Alembic, BVH or SVG | skip | BVH and SVG only for special cases | 1 D |
 | Read .blend | partly (meshes, materials, color, normal and glow pictures; no modifiers, bones or clips) | S:import; `reze convert` (`docs/io.md`) | useful | old library | 2 |
@@ -234,7 +234,7 @@ Short typed scripts with units, deterministic output, built-in clearance, budget
 ## Gaps left, ranked
 
 1. Shared atlas: `atlas` packs plain and textured parts, not yet clear, coated or brushed ones.
-2. Morph targets in `S:import` (nodes, textures, skins and clips are kept by default; `reze-io::load` does not read morph deltas yet). `S:face_shape` and `S:blendshape` are wired end-to-end through `R:rig` into glTF morph targets via `add_morphs`.
+2. Tangent deltas in `S:import`. Position and normal morph targets and weight animations use `reze-io::load_with_morphs`.
 3. Real lamps in `reze shot`: a correct lamp cannot be seen there.
 4. A free IK target.
 5. Seams and hand-arranged UV islands.

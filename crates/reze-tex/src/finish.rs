@@ -1064,7 +1064,7 @@ fn prepare<'a>(
         w
     });
     Ok(Scene {
-        tile: crate::tiles::tile(tile_size, base),
+        tile: crate::tiles::tile(tile_size, base)?,
         tile_size: tile_size as usize,
         repeat: recipe.tile_repeat_m(),
         lo,

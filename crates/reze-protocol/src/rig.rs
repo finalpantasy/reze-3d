@@ -19,6 +19,12 @@ pub enum RigCmd {
         #[serde(default = "detail")]
         detail: u32,
     },
+    /// Captured glTF deltas and node-local samplers in source target order.
+    ImportedMorphs {
+        mesh_id: String,
+        targets: Vec<reze_types::morph::Delta>,
+        binding: reze_types::morph::Binding,
+    },
     /// A shape key: where formulas of x, y, z move every point.
     Morph {
         name: String,

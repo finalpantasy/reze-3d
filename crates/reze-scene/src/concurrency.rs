@@ -182,6 +182,11 @@ fn collect_access_set(
                 out.parts.extend(nodes.iter().cloned());
                 out.meshes.extend(state.meshes.keys().cloned());
             }
+            reze_protocol::RigCmd::ImportedMorphs { mesh_id, binding, .. } => {
+                out.parts.insert(binding.node_id.clone());
+                out.meshes.insert(mesh_id.clone());
+                out.clips.extend(binding.tracks.iter().map(|t| t.clip.clone()));
+            }
             reze_protocol::RigCmd::Morph { nodes, .. } => {
                 out.parts.extend(nodes.iter().cloned());
                 out.meshes.extend(state.meshes.keys().cloned());

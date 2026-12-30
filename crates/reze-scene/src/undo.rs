@@ -16,6 +16,7 @@ pub struct SceneDelta {
     pub clips: Vec<(String, Option<ClipDef>)>,
     pub attached: Vec<(String, Option<reze_types::Attachment>)>,
     pub(crate) morphs: Vec<(String, Option<Arc<Vec<reze_creature::glb::Morph>>>)>,
+    pub(crate) imported_weights: Vec<(String, Option<Arc<reze_types::morph::Binding>>)>,
     pub(crate) morph_clips: Vec<(String, Option<reze_creature::glb::MorphClip>)>,
     pub params: Vec<(String, Option<serde_json::Value>)>,
     pub param_sources: Option<Vec<ParamBindingSource>>,
@@ -144,6 +145,7 @@ impl SceneDelta {
             clips: diff_map(&to.clips, &from.clips),
             attached: diff_map(&to.attached, &from.attached),
             morphs: diff_shared(&to.rig.morphs, &from.rig.morphs),
+            imported_weights: diff_shared(&to.rig.imported_weights, &from.rig.imported_weights),
             morph_clips: diff_map(&to.rig.clips, &from.rig.clips),
             params: diff_map(&to.params, &from.params),
             param_sources: if to.param_sources != from.param_sources {
@@ -248,6 +250,7 @@ impl SceneDelta {
         }
 
         apply_map_delta(&mut state.rig.morphs, &self.morphs);
+        apply_map_delta(&mut state.rig.imported_weights, &self.imported_weights);
         apply_map_delta(&mut state.rig.clips, &self.morph_clips);
         apply_map_delta(&mut state.params, &self.params);
         if let Some(ref ps) = self.param_sources {

@@ -233,6 +233,9 @@ fn hash_files_in(dir: &Path, scan: &Scan, h: &mut sha2::Sha256) -> RezeResult<()
         h.update(format!("{k:?}"));
         h.update(digest);
     }
+    // Earlier scan entries may contain gray or flat replacements for a
+    // source which could not be decoded, even with identical file bytes.
+    h.update(b"checked-scan-maps-v1");
     Ok(())
 }
 
@@ -246,17 +249,17 @@ fn copies(scan: &Scan) -> (f32, f32) {
 pub const GLASS_DIRT: &str = "glass_dirt";
 
 /// Where the dirt is, 0..1: the mask stretched so its dirtiest hundredth is 1.
-fn smudge(dir: &Path, scan: &Scan, size: usize) -> Vec<f32> {
+fn smudge(dir: &Path, scan: &Scan, size: usize) -> RezeResult<Vec<f32>> {
     let (ru, rv) = copies(scan);
     let mask: Vec<f32> = scan
         .maps
         .get("color")
-        .and_then(|f| Picture::load(&dir.join(f).to_string_lossy()).ok())
+        .map(|f| Picture::load(&dir.join(f).to_string_lossy())).transpose()?
         .map_or_else(|| vec![0.0; size * size], |p| fit(&p, size, ru, rv).iter().map(|c| lum(*c)).collect());
     let mut sorted = mask.clone();
     let at = sorted.len() * 99 / 100;
     let top = (*sorted.select_nth_unstable_by(at, f32::total_cmp).1).max(0.02);
-    mask.iter().map(|v| (v / top).min(1.0)).collect()
+    Ok(mask.iter().map(|v| (v / top).min(1.0)).collect())
 }
 
 /// Shifts the scan's mean colour to `tint` by scaling luminance and rotating/scaling
@@ -366,7 +369,7 @@ pub(crate) fn encode(size: u32, recipe: &TextureRecipe, raw: &RawMaps) -> RezeRe
                 let rgba: Vec<u8> = raw
                     .albedo_rgb
                     .chunks_exact(3)
-                    .zip(smudge(dir, scan, size as usize))
+                    .zip(smudge(dir, scan, size as usize)?)
                     .flat_map(|(c, m)| [c[0], c[1], c[2], to_u8(0.02 + 0.3 * m)])
                     .collect();
                 png_enc::encode_rgba8_png(size, &rgba)
@@ -562,20 +565,14 @@ fn lum(c: [f32; 3]) -> f32 {
 }
 
 /// The colour, normal and occlusion/roughness/metal maps of one tile of a scan.
-pub(crate) fn maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
-    maps_with(size, recipe, None)
-}
-
-pub(crate) fn maps_with(size: u32, recipe: &TextureRecipe, shared: Option<&Fits>) -> RawMaps {
+pub(crate) fn maps_with(
+    size: u32, recipe: &TextureRecipe, shared: Option<&Fits>,
+) -> RezeResult<RawMaps> {
     let TextureRecipe::Mat { colors, rough, metal, path, relief, .. } = recipe else {
-        return flat(size, [1.0, 0.0, 1.0]);
+        return Err(RezeError::texture("expected a scan material"));
     };
-    let Ok((library, name)) = place(path.as_deref().unwrap_or("")) else {
-        return flat(size, [1.0, 0.0, 1.0]);
-    };
-    let Ok(scan) = find_in(&library, name) else {
-        return flat(size, [1.0, 0.0, 1.0]);
-    };
+    let (library, name) = place(path.as_deref().unwrap_or(""))?;
+    let scan = find_in(&library, name)?;
     let dir = library.join(&scan.name);
     let s = size as usize;
     let side = scan.side();
@@ -593,7 +590,7 @@ pub(crate) fn maps_with(size: u32, recipe: &TextureRecipe, shared: Option<&Fits>
             return tile.tinted(path("color").as_deref(), *tint);
         }
         path("color").and_then(|p| tile.read::<3, _>(&p, |c| c.map(to_u8)))
-            .map(Vec::into_flattened).unwrap_or_else(|| vec![128; s * s * 3])
+            .map(Vec::into_flattened)
     };
     let normal = || {
         Some(tile.read::<3, _>(&path("normal")?, |c| {
@@ -608,8 +605,8 @@ pub(crate) fn maps_with(size: u32, recipe: &TextureRecipe, shared: Option<&Fits>
         [to_u8(occ), to_u8(r.clamp(0.03, 0.98)), to_u8(metal.unwrap_or(m))]
     };
     let material = || {
-        if let Some(v) = path("arm").and_then(|p| tile.read(&p, pack)) {
-            return (Some(v.into_flattened()), None, None, None);
+        if let Some(p) = path("arm") {
+            return (tile.read(&p, pack).map(Vec::into_flattened), None, None, None);
         }
         let (ao, (rough_map, metal_map)) = rayon::join(
             || scalar("ao"),
@@ -621,14 +618,30 @@ pub(crate) fn maps_with(size: u32, recipe: &TextureRecipe, shared: Option<&Fits>
     // Load fallback height only once even when both normal and AO need it.
     let has = |key: &str| scan.maps.contains_key(key);
     let needs_height = !has("normal") || !(has("arm") || has("ao"));
-    let ((mut albedo_rgb, normal), ((arm, ao, rough_map, metal_map), mut height)) =
+    let ((albedo, normal), ((arm, ao, rough_map, metal_map), height)) =
         rayon::join(|| rayon::join(color, normal), || rayon::join(material, || {
             if needs_height { scalar("height") } else { None }
         }));
-    if !needs_height && (normal.is_none() || (arm.is_none() && ao.is_none())) {
-        // A listed map may still fail to decode.
-        height = scalar("height");
+    // Missing roles have defaults. A chosen source that failed to load is
+    // different: report it before deriving normals or caching the tile.
+    let check = |key: &str, loaded: bool| -> RezeResult<()> {
+        if let Some(file) = scan.maps.get(key).filter(|_| !loaded) {
+            return Err(RezeError::texture(format!(
+                "scan {}: cannot decode {key} map '{}'", scan.name, dir.join(file).display()
+            )));
+        }
+        Ok(())
+    };
+    check("color", albedo.is_some())?;
+    check("normal", normal.is_some())?;
+    check("arm", arm.is_some())?;
+    if arm.is_none() {
+        check("ao", ao.is_some())?;
+        check("rough", rough_map.is_some())?;
+        if metal.is_none() { check("metal", metal_map.is_some())?; }
     }
+    if needs_height { check("height", height.is_some())?; }
+    let mut albedo_rgb = albedo.unwrap_or_else(|| vec![128; s * s * 3]);
     let pick = |m: &Option<Vec<f32>>, i: usize| m.as_ref().map(|m| m[i]);
     // no occlusion map: hollows of the height map darken
     let hollow = |i: usize| {
@@ -651,7 +664,7 @@ pub(crate) fn maps_with(size: u32, recipe: &TextureRecipe, shared: Option<&Fits>
     if scan.word == GLASS_DIRT {
         // a flat grime colour (or the tint); the dirt shows as haze and as roughness
         let grime = colors.first().copied().unwrap_or([0.55, 0.52, 0.46]);
-        let dirt = smudge(&dir, &scan, s);
+        let dirt = smudge(&dir, &scan, s)?;
         for (i, m) in dirt.iter().enumerate() {
             albedo_rgb[i * 3..i * 3 + 3].copy_from_slice(&grime.map(to_u8));
             orm_rgb[i * 3..i * 3 + 3].copy_from_slice(&[255, to_u8(0.02 + 0.3 * m), 0]);
@@ -665,13 +678,13 @@ pub(crate) fn maps_with(size: u32, recipe: &TextureRecipe, shared: Option<&Fits>
         None => [128, 128, 255].repeat(s * s),
     });
     let stats = compute_stats(&albedo_rgb, &normal_rgb, &orm_rgb);
-    RawMaps { albedo_rgb, normal_rgb, orm_rgb, stats }
+    Ok(RawMaps { albedo_rgb, normal_rgb, orm_rgb, stats })
 }
 
-/// A plain fill, shown in magenta when a scan has gone missing.
-fn flat(size: u32, c: [f32; 3]) -> RawMaps {
+/// The infallible preview alone can display a placeholder on error.
+pub(crate) fn missing(size: u32) -> RawMaps {
     let n = (size * size) as usize;
-    let albedo_rgb = c.map(to_u8).repeat(n);
+    let albedo_rgb = [255, 0, 255].repeat(n);
     let normal_rgb = [128u8, 128, 255].repeat(n);
     let orm_rgb = [255u8, 128, 0].repeat(n);
     let stats = compute_stats(&albedo_rgb, &normal_rgb, &orm_rgb);

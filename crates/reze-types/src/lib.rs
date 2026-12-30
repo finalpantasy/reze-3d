@@ -6,6 +6,7 @@ pub mod material;
 pub mod imported;
 pub use imported::{ImportedMaterial, ImportedTextureRole, ImportedTextureBinding, ImportedImage, ImportedSampler, ImportedTextureTransform, ImportedExtensions, ImportedSpecular, ImportedSheen, ImportedAnisotropy};
 pub mod mesh;
+pub mod morph;
 pub mod scene;
 pub mod spent;
 

@@ -1,9 +1,11 @@
 //! FBX through ufbx (MIT): meshes, materials, textures, node tree, skins and baked animation.
 
+mod skin;
+
 use std::path::Path;
 
 
-use crate::{map, Channel, Clip, Material, Mesh, Model, Node, Options, Prim, Skin, TextureFiles, Up};
+use crate::{map, Channel, Clip, Material, Mesh, Model, Node, Options, Prim, Skin, SkinBudget, TextureFiles, Up};
 
 fn f3(v: ufbx::Vec3) -> [f64; 3] {
     [v.x, v.y, v.z]
@@ -61,7 +63,7 @@ fn material(model: &mut Model, m: &ufbx::Material, dir: &Path, files: &mut Textu
 }
 
 /// One prim for each material part. Only share vertices whose corner attributes agree.
-fn prims(m: &ufbx::Mesh, materials: &[usize]) -> Vec<Prim> {
+fn prims(m: &ufbx::Mesh, materials: &[usize], budget: &mut SkinBudget) -> Result<Vec<Prim>, String> {
     let skin = m.skin_deformers.iter().next();
     let uv1 = m.uv_sets.iter().nth(1).map(|set| &set.vertex_uv).filter(|uv| uv.exists);
     let uv = |t: &ufbx::Vec2| [t.x as f32, 1.0 - t.y as f32];
@@ -120,34 +122,19 @@ fn prims(m: &ufbx::Mesh, materials: &[usize]) -> Vec<Prim> {
                         if let Some(c) = paint {
                             p.colors.push(c);
                         }
-                        if let Some(skin) = skin {
-                            let (mut joints, mut weights) = ([0u16; 4], [0.0f32; 4]);
-                            let sv = skin.vertices[slot];
-                            // ufbx lists the strongest weights first
-                            let from = sv.weight_begin as usize;
-                            for (k, w) in skin.weights.as_ref()[from..from + sv.num_weights as usize].iter().take(4).enumerate() {
-                                joints[k] = w.cluster_index as u16;
-                                weights[k] = w.weight as f32;
-                            }
-                            let sum: f32 = weights.iter().sum();
-                            if sum > 0.0 {
-                                weights = weights.map(|w| w / sum);
-                            } else {
-                                weights[0] = 1.0;
-                            }
-                            p.joints.push(joints);
-                            p.weights.push(weights);
-                        }
                     }
                     p.indices.push(at);
                 }
             }
-            p
+            if let Some(skin) = skin {
+                skin::read(&mut p, skin, &keys, budget)?;
+            }
+            Ok(p)
         })
         .collect()
 }
 
-pub fn load(path: &Path, options: Options) -> Result<Model, String> {
+pub(super) fn load(path: &Path, options: Options, mut budget: SkinBudget) -> Result<Model, String> {
     let file = map(path)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut opts = ufbx::LoadOpts {
@@ -180,7 +167,7 @@ pub fn load(path: &Path, options: Options) -> Result<Model, String> {
         } else {
             mesh.element.name.to_string()
         };
-        model.meshes.push(Mesh { name, prims: prims(mesh, &materials) });
+        model.meshes.push(Mesh { name, prims: prims(mesh, &materials, &mut budget)? });
     }
     // the root node is left out unless it carries a transform
     let root = &scene.nodes[0];
@@ -223,7 +210,8 @@ pub fn load(path: &Path, options: Options) -> Result<Model, String> {
         (!scene.cameras.is_empty(), "cameras are not carried over"),
         (scene.meshes.iter().any(|m| m.color_sets.len() > 1), "only the first vertex color layer is carried over"),
         (scene.meshes.iter().any(|m| m.uv_sets.len() > 2), "only the first two UV maps are carried over"),
-        (scene.meshes.iter().any(|m| m.skin_deformers.iter().next().is_some_and(|s| s.max_weights_per_vertex > 4)), "skin weights beyond the 4 strongest are dropped"),
+        (scene.meshes.iter().any(|m| m.skin_deformers.len() > 1), "only the first skin deformer is carried over"),
+        (scene.skin_deformers.iter().any(|s| matches!(s.skinning_method, ufbx::SkinningMethod::DualQuaternion | ufbx::SkinningMethod::BlendedDqLinear)), "dual quaternion skinning is converted to linear skinning"),
     ] {
         if lost {
             model.warnings.push(what.into());

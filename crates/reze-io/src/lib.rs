@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 
 pub use memmap2::Mmap;
 pub use mesh::{load_part, part_materials, stamp, PartMaterial, CapturedPart, ScriptImportParts};
-pub use gltf::{capture_script_parts, capture_script_parts_with_instance_check, full_materials};
+pub use gltf::{
+    capture_script_parts, capture_script_parts_with_instance_check, full_materials, load_with_morphs, MeshMorphs, MorphData,
+};
 pub use texture::{texture_id, textured_material};
 pub use write::{texture_transform_json, write_glb, ImageTextures};
 
@@ -59,6 +61,33 @@ pub struct Mesh {
     pub name: String,
     pub prims: Vec<Prim>,
 }
+/// Four more joint indices and matching weights for each vertex.
+#[derive(Default, Debug, Clone)]
+pub struct SkinSet {
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+}
+/// Budget the complete padded arrays before allocating them. Script imports
+/// count every set. Other callers cap only the newly supported extra sets.
+struct SkinBudget {
+    remaining: usize,
+    skip: usize,
+}
+impl SkinBudget {
+    fn charge(&mut self, vertices: usize, sets: usize) -> Result<(), &'static str> {
+        let sets = sets.saturating_sub(self.skip);
+        if sets == 0 {
+            return Ok(());
+        }
+        let vertex_bytes = std::mem::size_of::<[u16; 4]>() + std::mem::size_of::<[f32; 4]>();
+        self.remaining = vertices.checked_mul(vertex_bytes)
+            .and_then(|n| n.checked_add(std::mem::size_of::<SkinSet>()))
+            .and_then(|n| n.checked_mul(sets))
+            .and_then(|n| self.remaining.checked_sub(n))
+            .ok_or("skin attribute budget exceeded before decoding")?;
+        Ok(())
+    }
+}
 /// Triangles with one material. Optional streams are empty when the file has none.
 #[derive(Default, Debug, Clone)]
 pub struct Prim {
@@ -70,8 +99,18 @@ pub struct Prim {
     pub tangents: Vec<[f32; 4]>,
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
+    /// JOINTS_1 / WEIGHTS_1 and subsequent pairs, in order.
+    pub extra_skin: Vec<SkinSet>,
     pub indices: Vec<u32>,
     pub material: Option<usize>,
+}
+impl Prim {
+    /// The first set and any additional ones, without copying vertex data.
+    pub fn skin_sets(&self) -> impl Iterator<Item = (&[[u16; 4]], &[[f32; 4]])> {
+        let first = (!self.joints.is_empty() && !self.weights.is_empty())
+            .then_some((self.joints.as_slice(), self.weights.as_slice()));
+        first.into_iter().chain(self.extra_skin.iter().map(|s| (s.joints.as_slice(), s.weights.as_slice())))
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Node {
@@ -250,6 +289,12 @@ pub fn load(path: &Path, options: Options) -> Result<Model, String> {
     load_for(path, options, gltf::Use::Geometry)
 }
 
+/// Like `load`, with a limit on decoded glTF and FBX skin vertex streams. The caller
+/// still accounts for the rest of the model and any editable copies it makes.
+pub fn load_with_skin_budget(path: &Path, options: Options, max_bytes: usize) -> Result<Model, String> {
+    load_for(path, options, gltf::Use::RigImport(max_bytes))
+}
+
 fn load_for(path: &Path, options: Options, usage: gltf::Use) -> Result<Model, String> {
     let ext = extension(path);
     let fail = |e: String| format!("{}: {e}", path.display());
@@ -258,7 +303,7 @@ fn load_for(path: &Path, options: Options, usage: gltf::Use) -> Result<Model, St
         "obj" => obj::load(path, options),
         "stl" => stl::load(path, options),
         "ply" => ply::load(path, options),
-        "fbx" => fbx::load(path, options),
+        "fbx" => fbx::load(path, options, usage.skin_budget()),
         "usd" | "usda" | "usdc" | "usdz" => usd::load(path, options),
         "blend" => blend::load(path),
         _ => Err(format!("unknown file type '.{ext}'; use one of {}", EXTENSIONS.join(", "))),

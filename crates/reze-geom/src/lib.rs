@@ -390,10 +390,9 @@ fn eval_op(op: &GeomOp, warnings: &mut Vec<String>) -> RezeResult<MeshData> {
             angle_threshold_deg,
         } => {
             let base = eval_inner(inner, warnings)?;
-            let mut out = bevel::bevel_with_charts(
+            let out = bevel::bevel_with_charts(
                 &base, width.as_length_m()?, *segments, *angle_threshold_deg, imported::from_file(inner), warnings,
             )?;
-            edit::carry_tags(&mut out, &[&base]);
             Ok(imported::keep_normals(out, &[(inner, &base)]))
         }
         GeomOp::Boolean { .. } if holes::is_chain(op) => holes::chain(op, warnings, combined),

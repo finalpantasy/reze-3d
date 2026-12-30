@@ -278,18 +278,65 @@ pub struct MorphClip {
     pub contacts: Vec<Value>,
 }
 
+/// An imported sampler belongs to one node, unlike authored keys addressed by name.
+pub struct WeightSampler<'a> {
+    pub clip: &'a str,
+    pub interpolation: &'a str,
+    pub times: &'a [f32],
+    pub values: &'a [f32],
+}
+
+pub struct MeshWeights<'a> {
+    pub node: &'a str,
+    pub defaults: &'a [f32],
+    pub override_weights: Option<&'a [f32]>,
+    pub tracks: Vec<WeightSampler<'a>>,
+}
+
+fn add_weights(
+    root: &mut Value, bin_base: usize, tail: &mut Vec<u8>, nodes: &[usize],
+    track: &WeightSampler<'_>,
+) -> Result<(), String> {
+    let input = push_floats(root, bin_base, tail, track.times, 1, false, true);
+    let output = push_floats(root, bin_base, tail, track.values, 1, false, false);
+    let found = json_list(root, "animations").iter().position(|a| a["name"] == track.clip);
+    let clip = found.unwrap_or_else(|| {
+        push_json(root, "animations", json!({"name": track.clip, "samplers": [], "channels": []}))
+    });
+    let a = &mut root["animations"][clip];
+    let samplers = a["samplers"].as_array_mut().ok_or("an animation has no samplers")?;
+    let sampler = samplers.len();
+    samplers.push(json!({"input": input, "interpolation": track.interpolation, "output": output}));
+    let channels = a["channels"].as_array_mut().ok_or("an animation has no channels")?;
+    for node in nodes {
+        channels.push(json!({"sampler": sampler, "target": {"node": node, "path": "weights"}}));
+    }
+    Ok(())
+}
+
 fn apply_morphs<'a>(
     root: &mut Value,
     bin_base: usize,
     tail: &mut Vec<u8>,
-    meshes: impl Iterator<Item = (&'a str, &'a [Morph])>,
+    meshes: impl Iterator<Item = (&'a str, &'a [Morph], Option<MeshWeights<'a>>)>,
     clips: &[MorphClip],
 ) -> Result<(), String> {
-    for (name, morphs) in meshes {
-        let same: Vec<usize> = (0..json_list(root, "meshes").len())
-            .filter(|i| root["meshes"][*i]["name"] == name)
-            .collect();
-        for mesh in same {
+    // A character may have many material primitives and many copies. Resolve
+    // emitted meshes and their holders once instead of scanning per primitive.
+    let mut by_name = std::collections::HashMap::<String, Vec<usize>>::new();
+    for (i, m) in json_list(root, "meshes").iter().enumerate() {
+        if let Some(name) = m["name"].as_str() {
+            by_name.entry(name.into()).or_default().push(i);
+        }
+    }
+    let mut users = vec![Vec::new(); json_list(root, "meshes").len()];
+    for (i, n) in json_list(root, "nodes").iter().enumerate() {
+        if let Some(group) = n["mesh"].as_u64().and_then(|m| users.get_mut(m as usize)) {
+            group.push(i);
+        }
+    }
+    for (name, morphs, weights) in meshes {
+        for &mesh in by_name.get(name).into_iter().flatten() {
             let position = root["meshes"][mesh]["primitives"][0]["attributes"]["POSITION"].as_u64();
             let count = position
                 .and_then(|a| json_list(root, "accessors").get(a as usize))
@@ -311,11 +358,28 @@ fn apply_morphs<'a>(
             let names: Vec<&str> = morphs.iter().map(|m| m.name.as_str()).collect();
             let m = &mut root["meshes"][mesh];
             m["primitives"][0]["targets"] = json!(targets);
-            m["weights"] = json!(vec![0.0; morphs.len()]);
-            m["extras"] = json!({ "targetNames": names });
-            let nodes: Vec<usize> = (0..json_list(root, "nodes").len())
-                .filter(|i| root["nodes"][*i]["mesh"].as_u64() == Some(mesh as u64))
-                .collect();
+            if !m["extras"].is_object() { m["extras"] = json!({}); }
+            m["extras"]["targetNames"] = json!(names);
+            let nodes = &users[mesh];
+            if let Some(w) = &weights {
+                if w.defaults.len() != morphs.len() || w.override_weights.is_some_and(|v| v.len() != morphs.len()) {
+                    return Err(format!("mesh '{name}' has changed shape keys since import"));
+                }
+                root["meshes"][mesh]["weights"] = json!(w.defaults);
+                let node = nodes.iter().copied().find(|&n| {
+                    let id = &root["nodes"][n]["name"];
+                    id == w.node || id.as_str().and_then(|s| s.strip_suffix("__geom")) == Some(w.node)
+                }).ok_or_else(|| format!("missing morph node '{}' for mesh '{name}'", w.node))?;
+                if let Some(values) = w.override_weights {
+                    root["nodes"][node]["weights"] = json!(values);
+                }
+                for track in &w.tracks {
+                    add_weights(root, bin_base, tail, &[node], track)?;
+                }
+                // An unrelated authored expression may have the same display name.
+                continue;
+            }
+            root["meshes"][mesh]["weights"] = json!(vec![0.0; morphs.len()]);
             for c in clips {
                 let mut rows = vec![0.0f32; c.times.len() * morphs.len()];
                 let mut used = false;
@@ -330,20 +394,9 @@ fn apply_morphs<'a>(
                     continue;
                 }
                 let times: Vec<f32> = c.times.iter().map(|t| *t as f32).collect();
-                let input = push_floats(root, bin_base, tail, &times, 1, false, true);
-                let output = push_floats(root, bin_base, tail, &rows, 1, false, false);
-                let found = json_list(root, "animations").iter().position(|a| a["name"] == c.clip.as_str());
-                let clip = found.unwrap_or_else(|| {
-                    push_json(root, "animations", json!({"name": c.clip, "samplers": [], "channels": []}))
-                });
-                let a = &mut root["animations"][clip];
-                let samplers = a["samplers"].as_array_mut().ok_or("an animation has no samplers")?;
-                let sampler = samplers.len();
-                samplers.push(json!({"input": input, "interpolation": "LINEAR", "output": output}));
-                let channels = a["channels"].as_array_mut().ok_or("an animation has no channels")?;
-                for n in &nodes {
-                    channels.push(json!({"sampler": sampler, "target": {"node": n, "path": "weights"}}));
-                }
+                add_weights(root, bin_base, tail, nodes, &WeightSampler {
+                    clip: &c.clip, interpolation: "LINEAR", times: &times, values: &rows,
+                })?;
             }
         }
     }
@@ -373,14 +426,22 @@ pub fn add_morphs<'a>(
     clips: &[MorphClip],
 ) -> Result<Vec<u8>, String> {
     let mut g = Glb::parse(bytes)?;
-    apply_morphs(&mut g.root, 0, &mut g.bin, meshes, clips)?;
+    apply_morphs(&mut g.root, 0, &mut g.bin, meshes.map(|(k, m)| (k, m, None)), clips)?;
     g.write()
 }
 
 /// Adds the shape keys in place, reusing the input buffer's BIN allocation.
 pub fn add_morphs_into<'a>(
-    mut bytes: Vec<u8>,
+    bytes: Vec<u8>,
     meshes: impl Iterator<Item = (&'a str, &'a [Morph])>,
+    clips: &[MorphClip],
+) -> Result<Vec<u8>, String> {
+    add_morphs_into_with_weights(bytes, meshes.map(|(k, m)| (k, m, None)), clips)
+}
+
+pub fn add_morphs_into_with_weights<'a>(
+    mut bytes: Vec<u8>,
+    meshes: impl Iterator<Item = (&'a str, &'a [Morph], Option<MeshWeights<'a>>)>,
     clips: &[MorphClip],
 ) -> Result<Vec<u8>, String> {
     let layout = scan_chunks(&bytes)?;
@@ -423,8 +484,18 @@ pub fn add_morphs_into<'a>(
 /// memory. Calls `also` with every byte written in order. Returns the finished byte count.
 pub fn add_morphs_stream<'a>(
     src: &std::path::Path,
-    mut dst: impl Write,
+    dst: impl Write,
     meshes: impl Iterator<Item = (&'a str, &'a [Morph])>,
+    clips: &[MorphClip],
+    also: impl FnMut(&[u8]),
+) -> Result<usize, String> {
+    add_morphs_stream_with_weights(src, dst, meshes.map(|(k, m)| (k, m, None)), clips, also)
+}
+
+pub fn add_morphs_stream_with_weights<'a>(
+    src: &std::path::Path,
+    mut dst: impl Write,
+    meshes: impl Iterator<Item = (&'a str, &'a [Morph], Option<MeshWeights<'a>>)>,
     clips: &[MorphClip],
     mut also: impl FnMut(&[u8]),
 ) -> Result<usize, String> {

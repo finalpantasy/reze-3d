@@ -9,7 +9,7 @@ use rayon::prelude::*;
 use reze_tex::mat::{self, Ctx};
 use reze_tex::noise::splitmix64;
 use reze_tex::picture::Picture;
-use reze_tex::recipes::{generate_raw_maps, RawMaps};
+use reze_tex::recipes::{try_generate_raw_maps, RawMaps};
 use reze_types::finish::{Layer, Mark};
 use reze_types::mask::{Coat, Mask, Path, Target, Tris};
 use reze_types::{DecalSpec, MeshData, RezeError, RezeResult, TextureRecipe};
@@ -1263,7 +1263,7 @@ impl<'a> PackBuilder<'a> {
         let tile_id = if let Some(&id) = self.tile_cache.get(&cache_key) {
             id
         } else {
-            let tile_raw = generate_raw_maps(tile_size, base);
+            let tile_raw = try_generate_raw_maps(tile_size, base)?;
             let id = self.tiles.len() as u32;
             self.tiles.push((tile_size, tile_raw));
             self.tile_cache.insert(cache_key, id);
@@ -2247,7 +2247,7 @@ pub fn prepare_legacy_job(
     seed: u64,
     ao_rays: u32,
 ) -> RezeResult<PreparedBakeJob> {
-    let base_raw = generate_raw_maps(size, base_recipe);
+    let base_raw = try_generate_raw_maps(size, base_recipe)?;
     let tile_atlas = TileAtlas::build(&[(size, base_raw)]);
     let mut pack = Vec::new();
     let tile_descs_off = 0u32;
@@ -2345,5 +2345,40 @@ mod tests {
         assert_eq!(scenes[0], scenes[16]);
         assert_eq!(f32::from_bits(scenes[1]), 0.2);
         assert_eq!(f32::from_bits(scenes[17]), 0.02);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_preparation_rejects_damaged_scan_maps() {
+    let root = std::env::temp_dir().join(format!("reze-gpu-scan-{}", std::process::id()));
+    let paint = root.join("paint");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&paint).unwrap();
+    std::fs::write(paint.join("damaged.jpg"), [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+    let manifest = serde_json::json!({
+        "materials":[{"name":"paint","size_m":[1,1],"px":64,"maps":{"normal":"damaged.jpg"}}]
+    });
+    std::fs::write(root.join("manifest.json"), manifest.to_string()).unwrap();
+    let recipe: TextureRecipe = serde_json::from_value(serde_json::json!({
+        "kind":"mat","name":"scan","path":paint.to_string_lossy().replace('\\', "/"),"repeat":1.0
+    })).unwrap();
+    let mesh = MeshData {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        normals: vec![[0., 0., 1.]; 3],
+        uvs: vec![[0., 0.], [1., 0.], [0., 1.]],
+        indices: vec![[0, 1, 2]],
+        ..Default::default()
+    };
+    let legacy = prepare_legacy_job(
+        [0.; 3], [1.; 3], 1.4, 1, 64, &recipe, 0., 0., 0., None, [0.; 3], &[], 0, 0,
+    );
+    let finish = prepare_finish_job(
+        &mesh, [0.; 3], [1.; 3], 1.4, 1, 1, 64, &recipe, &[], &[], 0, false, false, 0., 0,
+    );
+    std::fs::remove_dir_all(root).unwrap();
+    for job in [legacy, finish] {
+        let err = job.err().expect("accepted a damaged scan");
+        assert!(err.to_string().contains("damaged.jpg"), "{err}");
     }
 }

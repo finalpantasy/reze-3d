@@ -48,9 +48,12 @@ The 1 GiB PNG decode limit allows an 8K square RGBA image at 16 bits per channel
 or a 16K square RGBA image at 8 bits per channel. JPEGs still use a 256 MiB
 decode budget with four bytes reserved per pixel.
 
-For a `.glb` or `.gltf` with skins or animation, `import` keeps the node hierarchy, textures, skins and transform clips by default.
-For a static copy, use `import("hero.glb", rig: false)` or `import("hero.glb") |> still()`.
-Script imports do not support morph targets or their weight tracks.
+For a `.glb` or `.gltf` with skins, animation or shape keys, `import` keeps the hierarchy, textures, skins and clips. Each instance keeps its own expressions, including clips that animate only weights. Moving a character moves its skeleton and leaves the size of a smile unchanged.
+
+    show import("hero.glb") |> move(2m,0m,0m)
+
+Dense and sparse float position and normal deltas are supported. Weight curves keep their linear, step or cubic interpolation. Tangent deltas and unsupported accessor formats produce an import error. If the same file uses GPU instancing and morphs, expand the instances into ordinary nodes first.
+For a static copy, use `import("hero.glb", rig: false)` or `import("hero.glb") |> still()`. The result uses the node’s default expression, falling back to the mesh weights. The first animation frame can differ from this pose.
 
 A sheet of ready pieces side by side: `use "sheet"  let post = import("kit.glb") |> sheet_piece(-50cm, 50cm)  show post |> sized(10cm, 3m, 10cm)`. Cut a
 piece once with `let`, then place it as often as you like: every copy carries only its own triangles, not the sheet.
@@ -179,7 +182,8 @@ every triangle it leaves unchanged and recomputes the rest. A file without norma
   original nodes, animation channels and bind matrices intact. Without a change of basis,
   a self-contained GLB is copied byte for byte.
 - obj: objects, materials, PNG/JPEG maps, vertex colors. Faces with more than 3 corners are fanned (wrong for concave ones).
-- fbx: tree, materials, PNG/JPEG maps, two UV maps, one vertex color layer including alpha, skins (4 strongest weights), animation baked to keys. No morph targets.
+- fbx: tree, materials, PNG/JPEG maps, two UV maps, one vertex color layer including alpha, skins (all positive weights of the first skin deformer), animation baked to keys.
+  Dual quaternion skinning becomes linear skinning. No morph targets.
 - usd: tree, meshes, material subsets, UsdPreviewSurface colors and glow, moving parts (one clip). No textures, skeletons or instancing; skeletons, instancers, and points or material inputs that change over time are named in the warnings.
 - Writing usd: `reze make X.rz -o X.usda` gives parts with their turning points, color, bump, shade, roughness and metal pictures beside the file, and the first clip, and lamps and cameras (light range is left out: USD has none). Bones and point colors are left out, and it says so.
 - blend: object tree, meshes (both old and new layouts), two UV maps, one color layer, smooth/sharp faces and edges, Principled

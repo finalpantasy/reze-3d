@@ -531,6 +531,11 @@ fn keep_look(m: &MeshData, o: &OnlyLook, paint: Option<u16>) -> RezeResult<MeshD
 /// Gives the faces of `out` the tags of the faces they came from. For steps that build a new
 /// mesh and lose them. Later entries of `from` are cutters: they give their marks, not their look.
 pub fn carry_tags(out: &mut MeshData, from: &[&MeshData]) {
+    carry_tags_after(out, from, 0);
+}
+
+/// Keep the first `known` face tags when the operation tracked their origin.
+pub(super) fn carry_tags_after(out: &mut MeshData, from: &[&MeshData], known: usize) {
     use rayon::prelude::*;
     if from.iter().all(|m| m.mat_slots.iter().all(|s| *s == 0)) {
         return;
@@ -552,11 +557,11 @@ pub fn carry_tags(out: &mut MeshData, from: &[&MeshData]) {
     let (lo, hi) = from[0].bounds();
     let size = (0..3).map(|k| (hi[k] - lo[k]) as f64).fold(0.0, f64::max);
     let tilt = (size * 1e-3).powi(2);
-    out.mat_slots = out
-        .indices
+    let positions = &out.positions;
+    let fresh = out.indices[known..]
         .par_iter()
         .map(|t| {
-            let t = t.map(|i| DVec3::from_array(out.positions[i as usize].map(f64::from)));
+            let t = t.map(|i| DVec3::from_array(positions[i as usize].map(f64::from)));
             let (c, n) = ((t[0] + t[1] + t[2]) / 3.0, normal(&t));
             let lean = |i: u32, flip: bool| {
                 let d = normals[i as usize].dot(n);
@@ -573,6 +578,7 @@ pub fn carry_tags(out: &mut MeshData, from: &[&MeshData]) {
             }
             let look = body.as_ref().and_then(|b| b.nearest(c, |i| lean(i, false)));
             tag & !PAINT_BITS | look.map_or(0, |(_, i)| tags[i as usize].0 & PAINT_BITS)
-        })
-        .collect();
+        });
+    out.mat_slots.truncate(known);
+    out.mat_slots.par_extend(fresh);
 }

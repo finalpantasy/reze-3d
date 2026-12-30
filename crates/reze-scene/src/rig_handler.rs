@@ -4,25 +4,129 @@ use crate::{MeshEntry, SceneData, SceneStore};
 use glam::{DMat4, DVec3};
 use rayon::prelude::*;
 use reze_creature::face_shapes::{apply_face_preset, blendshape_from_deformed, FacePreset};
-use reze_creature::glb::{add_morphs_into, add_morphs_stream, Morph, MorphClip};
+use reze_creature::glb::{add_morphs_into_with_weights, add_morphs_stream_with_weights, MeshWeights, Morph, MorphClip, WeightSampler};
 use reze_creature::skin::{place_key, Field, Middle, Piece, Segment, Weights};
 use reze_creature::weights::{apply_edits_report, validate_weights, MirrorReport};
 use reze_geom::formula::Formula;
 use reze_protocol::{RigBone, RigCmd};
 use reze_types::{MeshData, RezeError, RezeResult, SkeletonDef};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Kept beside the scene, because the plain exporter does not know shape keys.
 #[derive(Debug, Clone, Default)]
 pub struct RigExtras {
     pub(crate) morphs: BTreeMap<String, Arc<Vec<Morph>>>,
+    pub(crate) imported_weights: BTreeMap<String, Arc<reze_types::morph::Binding>>,
     pub(crate) clips: BTreeMap<String, MorphClip>,
     /// Reports from `weight_mirror` runs so unmatched points are never skipped silently.
     pub mirror_reports: Vec<MirrorReport>,
 }
 
 impl RigExtras {
+    /// Start a new key at zero without moving any imported expression.
+    /// Cubic samples have three rows per time, all in target order.
+    fn put_key(&mut self, mesh: &str, key: Morph) {
+        let keys = Arc::make_mut(self.morphs.entry(mesh.to_owned()).or_default());
+        if let Some(existing) = keys.iter_mut().find(|m| m.name == key.name) {
+            *existing = key;
+            return;
+        }
+        if let Some(binding) = self.imported_weights.get_mut(mesh) {
+            let binding = Arc::make_mut(binding);
+            let width = binding.weights.len();
+            binding.weights.push(0.);
+            if let Some(weights) = &mut binding.node_weights {
+                weights.push(0.);
+            }
+            for track in &mut binding.tracks {
+                let rows = track.values.chunks_exact(width);
+                let mut values = Vec::with_capacity(track.values.len() + rows.len());
+                for row in rows {
+                    values.extend_from_slice(row);
+                    values.push(0.);
+                }
+                track.values = values;
+            }
+        }
+        keys.push(key);
+    }
+
+    /// Authored names can drive several meshes. Imported channels instead
+    /// belong to one node and pack all its targets into each sample.
+    fn clip_keys(
+        &mut self, clip: &str, duration: f64, times: &[f64], keys: &[reze_protocol::RigKey],
+    ) -> RezeResult<Vec<(String, Vec<f64>)>> {
+        use reze_types::morph::WeightTrack;
+
+        let mut named = Vec::new();
+        let mut edits = BTreeMap::new();
+        for key in keys {
+            let mut matches = self.morphs.iter().flat_map(|(id, morphs)| {
+                morphs.iter().enumerate().filter_map(move |(i, m)| (m.name == key.name).then_some((id, i)))
+            });
+            // Do not animate an unrelated import that happens to use an
+            // existing authored name, even if it appears first in the map.
+            if matches.clone().any(|(id, _)| !self.imported_weights.contains_key(id)) {
+                named.push((key.name.clone(), key.values.clone()));
+                continue;
+            }
+            let Some((id, column)) = matches.next() else {
+                return Err(RezeError::not_found(format!("shape key '{}' not found", key.name)));
+            };
+            if matches.next().is_some() {
+                return Err(RezeError::invalid(format!(
+                    "more than one imported shape key is named '{}'. Use a unique name", key.name
+                )));
+            }
+            if times.iter().any(|t| *t < 0. || !(*t as f32).is_finite())
+                || times.windows(2).any(|w| w[0] as f32 >= w[1] as f32)
+                || key.values.iter().any(|v| !(*v as f32).is_finite())
+            {
+                return Err(RezeError::invalid(format!("invalid shape samples for clip '{clip}' at GLB precision")));
+            }
+            let binding = &self.imported_weights[id];
+            let width = binding.weights.len();
+            let track = edits.entry(id).or_insert_with(|| {
+                binding.tracks.iter().find(|t| t.clip == clip).cloned().unwrap_or_else(|| WeightTrack {
+                    clip: clip.to_owned(),
+                    interpolation: "LINEAR".into(),
+                    times: times.iter().map(|t| *t as f32).collect(),
+                    values: binding.node_weights.as_ref().unwrap_or(&binding.weights).repeat(times.len()),
+                })
+            });
+            if track.interpolation != "LINEAR" || !track.times.iter().copied().eq(times.iter().map(|t| *t as f32)) {
+                return Err(RezeError::invalid(format!(
+                    "clip '{clip}' on mesh '{id}' needs matching LINEAR sample times. Its current track uses {} interpolation. Use a new clip for this edit",
+                    track.interpolation
+                )));
+            }
+            check_end(track, duration)?;
+            for (row, value) in track.values.chunks_exact_mut(width).zip(&key.values) {
+                row[column] = *value as f32;
+            }
+        }
+        // Commit only after every target and sample has been checked.
+        for (id, track) in edits {
+            let binding = Arc::make_mut(self.imported_weights.get_mut(id).unwrap());
+            if let Some(original) = binding.tracks.iter_mut().find(|t| t.clip == clip) {
+                *original = track;
+            } else {
+                binding.tracks.push(track);
+            }
+        }
+        Ok(named)
+    }
+
+    pub(crate) fn check_duration(&self, id: &str, duration: f64) -> RezeResult<()> {
+        for binding in self.imported_weights.values() {
+            for track in binding.tracks.iter().filter(|t| t.clip == id) {
+                check_end(track, duration)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Human-readable warnings for any unmatched points from `weight_mirror`.
     pub fn weight_warnings(&self) -> Vec<String> {
         self.mirror_reports.iter().filter_map(MirrorReport::summary).collect()
@@ -33,13 +137,66 @@ impl RigExtras {
 const MAX_CHANGE: f32 = 0.3;
 pub(crate) const MAX_TRIS: usize = 2_000_000;
 
+fn check_end(track: &reze_types::morph::WeightTrack, duration: f64) -> RezeResult<()> {
+    // Compare at glTF sampler precision, including decimal clip durations.
+    if track.times.last().is_some_and(|&t| t > (duration + 1e-9) as f32) {
+        return Err(RezeError::invalid(format!(
+            "clip '{}' has shape key samples past duration_s {duration}", track.clip
+        )));
+    }
+    Ok(())
+}
+
 impl SceneData {
+    pub(crate) fn check_imported_weights(
+        &self, mesh: &str, binding: &reze_types::morph::Binding, width: usize,
+    ) -> RezeResult<()> {
+        if self.nodes.get(&binding.node_id).and_then(|n| n.mesh_id.as_deref()) != Some(mesh) {
+            return Err(RezeError::invalid(format!("morph node '{}' does not hold mesh '{mesh}'", binding.node_id)));
+        }
+        let valid = |row: &[f32]| row.len() == width && row.iter().all(|x| x.is_finite());
+        if width == 0 || !valid(&binding.weights) || binding.node_weights.as_deref().is_some_and(|w| !valid(w)) {
+            return Err(RezeError::invalid(format!("mesh '{mesh}' needs one finite weight per shape key")));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for t in &binding.tracks {
+            let factor = match t.interpolation.as_str() {
+                "LINEAR" | "STEP" => 1,
+                "CUBICSPLINE" => 3,
+                _ => return Err(RezeError::invalid("unsupported shape key interpolation")),
+            };
+            if !seen.insert(t.clip.as_str()) || !self.clips.contains_key(&t.clip) || t.times.is_empty()
+                || t.times.iter().any(|x| !x.is_finite() || *x < 0.) || t.times.windows(2).any(|w| w[0] >= w[1])
+                || !t.values.iter().all(|x| x.is_finite())
+                || t.times.len().checked_mul(width).and_then(|n| n.checked_mul(factor)) != Some(t.values.len())
+            {
+                return Err(RezeError::invalid(format!("mesh '{mesh}' has invalid shape key samples for clip '{}'", t.clip)));
+            }
+            check_end(t, self.clips[&t.clip].duration_s)?;
+        }
+        Ok(())
+    }
+
+    fn shape_streams(&self) -> impl Iterator<Item = (&str, &[Morph], Option<MeshWeights<'_>>)> {
+        self.rig.morphs.iter().map(|(id, keys)| {
+            let binding = self.rig.imported_weights.get(id).map(|b| MeshWeights {
+                node: &b.node_id,
+                defaults: &b.weights,
+                override_weights: b.node_weights.as_deref(),
+                tracks: b.tracks.iter().filter(|t| self.clips.contains_key(&t.clip)).map(|t| WeightSampler {
+                    clip: &t.clip, times: &t.times, values: &t.values, interpolation: &t.interpolation,
+                }).collect(),
+            });
+            (id.as_str(), keys.as_slice(), binding)
+        })
+    }
+
     /// A finished .glb with the shape keys and ground speeds of this scene.
     pub fn finish_glb(&self, bytes: Vec<u8>) -> RezeResult<Vec<u8>> {
         if !self.has_glb_extras() {
             return Ok(bytes);
         }
-        let meshes = self.rig.morphs.iter().map(|(k, m)| (k.as_str(), m.as_slice()));
+        let meshes = self.shape_streams();
         let clips: Vec<MorphClip> = self
             .rig
             .clips
@@ -47,7 +204,7 @@ impl SceneData {
             .filter(|c| self.clips.contains_key(&c.clip))
             .cloned()
             .collect();
-        add_morphs_into(bytes, meshes, &clips).map_err(RezeError::invalid)
+        add_morphs_into_with_weights(bytes, meshes, &clips).map_err(RezeError::invalid)
     }
 }
 
@@ -106,7 +263,8 @@ impl RigExtras {
         before: Vec<(String, Arc<Vec<Morph>>, Option<Arc<MeshData>>)>,
         meshes: &BTreeMap<String, MeshEntry>,
         warnings: &mut Vec<String>,
-    ) {
+    ) -> BTreeSet<String> {
+        let mut detached = BTreeSet::new();
         for (id, keys, old) in before {
             let same = match (&old, meshes.get(&id).map(|m| &m.data)) {
                 (Some(a), Some(b)) => {
@@ -118,6 +276,9 @@ impl RigExtras {
                 self.morphs.remove(&id);
             }
             if !self.morphs.contains_key(&id) {
+                if let Some(binding) = self.imported_weights.remove(&id) {
+                    detached.extend(binding.tracks.iter().map(|t| t.clip.clone()));
+                }
                 let names: Vec<&str> = keys.iter().map(|k| k.name.as_str()).collect();
                 warnings.push(format!(
                     "mesh '{id}' has new points, so its shape keys were dropped: {}; make them again after the last change to the mesh",
@@ -125,6 +286,7 @@ impl RigExtras {
                 ));
             }
         }
+        detached
     }
 
     pub(crate) fn saved_tracks(
@@ -216,6 +378,23 @@ pub(crate) fn handle(
             }
             Ok(())
         }
+        RigCmd::ImportedMorphs { mesh_id, targets, binding } => {
+            store.state.check_imported_weights(mesh_id, binding, targets.len())?;
+            let mesh = store.state.meshes.get(mesh_id).ok_or_else(|| RezeError::not_found("missing morph mesh"))?;
+            let mut keys = Vec::with_capacity(targets.len());
+            for t in targets {
+                let key = Morph { name: t.name.clone(), positions: t.positions.clone(), normals: t.normals.clone() };
+                if let Some(why) = unfit(&key, mesh.data.positions.len()) {
+                    return Err(RezeError::invalid(format!("shape key '{}': {why}", key.name)));
+                }
+                keys.push(key);
+            }
+            store.state.rig.morphs.insert(mesh_id.clone(), Arc::new(keys));
+            store.state.rig.imported_weights.insert(mesh_id.clone(), Arc::new(binding.clone()));
+            store.state.dirty_meshes.insert(mesh_id.clone());
+            changed_meshes.push(mesh_id.clone());
+            Ok(())
+        }
         RigCmd::Morph { name, nodes, x, y, z } => {
             if name.trim().is_empty() {
                 return Err(RezeError::invalid("a shape key needs a name"));
@@ -227,11 +406,7 @@ pub(crate) fn handle(
             for id in ids {
                 let data = store.state.meshes[&id].data.clone();
                 let key = morph(name, &f, &data)?;
-                let list = Arc::make_mut(store.state.rig.morphs.entry(id.clone()).or_default());
-                match list.iter_mut().find(|m| m.name == *name) {
-                    Some(m) => *m = key,
-                    None => list.push(key),
-                }
+                store.state.rig.put_key(&id, key);
                 store.state.dirty_meshes.insert(id.clone());
                 changed_meshes.push(id);
             }
@@ -323,11 +498,7 @@ pub(crate) fn handle(
                     Some(key_name),
                 )
                 .map_err(RezeError::invalid)?;
-                let list = Arc::make_mut(store.state.rig.morphs.entry(id.clone()).or_default());
-                match list.iter_mut().find(|m| m.name == key_name) {
-                    Some(m) => *m = key,
-                    None => list.push(key),
-                }
+                store.state.rig.put_key(&id, key);
                 store.state.dirty_meshes.insert(id.clone());
                 changed_meshes.push(id);
             }
@@ -367,11 +538,7 @@ pub(crate) fn handle(
                     &deformed.indices,
                 )
                 .map_err(RezeError::invalid)?;
-                let list = Arc::make_mut(store.state.rig.morphs.entry(id.clone()).or_default());
-                match list.iter_mut().find(|m| m.name == *name) {
-                    Some(m) => *m = key,
-                    None => list.push(key),
-                }
+                store.state.rig.put_key(&id, key);
                 store.state.dirty_meshes.insert(id.clone());
                 changed_meshes.push(id);
             }
@@ -426,16 +593,15 @@ pub(crate) fn handle(
                         times.len()
                     )));
                 }
-                if !store.state.rig.morphs.values().any(|m| m.iter().any(|m| m.name == k.name)) {
-                    return Err(RezeError::not_found(format!("shape key '{}' not found", k.name)));
-                }
             }
+            let duration = store.state.clips[clip_id].duration_s;
+            let values = store.state.rig.clip_keys(clip_id, duration, times, keys)?;
             store.state.rig.clips.insert(
                 clip_id.clone(),
                 MorphClip {
                     clip: clip_id.clone(),
                     times: times.clone(),
-                    values: keys.iter().map(|k| (k.name.clone(), k.values.clone())).collect(),
+                    values,
                     speed: ground_speed.filter(|s| s.is_finite()),
                     end: end.filter(|e| fine(e)),
                     contacts: contacts.iter().filter_map(|c| serde_json::to_value(c).ok()).collect(),
@@ -801,7 +967,7 @@ impl SceneData {
             return Ok(bytes.len());
         }
         glb.write(base.path()).map_err(io)?;
-        let meshes = self.rig.morphs.iter().map(|(k, m)| (k.as_str(), m.as_slice()));
+        let meshes = self.shape_streams();
         let clips: Vec<MorphClip> = self
             .rig
             .clips
@@ -810,7 +976,7 @@ impl SceneData {
             .cloned()
             .collect();
         let mut file = std::fs::File::create(out.path()).map_err(io)?;
-        let size = add_morphs_stream(base.path(), &mut file, meshes, &clips, also)
+        let size = add_morphs_stream_with_weights(base.path(), &mut file, meshes, &clips, also)
             .map_err(RezeError::invalid)?;
         file.sync_all().map_err(io)?;
         drop(file);

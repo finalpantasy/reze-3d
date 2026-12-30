@@ -5,7 +5,7 @@ use crate::noise::{
     srgb_luminance, srgb_to_linear,
     tile_noise_xy, Fbm,
 };
-use reze_types::{TextureRecipe, TextureStats};
+use reze_types::{RezeResult, TextureRecipe, TextureStats};
 
 pub(crate) mod uv_image;
 
@@ -50,20 +50,27 @@ fn sanitize_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// Infallible previews keep a visible placeholder for a missing scan.
+/// Use the checked path for bakes, exports and shared tiles.
 pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
+    try_generate_raw_maps(size, recipe).unwrap_or_else(|_| crate::scan::missing(size))
+}
+
+pub fn try_generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RezeResult<RawMaps> {
     // Self-contained generators do not use the procedural scratch maps.
     if let Some(tile) = uv_image::source(recipe) {
-        return tile.preview(size);
+        return Ok(tile.preview(size));
     }
     match recipe {
-        TextureRecipe::Mat { name, .. } if name == "scan" => return crate::scan::maps(size, recipe),
-        TextureRecipe::Mat { .. } => return crate::finish::mat_maps(size, recipe),
+        TextureRecipe::Mat { name, .. } if name == "scan" => return crate::scan::maps_with(size, recipe, None),
+        TextureRecipe::Mat { .. } => return Ok(crate::finish::mat_maps(size, recipe)),
         TextureRecipe::CardAtlas { card_kind, tiles, base_color, seed } => {
-            return crate::cards::generate(size, *card_kind, *tiles, *base_color, *seed).1;
+            return Ok(crate::cards::generate(size, *card_kind, *tiles, *base_color, *seed).1);
         }
-        TextureRecipe::Finish { base, .. } => return generate_raw_maps(size, base),
+        TextureRecipe::Finish { base, .. } => return try_generate_raw_maps(size, base),
         TextureRecipe::Composite { base, decals, weathering } => {
-            return crate::composite::generate_composite_maps(size, base, decals, weathering.as_ref());
+            let base = try_generate_raw_maps(size, base)?;
+            return Ok(crate::composite::generate_composite_maps(size, base, decals, weathering.as_ref()));
         }
         _ => {}
     }
@@ -73,7 +80,7 @@ pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
         TextureRecipe::WovenFabric { .. } | TextureRecipe::MoldedRubber { .. }
         | TextureRecipe::TintedGlass { .. } | TextureRecipe::EmissiveLens { .. }
         | TextureRecipe::InteriorUpholstery { .. } | TextureRecipe::Surface { .. });
-    procedural(size, recipe, direct)
+    Ok(procedural(size, recipe, direct))
 }
 
 fn pack_row(colors: &[[f32; 3]], rgb: &mut [u8]) {

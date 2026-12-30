@@ -190,6 +190,7 @@ impl SceneData {
             skeletons,
             clips,
             shape_keys: self.rig.saved_keys(&self.meshes),
+            imported_weights: self.rig.imported_weights.iter().map(|(id, w)| (id.clone(), (**w).clone())).collect(),
             shape_tracks: self.rig.saved_tracks(&self.clips),
             attached: self.attached.clone(),
             params: self.params.clone(),
@@ -347,6 +348,10 @@ impl SceneData {
         data.params = snap.params;
         data.param_sources = snap.param_sources;
         let notes = data.restore_shapes(snap.shape_keys, snap.shape_tracks);
+        for (mesh, binding) in snap.imported_weights {
+            data.check_imported_weights(&mesh, &binding, data.rig.morphs.get(&mesh).map_or(0, |m| m.len()))?;
+            data.rig.imported_weights.insert(mesh, Arc::new(binding));
+        }
         Ok((data, notes))
     }
 
@@ -1877,8 +1882,32 @@ impl SceneStore {
     ) -> RezeResult<()> {
         let keyed = self.state.rig.keyed(&self.state.meshes);
         self.exec_op(req, changed_meshes, changed_nodes, warnings, extra_data)?;
-        self.state.rig.drop_stale(keyed, &self.state.meshes, warnings);
+        let detached = self.state.rig.drop_stale(keyed, &self.state.meshes, warnings);
+        self.remove_empty_clips(detached, warnings);
         Ok(())
+    }
+
+    /// Only clips that just lost a track are candidates. Keep placeholders,
+    /// channels on other nodes, and samplers on other primitives intact.
+    fn remove_empty_clips(&mut self, mut candidates: BTreeSet<String>, warnings: &mut Vec<String>) {
+        if candidates.is_empty() {
+            return;
+        }
+        for binding in self.state.rig.imported_weights.values() {
+            for track in &binding.tracks {
+                candidates.remove(&track.clip);
+            }
+        }
+        for id in candidates {
+            if self.state.clips.get(&id).is_some_and(|c| c.tracks.is_empty())
+                && self.state.rig.clips.get(&id).is_none_or(|c| c.values.is_empty())
+            {
+                self.state.clips.remove(&id);
+                self.state.clip_ids.remove_by_name(&id);
+                self.state.rig.clips.remove(&id);
+                warnings.push(format!("clip '{id}' had no tracks left and was removed"));
+            }
+        }
     }
 
     fn exec_op(
@@ -2444,7 +2473,12 @@ impl SceneStore {
                 // Tracks on deleted parts would make every later export fail, while skeleton joint tracks stay valid.
                 let nodes = &self.state.nodes;
                 let skeletons = &self.state.skeletons;
-                let mut emptied = Vec::new();
+                let mut detached = BTreeSet::new();
+                self.state.rig.imported_weights.retain(|_, binding| {
+                    if nodes.contains_key(&binding.node_id) { return true; }
+                    detached.extend(binding.tracks.iter().map(|t| t.clip.clone()));
+                    false
+                });
                 for (cid, clip) in self.state.clips.iter_mut() {
                     let before = clip.tracks.len();
                     clip.tracks.retain(|t| {
@@ -2463,16 +2497,10 @@ impl SceneStore {
                         warnings.push(format!(
                             "delete_node '{id}' removed {dropped} track(s) from clip '{cid}'"
                         ));
-                        if clip.tracks.is_empty() {
-                            emptied.push(cid.clone());
-                        }
+                        detached.insert(cid.clone());
                     }
                 }
-                for cid in emptied {
-                    self.state.clips.remove(&cid);
-                    self.state.clip_ids.remove_by_name(&cid);
-                    warnings.push(format!("clip '{cid}' had no tracks left and was removed"));
-                }
+                self.remove_empty_clips(detached, warnings);
                 Ok(())
             }
             Request::ReparentNode { id, parent } => {
@@ -2586,6 +2614,11 @@ impl SceneStore {
                 // A later clip with the same name must start without either.
                 self.state.rig.clips.remove(id);
                 self.state.clip_ids.remove_by_name(id);
+                for b in self.state.rig.imported_weights.values_mut() {
+                    if b.tracks.iter().any(|t| &t.clip == id) {
+                        Arc::make_mut(b).tracks.retain(|t| &t.clip != id);
+                    }
+                }
                 Ok(())
             }
             Request::ImportGlb { path, prefix } => {
@@ -3930,6 +3963,9 @@ fn validate_clip_spec(
         return Err(RezeError::invalid(
             "clip duration_s must be positive and finite",
         ));
+    }
+    if state.clips.get(id).is_some_and(|old| duration_s < old.duration_s) {
+        state.rig.check_duration(id, duration_s)?;
     }
     let mut seen: Vec<(String, ClipPath)> = Vec::new();
     for tr in tracks {

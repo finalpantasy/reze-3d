@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use reze_io::{Options, ScriptImportParts, Up};
+use reze_types::morph::{Binding, Delta, WeightTrack};
 use reze_types::{
     AlphaMode, ImportedImage, ImportedMaterial, ImportedSampler, ImportedTextureBinding,
     ImportedTextureRole, MaterialDef, MeshData,
@@ -55,6 +56,7 @@ pub struct RiggedAsset {
 }
 
 struct RigNode {
+    source: usize,
     name: String,
     parent: Option<usize>,
     translation: [f64; 3],
@@ -69,6 +71,9 @@ struct RigPrim {
     number: usize,
     /// In the space of the node, or with a skeleton where the binds of the joints have it.
     mesh: MeshData,
+    morphs: Vec<Delta>,
+    defaults: Vec<f32>,
+    node_weights: Option<Vec<f32>>,
     skin_joints: Vec<[u16; 4]>,
     skin_weights: Vec<[f32; 4]>,
 }
@@ -93,6 +98,7 @@ struct RigClip {
     name: String,
     duration_s: f64,
     tracks: Vec<RigTrack>,
+    weights: HashMap<usize, WeightTrack>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,6 +291,11 @@ fn peek_json(path: &Path) -> Option<Value> {
 fn has_rig_json(root: &Value) -> bool {
     let non_empty = |k: &str| root.get(k).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     non_empty("skins") || non_empty("animations")
+        || root["nodes"].as_array().into_iter().flatten().any(|n| n.get("weights").is_some())
+        || root["meshes"].as_array().into_iter().flatten().any(|m| {
+            m.get("weights").is_some()
+                || m["primitives"].as_array().into_iter().flatten().any(|p| p.get("targets").is_some())
+        })
 }
 
 fn format_mb(bytes: usize) -> f64 {
@@ -354,6 +365,12 @@ fn estimate_model_bytes(model: &reze_io::Model, keep_rig: bool, captured_image_b
             // `keep_rig` keeps both `RigPrim.mesh` and the static fallback copy.
             let one = if keep_rig { one.saturating_mul(2) } else { one };
             mesh_bytes = mesh_bytes.saturating_add(one.saturating_mul(count.max(1)));
+            // Additional glTF sets stay on the source model. Editable copies
+            // pack their active joints into the four slots charged above.
+            for set in &p.extra_skin {
+                mesh_bytes = mesh_bytes.saturating_add(set.joints.len().saturating_mul(8))
+                    .saturating_add(set.weights.len().saturating_mul(16));
+            }
         }
     }
     let node_bytes = model.nodes.len().saturating_mul(std::mem::size_of::<RigNode>() + 64);
@@ -475,10 +492,12 @@ pub fn import_with_budget(
 ) -> Result<Imported, String> {
     check_file_budget(path, max_bytes)?;
     // a rig keeps the file as it is, and `unit` and `up` place the whole of it at the end
-    let model = reze_io::load(path, if keep_rig { Options::default() } else { options })?;
-    let estimate = estimate_model_bytes(&model, keep_rig, 0);
+    let (mut model, shapes) = reze_io::load_with_morphs(path, if keep_rig { Options::default() } else { options }, max_bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let (base_bytes, biggest) = estimate_model_bytes(&model, keep_rig, 0);
+    let biggest = if shapes.decoded_bytes > base_bytes { "morph targets" } else { biggest };
+    let estimate = (base_bytes.saturating_add(shapes.decoded_bytes), biggest);
     let est_bytes = check_model_budget(estimate, "rigged import", path, max_bytes)?;
-    let mut model = model;
     select_rig_scene(&mut model)?;
     let looks = build_model_looks(&model, path, stem)?;
     let look = |prim: &reze_io::Prim| prim.material.and_then(|m| looks.get(m).cloned().flatten());
@@ -497,11 +516,14 @@ pub fn import_with_budget(
                     _ => DMat4::IDENTITY,
                 }
             });
-            for prim in &model.meshes[mi].prims {
+            for (pi, prim) in model.meshes[mi].prims.iter().enumerate() {
                 if prim.indices.is_empty() {
                     continue;
                 }
                 let mut mesh = prim_to_mesh_data(prim, &model.meshes[mi].name)?;
+                if let Some(m) = &shapes.meshes[mi] {
+                    apply_defaults(&mut mesh, &m.prims[pi], shapes.node_weights[ni].as_deref().unwrap_or(&m.weights))?;
+                }
                 transform_mesh_data(&mut mesh, wm)?;
                 let (lo, hi) = mesh.bounds();
                 out.push((json!({"op": "raw_mesh", "mesh": mesh}), look(prim), lo.map(f64::from), hi.map(f64::from), false, None));
@@ -537,6 +559,9 @@ pub fn import_with_budget(
         let held = rn.mesh.filter(|_| rn.skin.is_none()).and_then(|_| bones.holder(&model.nodes, ni));
         let skeleton = rn.mesh.and_then(|_| rn.skin.map(|si| bones.of_skin[si]).or(held.map(|h| h.0)));
         if (joint || attached_empty) && skeleton.is_none() {
+            if rn.mesh.is_some_and(|m| shapes.meshes[m].is_some()) {
+                return Err(format!("node '{}': cannot preserve morph targets on this skeleton joint", rn.name));
+            }
             continue;
         }
         // SceneStore parents must be scene nodes, not skeleton joints or bone-attached sockets.
@@ -559,27 +584,31 @@ pub fn import_with_budget(
         let mut prims = Vec::new();
         if let Some(mi) = rn.mesh {
             let gm = &model.meshes[mi];
-            for prim in &gm.prims {
+            for (pi, prim) in gm.prims.iter().enumerate() {
                 if prim.indices.is_empty() {
                     continue;
                 }
                 let mut mesh = prim_to_mesh_data(prim, &gm.name)?;
+                let (mut morphs, defaults) = shapes.meshes[mi].as_ref()
+                    .map(|m| (m.prims[pi].clone(), m.weights.clone())).unwrap_or_default();
+                let node_weights = shapes.node_weights[ni].clone();
                 let mut still = mesh.clone();
+                apply_defaults(&mut still, &morphs, node_weights.as_deref().unwrap_or(&defaults))?;
                 let (mut skin_joints, mut skin_weights) = (Vec::new(), Vec::new());
                 if let Some(si) = rn.skin {
                     (skin_joints, skin_weights) = validate_skin_streams(prim, mesh.positions.len(), model.skins[si].joints.len(), &gm.name)?;
-                    transform_mesh_data(&mut mesh, bones.drawn[bones.of_skin[si]])?;
-                    still = mesh.clone();
-                    transform_mesh_data(&mut still, units)?;
+                    let drawn = bones.drawn[bones.of_skin[si]];
+                    transform_with_morphs(&mut mesh, &mut morphs, drawn)?;
+                    transform_mesh_data(&mut still, units * drawn)?;
                 } else {
                     if let Some((_, pos, place)) = held {
-                        transform_mesh_data(&mut mesh, place)?;
+                        transform_with_morphs(&mut mesh, &mut morphs, place)?;
                         skin_joints = vec![[pos as u16, 0, 0, 0]; mesh.positions.len()];
                         skin_weights = vec![[1.0, 0.0, 0.0, 0.0]; mesh.positions.len()];
                     }
                     transform_mesh_data(&mut still, units * world[ni])?;
                 }
-                prims.push(RigPrim { number: solids.len(), mesh, skin_joints, skin_weights });
+                prims.push(RigPrim { number: solids.len(), mesh, morphs, defaults, node_weights, skin_joints, skin_weights });
                 solids.push((still, look(prim)));
             }
         }
@@ -587,6 +616,7 @@ pub fn import_with_budget(
             node_idx_map.insert(ni, nodes.len());
         }
         nodes.push(RigNode {
+            source: ni,
             name: if rn.name.trim().is_empty() { format!("node_{ni}") } else { rn.name.clone() },
             parent: if joint || attached_empty { None } else { parent_src.and_then(|p| node_idx_map.get(&p).copied()) },
             translation,
@@ -608,10 +638,21 @@ pub fn import_with_budget(
     let mut decoded_clip_bytes = est_bytes.min(max_bytes);
     for clip in &model.clips {
         let mut tracks = Vec::new();
+        let mut weights = HashMap::new();
         let mut seen = HashSet::new();
         let mut max_t = 0.0f64;
         for ch in &clip.channels {
-            if ch.path == "weights" || ch.times.is_empty() || ch.node >= model.nodes.len() {
+            if ch.path == "weights" {
+                // Keep all cubic tangents and preserve STEP exactly. The emitted node
+                // and the final clip name are known only after placement.
+                max_t = max_t.max(*ch.times.last().ok_or("empty weights sampler")? as f64);
+                weights.insert(ch.node, WeightTrack {
+                    clip: clip.name.clone(), interpolation: ch.interpolation.into(),
+                    times: ch.times.clone(), values: ch.values.clone(),
+                });
+                continue;
+            }
+            if ch.times.is_empty() || ch.node >= model.nodes.len() {
                 continue;
             }
             let mut targets: Vec<TrackTarget> = node_to_joints
@@ -650,8 +691,8 @@ pub fn import_with_budget(
             }
             tracks.push(RigTrack { targets, path: ch.path, interpolation, keyframes });
         }
-        if !tracks.is_empty() {
-            clips.push(RigClip { name: clip.name.clone(), duration_s: max_t.max(1e-3), tracks });
+        if !tracks.is_empty() || !weights.is_empty() {
+            clips.push(RigClip { name: clip.name.clone(), duration_s: max_t.max(1e-3), tracks, weights });
         }
     }
 
@@ -1116,8 +1157,33 @@ fn validate_skin_streams(
     if prim.joints.len() != vcount || prim.weights.len() != vcount {
         return Err(format!("skinned mesh '{mesh_name}' is missing JOINTS_0 or WEIGHTS_0"));
     }
+    let (mut joints, mut weights) = (prim.joints.clone(), prim.weights.clone());
     for vi in 0..vcount {
-        let (js, ws) = (prim.joints[vi], prim.weights[vi]);
+        if !prim.extra_skin.is_empty() {
+            let mut js = [0; 4];
+            let mut ws = [0.0; 4];
+            let mut used = 0;
+            for (ids, values) in prim.skin_sets() {
+                for (j, w) in ids[vi].into_iter().zip(values[vi]) {
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let k = if let Some(k) = js[..used].iter().position(|&id| id == j) {
+                        k
+                    } else if used < 4 {
+                        js[used] = j;
+                        used += 1;
+                        used - 1
+                    } else {
+                        return Err(format!("skinned mesh '{mesh_name}' vertex {vi} uses more than four joints. Use rig: false for a static copy"));
+                    };
+                    ws[k] += w;
+                }
+            }
+            joints[vi] = js;
+            weights[vi] = ws;
+        }
+        let (js, ws) = (joints[vi], weights[vi]);
         let mut sum = 0.0f32;
         for k in 0..4 {
             if !ws[k].is_finite() || ws[k] < 0.0 {
@@ -1134,7 +1200,47 @@ fn validate_skin_streams(
             return Err(format!("skinned mesh '{mesh_name}' vertex {vi} has zero total skin weight"));
         }
     }
-    Ok((prim.joints.clone(), prim.weights.clone()))
+    Ok((joints, weights))
+}
+
+/// The static proxy (including still() and explicit rig:false) uses the glTF
+/// rest weights. Animation time zero need not be the rest pose.
+fn apply_defaults(mesh: &mut MeshData, targets: &[Delta], weights: &[f32]) -> Result<(), String> {
+    if targets.is_empty() || weights.iter().all(|w| *w == 0.) { return Ok(()); }
+    for (target, &w) in targets.iter().zip(weights) {
+        for i in 0..mesh.positions.len() {
+            for k in 0..3 {
+                mesh.positions[i][k] += w * target.positions[i][k];
+                mesh.normals[i][k] += w * target.normals[i][k];
+            }
+        }
+    }
+    for n in &mut mesh.normals {
+        *n = glam::Vec3::from_array(*n).normalize_or_zero().to_array();
+    }
+    mesh.validate().map_err(|e| format!("invalid default morph pose: {}", e.message))
+}
+
+/// Raw imported vertices stay in source order. A delta is a vector, never a point.
+/// Match the normalization of each transformed base normal with the same divisor
+/// on its deltas so intermediate blends keep the correct direction.
+fn transform_with_morphs(mesh: &mut MeshData, shapes: &mut [Delta], m: DMat4) -> Result<(), String> {
+    if m != DMat4::IDENTITY && !shapes.is_empty() {
+        let normal = DMat3::from_mat4(m).inverse().transpose();
+        for target in shapes {
+            for p in &mut target.positions {
+                *p = m.transform_vector3(DVec3::from_array(p.map(f64::from))).as_vec3().to_array();
+            }
+            for (n, base) in target.normals.iter_mut().zip(&mesh.normals) {
+                let length = (normal * DVec3::from_array(base.map(f64::from))).length();
+                *n = (normal * DVec3::from_array(n.map(f64::from)) / length).as_vec3().to_array();
+            }
+            if !target.positions.iter().chain(&target.normals).flatten().all(|v| v.is_finite()) {
+                return Err(format!("invalid transformed morph target '{}'", target.name));
+            }
+        }
+    }
+    transform_mesh_data(mesh, m)
 }
 
 fn transform_mesh_data(mesh: &mut MeshData, m: DMat4) -> Result<(), String> {
@@ -1422,6 +1528,12 @@ pub fn emit_rigs<'a>(
         let has_children: HashSet<usize> = rig.nodes.iter().filter_map(|n| n.parent).collect();
         let mut node_ids: Vec<String> = Vec::with_capacity(rig.nodes.len());
         let mut binds = Vec::new();
+        let mut imported_keys = Vec::new();
+        let visible: HashSet<_> = rig.nodes.iter().filter(|n| n.prims.iter().any(|p| solids.contains_key(&p.number)))
+            .map(|n| n.source).collect();
+        let clips: Vec<_> = rig.clips.iter()
+            .filter(|c| !c.tracks.is_empty() || c.weights.keys().any(|i| visible.contains(i)))
+            .map(|c| (c, unique_name(&c.name, &mut used_clips))).collect();
         for (ni, node) in rig.nodes.iter().enumerate() {
             let base = if node.name.trim().is_empty() { "item" } else { node.name.trim() };
             let nid = free(taken, base);
@@ -1445,8 +1557,9 @@ pub fn emit_rigs<'a>(
                 let Some(piece) = solids.get(&prim.number) else { continue };
                 let mid = free(taken, &format!("{}_{}_{pi}", rig.stem, sanitize(&node.name)));
                 let mut mesh = prim.mesh.clone();
-                if node.skeleton.is_some() {
-                    transform_mesh_data(&mut mesh, world.all)?;
+                let mut morphs = std::borrow::Cow::Borrowed(prim.morphs.as_slice());
+                if node.skeleton.is_some() && world.all != DMat4::IDENTITY {
+                    transform_with_morphs(&mut mesh, morphs.to_mut(), world.all)?;
                 }
                 meshes.push(json!({"op": "create_mesh", "id": mid, "material_id": material(piece.material), "recipe": {"op": "raw_mesh", "mesh": mesh}, "closed": false}));
                 let holder = if meshes.len() == 1 {
@@ -1466,6 +1579,18 @@ pub fn emit_rigs<'a>(
                         "mode": {"mode": "explicit", "joints": prim.skin_joints, "weights": prim.skin_weights},
                     }));
                 }
+                if !morphs.is_empty() {
+                    let tracks = clips.iter().filter_map(|(clip, id)| {
+                        clip.weights.get(&node.source).map(|w| WeightTrack { clip: id.clone(), ..w.clone() })
+                    }).collect();
+                    let binding = Binding {
+                        node_id: holder.clone(), weights: prim.defaults.clone(),
+                        node_weights: prim.node_weights.clone(), tracks,
+                    };
+                    imported_keys.push(json!({"op": "rig", "cmd": {"imported_morphs": {
+                        "mesh_id": mid, "targets": morphs, "binding": binding,
+                    }}}));
+                }
                 made.push((holder, piece));
             }
             // a mesh is there before the node that shows it
@@ -1476,8 +1601,7 @@ pub fn emit_rigs<'a>(
         out.extend(binds);
 
         // 3. Animation clips.
-        for clip in &rig.clips {
-            let cid = unique_name(&clip.name, &mut used_clips);
+        for (clip, cid) in clips {
             let mut tracks = Vec::with_capacity(clip.tracks.len());
             for tr in &clip.tracks {
                 for target in &tr.targets {
@@ -1503,6 +1627,7 @@ pub fn emit_rigs<'a>(
             }
             out.push(json!({"op": "create_clip", "id": cid, "duration_s": clip.duration_s, "tracks": tracks}));
         }
+        out.extend(imported_keys);
     }
     Ok(made)
 }
@@ -1510,6 +1635,55 @@ pub fn emit_rigs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_skin_accessors_are_charged_per_set_before_decoding() {
+        let dir = std::env::temp_dir().join(format!("reze-skin-budget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panel.gltf");
+        // 384 vertices. All additional sets alias the same two accessors.
+        let mut bin = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+            .into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>().repeat(128);
+        bin.extend([0u8; 4].repeat(384));
+        bin.extend([255u8, 0, 0, 0].repeat(384));
+        std::fs::write(dir.join("panel.bin"), &bin).unwrap();
+        let mut attrs = json!({"POSITION":0, "JOINTS_0":1, "WEIGHTS_0":2});
+        for i in 1..12 {
+            attrs[format!("JOINTS_{i}")] = json!(1);
+            attrs[format!("WEIGHTS_{i}")] = json!(3);
+        }
+        let mut doc = json!({
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1]}],
+            "nodes":[{"mesh":0,"skin":0},{}], "skins":[{"joints":[1]}],
+            "meshes":[{"primitives":[{"attributes":attrs}]}],
+            "buffers":[{"uri":"panel.bin","byteLength":bin.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":4608},
+                {"buffer":0,"byteOffset":4608,"byteLength":1536},
+                {"buffer":0,"byteOffset":6144,"byteLength":1536}],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"type":"VEC3","count":384,"min":[0,0,0],"max":[1,1,0]},
+                {"bufferView":1,"componentType":5121,"type":"VEC4","count":384},
+                {"bufferView":2,"componentType":5121,"type":"VEC4","count":384,"normalized":true},
+                {"bufferView":1,"componentType":5121,"type":"VEC4","count":384,"normalized":true}]
+        });
+        let import = |limit| import_with_budget(&path, "panel", Options::default(), true, limit);
+        std::fs::write(&path, doc.to_string()).unwrap();
+        assert!(import(1 << 20).is_ok());
+        // One primitive's decoded sets cost 108 KiB. Two cost 216 KiB even
+        // though the shared source buffer is only 7.5 KiB. A broken payload
+        // must not be read when the budget is already exceeded.
+        let second = doc["meshes"][0]["primitives"][0].clone();
+        doc["meshes"][0]["primitives"].as_array_mut().unwrap().push(second);
+        for truncated in [false, true] {
+            if truncated {
+                doc["bufferViews"][1]["byteLength"] = json!(1);
+            }
+            std::fs::write(&path, doc.to_string()).unwrap();
+            let err = import(180 << 10).err().expect("decoded both primitives");
+            assert!(err.contains("skin") && err.contains("budget") && err.contains("before decoding"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn budget_refusal_is_plain_and_enforces_512mb_limit() {

@@ -290,12 +290,12 @@ pub fn generate_with_fits(def: &TextureDef, fits: Option<&scan::Fits>) -> RezeRe
         } else {
             match &def.recipe {
                 reze_types::TextureRecipe::Mat { name, .. } if mat_vehicle::steeper(plain(name)) > 1.0 => {
-                    finish::mat_maps_steep(def.size, &def.recipe, mat_vehicle::steeper(plain(name)))
+                    Ok(finish::mat_maps_steep(def.size, &def.recipe, mat_vehicle::steeper(plain(name))))
                 }
-                recipe => recipes::generate_raw_maps(def.size, recipe),
+                recipe => recipes::try_generate_raw_maps(def.size, recipe),
             }
         }
-    });
+    })?;
     let stats = raw.stats.clone();
     let [albedo_png, normal_png, orm_png] = on(Work::Encode, || {
         if scan::is_scan(&def.recipe) {

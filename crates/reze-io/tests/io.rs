@@ -695,3 +695,40 @@ show (box(120mm, 8mm, 80mm) |> move(y: 4mm)) - holes
     assert!((volume - expected).abs() < 0.01, "{volume} instead of {expected} mm³");
     fs::remove_dir_all(d).unwrap();
 }
+
+#[test]
+fn morph_reader_rejects_bad_shapes_before_expansion() {
+    let path = dir("bad_shapes").join("shape.gltf");
+    let source = json!({
+        "asset": {"version":"2.0"},
+        "nodes": [{"mesh":0}],
+        "meshes": [{"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]}],
+        "accessors":[
+            {"componentType":5126,"type":"VEC3","count":3},
+            {"componentType":5126,"type":"VEC3","count":3}
+        ]
+    });
+    let reject = |doc: &Value, message: &str| {
+        fs::write(&path, doc.to_string()).unwrap();
+        let err = reze_io::load_with_morphs(&path, Options::default(), 1024).unwrap_err();
+        assert!(err.contains(message), "{err}");
+    };
+    let mut doc = source.clone();
+    doc["nodes"][0]["extensions"] = json!({"EXT_mesh_gpu_instancing":{"attributes":{"TRANSLATION":0}}});
+    reject(&doc, "expand the instances");
+    let mut doc = source.clone();
+    doc["meshes"][0]["primitives"][0]["targets"][0] = json!({"TANGENT":1});
+    reject(&doc, "TANGENT");
+    let mut doc = source.clone();
+    doc["nodes"][0]["weights"] = json!([0.1,0.2]);
+    reject(&doc, "one value per target");
+    let mut doc = source.clone();
+    doc["accessors"][1]["count"] = json!(4);
+    reject(&doc, "3 deltas");
+    doc["accessors"][0]["count"] = json!(100000000);
+    doc["accessors"][1]["count"] = json!(100000000);
+    reject(&doc, "budget");
+    let mut doc = source;
+    doc["meshes"][0]["primitives"].as_array_mut().unwrap().push(json!({"attributes":{"POSITION":0}}));
+    reject(&doc, "inconsistent");
+}

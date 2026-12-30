@@ -133,9 +133,15 @@ pub fn write_glb(model: &Model, path: &Path) -> Result<(), String> {
             if !p.tangents.is_empty() {
                 attributes.insert("TANGENT".into(), json!(bin.accessor(&p.tangents, n, FLOAT, "VEC4", ARRAY)));
             }
-            if !p.joints.is_empty() && !p.weights.is_empty() {
-                attributes.insert("JOINTS_0".into(), json!(bin.accessor(&p.joints, n, 5123, "VEC4", ARRAY)));
-                attributes.insert("WEIGHTS_0".into(), json!(bin.accessor(&p.weights, n, FLOAT, "VEC4", ARRAY)));
+            if p.joints.is_empty() != p.weights.is_empty() || (!p.extra_skin.is_empty() && p.joints.is_empty()) {
+                return Err(format!("mesh '{}' is missing JOINTS_0 or WEIGHTS_0", mesh.name));
+            }
+            for (i, (joints, weights)) in p.skin_sets().enumerate() {
+                if joints.len() != n || weights.len() != n {
+                    return Err(format!("JOINTS_{i} and WEIGHTS_{i} must match the POSITION count"));
+                }
+                attributes.insert(format!("JOINTS_{i}"), json!(bin.accessor(joints, n, 5123, "VEC4", ARRAY)));
+                attributes.insert(format!("WEIGHTS_{i}"), json!(bin.accessor(weights, n, FLOAT, "VEC4", ARRAY)));
             }
             let idx = bin.accessor(&p.indices, p.indices.len(), 5125, "SCALAR", Some(34963));
             let mut prim = json!({"attributes": attributes, "indices": idx});

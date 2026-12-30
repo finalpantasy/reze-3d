@@ -1,8 +1,8 @@
 //! One picture of a material for all that is painted with it. Every coat of a look and every shape
 //! that wears it can read the same tile. Limit the raw pictures retained between bakes.
 
-use crate::recipes::{generate_raw_maps, RawMaps};
-use reze_types::TextureRecipe;
+use crate::recipes::{try_generate_raw_maps, RawMaps};
+use reze_types::{RezeResult, TextureRecipe};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -20,19 +20,25 @@ impl<T> Default for Slot<T> {
 
 impl<T> Slot<T> {
     fn idle(self: &Arc<Self>) -> bool {
-        Arc::strong_count(self) == 1 && self.ready.get().is_some_and(|m| Arc::strong_count(m) == 1)
+        // With no outstanding claim, an empty slot is a failed attempt.
+        Arc::strong_count(self) == 1 && self.ready.get().is_none_or(|m| Arc::strong_count(m) == 1)
     }
 
     fn get(&self, make: impl FnOnce() -> Arc<T>) -> Arc<T> {
-        if let Some(raw) = self.ready.get() { return raw.clone(); }
+        let Ok(raw) = self.try_get(|| Ok::<_, std::convert::Infallible>(make()));
+        raw
+    }
+
+    fn try_get<E>(&self, make: impl FnOnce() -> Result<Arc<T>, E>) -> Result<Arc<T>, E> {
+        if let Some(raw) = self.ready.get() { return Ok(raw.clone()); }
         // Only external callers can wait for a producer that uses Rayon.
         // Publish AFTER make returns, so a pool thread can never block in
         // OnceLock::set behind an initializer that needs that thread.
         let _guard = rayon::current_thread_index().is_none()
             .then(|| self.maker.lock().unwrap_or_else(|e| e.into_inner()));
-        if let Some(raw) = self.ready.get() { return raw.clone(); }
-        let raw = make();
-        self.ready.get_or_init(|| raw).clone()
+        if let Some(raw) = self.ready.get() { return Ok(raw.clone()); }
+        let raw = make()?;
+        Ok(self.ready.get_or_init(|| raw).clone())
     }
 }
 
@@ -220,15 +226,17 @@ pub(crate) fn prime_scan(size: u32, base: &TextureRecipe, fits: &crate::scan::Fi
     let Some(key) = key(size, base) else { return };
     let slot = tiles().as_mut().and_then(|t| t.request(key, size, LIMIT));
     if let Some(slot) = slot {
-        slot.get(|| Arc::new(crate::scan::maps_with(size, base, Some(fits)).into()));
+        // Priming is optional. Leave the slot empty if the tile failed,
+        // so the real bake can retry and report its own error.
+        let _ = slot.try_get(|| crate::scan::maps_with(size, base, Some(fits)).map(|raw| Arc::new(raw.into())));
     }
 }
 
-pub(crate) fn tile(size: u32, recipe: &TextureRecipe) -> Arc<Tile> {
-    let make = || Arc::new(generate_raw_maps(size, recipe).into());
+pub(crate) fn tile(size: u32, recipe: &TextureRecipe) -> RezeResult<Arc<Tile>> {
+    let make = || try_generate_raw_maps(size, recipe).map(|raw| Arc::new(raw.into()));
     let Some(key) = key(size, recipe) else { return make() };
     let slot = tiles().as_mut().and_then(|t| t.request(key, size, LIMIT));
-    slot.map_or_else(make, |slot| slot.get(make))
+    slot.map_or_else(make, |slot| slot.try_get(make))
 }
 
 pub(crate) fn pigment(size: u32, recipe: &TextureRecipe, generate: impl Fn() -> Vec<u8>) -> Arc<Vec<u8>> {
@@ -244,6 +252,7 @@ pub(crate) fn pigment(size: u32, recipe: &TextureRecipe, generate: impl Fn() -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipes::generate_raw_maps;
 
     #[test]
     fn budget_counts_pending_and_pinned_maps_and_replaces_the_oldest_idle_tile() {
@@ -270,6 +279,19 @@ mod tests {
         drop(t.request([3; 32], 64, limit).unwrap());
         assert_eq!(t.bytes, limit);
         assert_eq!(t.made.iter().map(|e| e.key[0]).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn failed_tile_retries_and_releases_reserved_space() {
+        let mut t = Tiles::default();
+        let limit = 64 * 64 * 9;
+        let slot = t.request([1; 32], 64, limit).unwrap();
+        assert!(slot.try_get(|| Err("incomplete file")).is_err());
+        assert!(slot.try_get(|| Err("second attempt")).is_err());
+        assert!(t.request([2; 32], 64, limit).is_none());
+        drop(slot);
+        assert!(t.request([2; 32], 64, limit).is_some());
+        assert_eq!(t.bytes, limit);
     }
 
     #[test]
@@ -334,7 +356,7 @@ mod tests {
         };
         let alone = generate_raw_maps(64, &look(0.5));
         let shared = Shared::new();
-        let (a, b) = (tile(64, &look(0.5)), tile(64, &look(0.5)));
+        let (a, b) = (tile(64, &look(0.5)).unwrap(), tile(64, &look(0.5)).unwrap());
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(a.albedo_rgb, alone.albedo_rgb);
         let Surface::Coating { normal, ao, metal, rough } = &a.surface else { panic!("expected paint") };
@@ -347,8 +369,8 @@ mod tests {
             assert_eq!([*ao, r, *metal], alone.orm_rgb[3*i..3*i + 3]);
         }
         // another color or size is another tile
-        assert!(tile(64, &look(0.6)).albedo_rgb != a.albedo_rgb);
-        assert_eq!(tile(128, &look(0.5)).albedo_rgb.len(), 4 * a.albedo_rgb.len());
+        assert!(tile(64, &look(0.6)).unwrap().albedo_rgb != a.albedo_rgb);
+        assert_eq!(tile(128, &look(0.5)).unwrap().albedo_rgb.len(), 4 * a.albedo_rgb.len());
         drop(shared);
     }
 }

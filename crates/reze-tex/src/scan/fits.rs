@@ -149,16 +149,18 @@ impl Tile<'_> {
         Some(self.source::<N>(path)?.packed(self.size, self.ru, self.rv, pack))
     }
 
-    pub fn tinted(&self, path: Option<&Path>, tint: [f32; 3]) -> Vec<u8> {
+    pub fn tinted(&self, path: Option<&Path>, tint: [f32; 3]) -> Option<Vec<u8>> {
         let paint = |pixels: &[[f32; 3]]| {
             super::tinted(pixels, tint, |c| c.map(super::to_u8)).into_flattened()
         };
-        let pixels = match path.and_then(|p| self.source::<3>(p)) {
-            Some(Source::Fitted(v)) => return paint(v.as_chunks::<3>().0),
-            Some(Source::Original(p)) => p.fit(self.size, self.ru, self.rv),
+        let pixels = match path {
+            Some(path) => match self.source::<3>(path)? {
+                Source::Fitted(v) => return Some(paint(v.as_chunks::<3>().0)),
+                Source::Original(p) => p.fit(self.size, self.ru, self.rv),
+            },
             None => vec![[0.5; 3]; self.size * self.size],
         };
-        paint(&pixels)
+        Some(paint(&pixels))
     }
 }
 
@@ -186,9 +188,9 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(fits.saved.lock().unwrap().bytes, 64 * 64 * 3 * size_of::<f32>());
-        let grey = tile.tinted(None, a);
+        let grey = tile.tinted(None, a).unwrap();
         assert_eq!(grey.len(), 64 * 64 * 3);
-        assert_eq!(tile.tinted(Some(&path), a), grey);
+        assert!(tile.tinted(Some(&path), a).is_none());
         assert!(grey.chunks_exact(3).all(|p| p == [77, 51, 179]));
     }
 

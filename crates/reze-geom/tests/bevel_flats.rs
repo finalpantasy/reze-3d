@@ -290,3 +290,77 @@ fn a_bevel_that_fitted_before_is_the_same() {
     let out = bevel(&m, 0.01, 2);
     assert_eq!(out.indices.len(), 12 + 12 * 4 + 8 * 6);
 }
+
+fn plate_with_thin_triangle() -> MeshData {
+    let mut base = reze_geom::primitives::make_box(0.16, 0.1, 0.04, [1; 3]).unwrap();
+    // Insert an interior point eight microns from the front edge of the
+    // top face. Rotation and storage at 128 m can tip the narrow triangle
+    // by more than 30 degrees, although its three normals still agree.
+    let face = base
+        .indices
+        .iter()
+        .position(|t| {
+            let points = t.map(|i| base.positions[i as usize]);
+            points.iter().all(|p| p[1] > 0.) && points.iter().filter(|p| p[2] > 0.).count() == 2
+        })
+        .unwrap();
+    let [a, c, e] = base.indices[face];
+    let tip = base.positions.len() as u32;
+    base.positions.push([0., 0.05, 0.019992]);
+    base.normals.push([0., 1., 0.]);
+    base.uvs.push([0.5, 0.0002]);
+    base.indices[face] = [a, c, tip];
+    base.indices.extend([[c, e, tip], [e, a, tip]]);
+    base.mat_slots.resize(base.indices.len(), 0);
+    closed(&base);
+
+    base
+}
+
+#[test]
+fn a_thin_triangle_does_not_cut_a_crease_into_a_rotated_plate() {
+    use glam::{DQuat, DVec3};
+    use reze_geom::ops::transform_raw;
+    let base = plate_with_thin_triangle();
+    let (w, h, d, b) = (0.16, 0.1, 0.04, 0.0015);
+    for (degrees, offset) in [(0_f64, 0.), (45., 0.), (0., 128.), (45., 128.)] {
+        let turn = DQuat::from_axis_angle(DVec3::new(1., 2., 3.).normalize(), degrees.to_radians());
+        let at = DVec3::splat(offset);
+        let m = transform_raw(&base, at, turn, DVec3::ONE);
+        closed(&m);
+        for steps in [1, 3] {
+            let out = bevel(&m, b, steps);
+            let top = out
+                .indices
+                .iter()
+                .map(|t| {
+                    let p = t.map(|i| {
+                        turn.inverse()
+                            * (DVec3::from_array(out.positions[i as usize].map(f64::from)) - at)
+                    });
+                    if p.iter().any(|q| (q.y - 0.5 * h).abs() > 3e-5) {
+                        return 0.;
+                    }
+                    let twice = (p[1] - p[0]).cross(p[2] - p[0]).y;
+                    assert!(twice > 0.);
+                    0.5 * twice
+                })
+                .sum();
+            close(top, (w - 2. * b) * (d - 2. * b), 0.002);
+        }
+    }
+}
+
+#[test]
+fn a_real_crease_stays_even_with_a_flat_shading_normal() {
+    let mut plate = plate_with_thin_triangle();
+    // The same point now rises eight microns. A flat shading normal is
+    // inconsistent with the stored positions, so geometry takes precedence.
+    plate.positions.last_mut().unwrap()[1] += 8e-6;
+    let with_normals = bevel(&plate, 5e-7, 1);
+    plate.normals.clear();
+    let geometric = bevel(&plate, 5e-7, 1);
+    assert!(geometric.indices.len() > 44);
+    assert_eq!(with_normals.positions, geometric.positions);
+    assert_eq!(with_normals.indices, geometric.indices);
+}

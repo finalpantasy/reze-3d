@@ -1,8 +1,8 @@
 use rayon::prelude::*;
 use crate::glyphs::eval_text_sdf;
 use crate::noise::{ensure_metal_srgb_luminance, srgb_luminance, tile_aniso_fbm, tile_fbm};
-use crate::recipes::{compute_stats, generate_raw_maps, RawMaps};
-use reze_types::{DecalSpec, TextureRecipe, WeatheringSpec};
+use crate::recipes::{compute_stats, RawMaps};
+use reze_types::{DecalSpec, WeatheringSpec};
 
 #[inline]
 fn to_u8(v: f32) -> u8 {
@@ -791,11 +791,10 @@ pub(crate) fn apply_2d_weathering(surf: &mut CompositeSurface, w: &WeatheringSpe
 
 pub(crate) fn generate_composite_maps(
     size: u32,
-    base: &TextureRecipe,
+    base_raw: RawMaps,
     decals: &[DecalSpec],
     weathering: Option<&WeatheringSpec>,
 ) -> RawMaps {
-    let base_raw = generate_raw_maps(size, base);
     // A decal rejected by apply_decals must not reprocess the untouched
     // base: the floating-point round trip also calibrates its AO/roughness.
     // Only skip the entire pass when no effect can be applied. Keep every
@@ -825,6 +824,8 @@ pub(crate) fn generate_composite_maps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::recipes::generate_raw_maps;
+    use reze_types::TextureRecipe;
 
     fn paint() -> TextureRecipe {
         serde_json::from_value(serde_json::json!({
@@ -855,12 +856,12 @@ mod tests {
     fn fully_skipped_decal_recipes_preserve_base_material() {
         let base=paint();
         let decals=skipped_decals();
-        let expected=generate_composite_maps(256, &base, &[], None);
+        let expected=generate_composite_maps(256, generate_raw_maps(256, &base), &[], None);
         // Check both independent skipped shapes and the all-skipped list.
         let changes: Vec<_> = decals.iter().map(|d| {
-            raw_changes(&expected, &generate_composite_maps(256, &base, std::slice::from_ref(d), None))
+            raw_changes(&expected, &generate_composite_maps(256, generate_raw_maps(256, &base), std::slice::from_ref(d), None))
         }).collect();
-        let all = raw_changes(&expected,&generate_composite_maps(256, &base, &decals, None));
+        let all = raw_changes(&expected,&generate_composite_maps(256, generate_raw_maps(256, &base), &decals, None));
         eprintln!("skipped decals: each {changes:?}, combined {all:?} changed pixels (albedo, normal, orm)");
         assert!(changes.iter().all(|x| *x == [0;3]), "a skipped decal changed source maps: {changes:?}");
         assert_eq!(all,[0;3]);
@@ -878,7 +879,7 @@ mod tests {
         let mut legacy=CompositeSurface::from_raw_maps(128,&base_maps);
         apply_decals(&mut legacy,&decals,1);
         let expected=legacy.into_raw_maps(1,0.80);
-        let actual=generate_composite_maps(128,&base,&decals,None);
+        let actual=generate_composite_maps(128, generate_raw_maps(128, &base),&decals,None);
         assert_eq!(raw_changes(&expected,&actual),[0;3]);
         assert!(raw_changes(&base_maps,&actual).iter().any(|&n|n>0));
 
@@ -888,7 +889,7 @@ mod tests {
         apply_2d_weathering(&mut legacy,&weather);
         apply_decals(&mut legacy,&skipped,weather.seed);
         let expected=legacy.into_raw_maps(weather.seed,0.80);
-        let actual=generate_composite_maps(128,&base,&skipped,Some(&weather));
+        let actual=generate_composite_maps(128, generate_raw_maps(128, &base),&skipped,Some(&weather));
         assert_eq!(raw_changes(&expected,&actual),[0;3]);
 
         // Non-finite rectangles use a valid default, absent regions also default.
@@ -905,7 +906,7 @@ mod tests {
             let mut legacy=CompositeSurface::from_raw_maps(128,&base_maps);
             apply_decals(&mut legacy,std::slice::from_ref(d),1);
             let expected=legacy.into_raw_maps(1,0.80);
-            let actual=generate_composite_maps(128,&base,std::slice::from_ref(d),None);
+            let actual=generate_composite_maps(128, generate_raw_maps(128, &base),std::slice::from_ref(d),None);
             assert_eq!(raw_changes(&expected,&actual),[0;3]);
             assert!(raw_changes(&base_maps,&actual).iter().any(|&n|n>0));
         }

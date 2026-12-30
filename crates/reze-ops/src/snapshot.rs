@@ -35,12 +35,7 @@ pub enum ParamBindingSource {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ShapeKey {
-    pub name: String,
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
-}
+pub use reze_types::morph::Delta as ShapeKey;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShapeTrack {
@@ -82,6 +77,8 @@ pub struct SceneSnapshot {
     pub clips: Vec<ClipDef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shape_keys: BTreeMap<String, Vec<ShapeKey>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub imported_weights: BTreeMap<String, reze_types::morph::Binding>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shape_tracks: BTreeMap<String, ShapeTrack>,
     #[serde(default)]
