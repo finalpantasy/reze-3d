@@ -39,3 +39,55 @@ fn doc(g:&[u8])->Value {let n=u32::from_le_bytes(g[12..16].try_into().unwrap())a
     let j=doc(&go(&mesh,true).unwrap());for m in j["meshes"].as_array().unwrap(){assert!(m["primitives"][0]["attributes"].get("TANGENT").is_none());}
     mesh.uvs1.clear();let e=go(&mesh,false).unwrap_err();assert!(e.message.contains("TEXCOORD_1")&&e.message.contains("typed")&&e.message.contains("shared"),"{e}");
 }
+
+#[test]
+fn file_normal_uses_the_named_uv_basis_and_checks_for_missing_layers() {
+    use reze_io::{texture_id, write_glb, Image, Material, Model, TextureSettings};
+    let path = std::env::temp_dir().join(format!("reze_file_uv_{}.glb", std::process::id()));
+    let source = Model {
+        images: vec![Image {
+            name: "Normal".into(),
+            mime: "image/png",
+            data: reze_ktx::encode_rgba_to_png(&[127,127,255,255],1,1).unwrap(),
+        }],
+        materials: vec![Material {
+            normal_texture: Some(0),
+            texture_settings: Box::new([TextureSettings {
+                role: ImportedTextureRole::Normal,
+                tex_coord: 1,
+                sampler: None,
+                transform: None,
+            }]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    write_glb(&source, &path).unwrap();
+    let paint = MaterialDef {
+        id: "file".into(),
+        texture_id: Some(texture_id(&path, 0, Default::default())),
+        ..Default::default()
+    };
+    let object = node("named", 1, Some("file"));
+    let export = |data: &MeshData| {
+        let scene = ExportSceneView {
+            materials: vec![(MatId(1), &paint)],
+            meshes: vec![ExportMeshEntry { id: "shared", handle: MeshId(1), material_id: None, data }],
+            nodes: vec![&object],
+            ..Default::default()
+        };
+        export_glb_bytes(&scene, true)
+    };
+    let mut mesh = triangle();
+    let d = doc(&export(&mesh).unwrap());
+    let info = &d["materials"][0]["normalTexture"];
+    assert_eq!(info["texCoord"], 1);
+    assert!(info.get("extensions").is_none());
+    let attrs = &d["meshes"][0]["primitives"][0]["attributes"];
+    assert!(attrs.get("TEXCOORD_1").is_some());
+    assert!(attrs.get("TANGENT").is_none());
+    mesh.uvs1.clear();
+    let err = export(&mesh).unwrap_err();
+    std::fs::remove_file(path).unwrap();
+    assert!(err.message.contains("TEXCOORD_1") && err.message.contains("file") && err.message.contains("shared"), "{err}");
+}

@@ -42,7 +42,7 @@ pub(super) fn count(side: usize) -> u32 { (side * side).div_ceil(grain(side)) as
 
 impl Output {
     pub fn new(mesh: &MeshData, side: usize, worn: bool) -> Self {
-        // A power of two in 64..=4096. Every strip contains whole rows
+        // A power of two in 64..=8192. Every strip contains whole rows
         // and has the same stable number as its paint cache page.
         let pixels = side * side;
         let grain = grain(side);

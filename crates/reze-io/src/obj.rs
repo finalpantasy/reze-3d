@@ -201,6 +201,15 @@ pub fn load(path: &Path, options: Options) -> Result<Model, String> {
     }
     if !colors.is_empty() {
         colors.resize(v.len(), [1.0; 4]);
+        // OBJ has no standard vertex color space. Only decode the marked
+        // sRGB extension. Unmarked files retain their prior interpretation.
+        if file.starts_with(super::obj_out::HEADER.as_bytes()) {
+            colors.par_iter_mut().for_each(|rgba| {
+                for x in &mut rgba[..3] {
+                    *x = if *x <= 0.04045 { *x / 12.92 } else { ((*x + 0.055) / 1.055).powf(2.4) };
+                }
+            });
+        }
     }
     let limits = [v.len() as i64, vt.len() as i64, vn.len() as i64];
     if corners.par_iter().any(|c| c[0] == 0 || (0..3).any(|k| c[k] < 0 || c[k] > limits[k])) {

@@ -2,9 +2,9 @@
 
 use super::*;
 
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 15] = [
     "along", "bend_along", "ring", "grid", "scatter", "decimate", "remesh", "smooth", "displace",
-    "lattice", "shrinkwrap", "wrap_on", "slice", "wireframe",
+    "lattice", "shrinkwrap", "wrap_on", "slice", "wireframe", "tile_uv",
 ];
 
 fn usage(name: &str) -> &'static str {
@@ -22,6 +22,7 @@ fn usage(name: &str) -> &'static str {
         "shrinkwrap" => "shrinkwrap(target, offset)",
         "wrap_on" => "wrap_on(body, \"+z\" \"-z\" \"+x\" \"-x\" \"+y\" \"-y\" or \"around\")",
         "slice" => "slice(\"+y\", height) or slice(px,py,pz, nx,ny,nz)",
+        "tile_uv" => "tile_uv(u, v) or tile_uv(u, v, offset_u, offset_v)",
         _ => "wireframe(thickness)",
     }
 }
@@ -182,6 +183,17 @@ fn step(name: &str, v: &[Val]) -> Res<Val> {
     };
     let anywhere = Some(Bounds::EVERYWHERE);
     match name {
+        "tile_uv" => {
+            if !matches!(v.len(), 2 | 4) {
+                return Err(format!("Use {}", usage(name)));
+            }
+            let count = [whole(name, v, 0)?, whole(name, v, 1)?];
+            if count.contains(&0) {
+                return Err("tile_uv needs a positive whole count for each direction".into());
+            }
+            let offset = [or(2, PLAIN, 0.0)?, or(3, PLAIN, 0.0)?];
+            each(s, None, json!({"kind": "tile_uv", "count": count, "offset": offset}))
+        }
         "ring" => {
             most(2)?;
             let (n, r) = (whole(name, v, 0)?, number(name, v, 1, LENGTH)?);

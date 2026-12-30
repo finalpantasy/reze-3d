@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::picture::base64;
 use crate::session::Server;
-use crate::{library, measure};
+use crate::{library, measure, Reply};
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"name": name, "description": description,
@@ -22,7 +22,7 @@ fn build_list() -> Vec<Value> {
         tool("make", "Build an .rz script into a .glb. Returns size, triangles, warnings, problems, a picture. With no script/file, rebuilds the current one.",
             json!({"script": text(".rz source"), "file": text("path of an .rz file"), "set": set,
                 "replace_set": {"type": "boolean", "description": "forget earlier set values first"},
-                "out": text(".glb path to write"), "small": text("also write a packed copy here, about 5 times smaller, to hand over; .stl or .3mf is for a 3D printer"), "textures": text("1k, 2k or 4k for the finished file; edits after it are drafts again"), "save": text("write the script here and keep it current; `reze view FILE` follows it"),
+                "out": text(".glb path to write"), "small": text("also write a packed copy (~5x smaller) or print file (.stl, .3mf)"), "textures": text("512, 1k, 2k, 4k or 8k for this build only (8k uses ~1 GiB per set)"), "save": text("write the script here and keep it current; `reze view FILE` follows it"),
                 "picture": {"type": "boolean"}, "preview": preview}), &[]),
         tool("edit", "Replace one named let/fn/part (or 'show', 'touch:2' for the second) and rebuild only what changed. edits: several at once, all or nothing. undo: go back that many builds.",
             json!({"name": text("the statement's name"), "code": text("new statement, or just what follows '='; empty removes it"),
@@ -62,8 +62,8 @@ fn build_list() -> Vec<Value> {
         tool("ship", "Game files of the current model: detail levels, collision, packed textures, and which rules fail.",
             json!({"for": text("engine-a, engine-b, a profile's name or a .toml path"), "kind": text("prop, vehicle, building, creature or plant"),
                 "name": text("file name"), "out": text("folder")}), &["for"]),
-        tool("guide", "The .rz language. Without a topic, the main page.",
-            json!({"topic": text("modifiers, motion, creatures, placing, physics, materials, parts, or words")}), &[]),
+        tool("guide", ".rz guide. Try quick paint for a script, wear() for arguments.",
+            json!({"topic": text("materials, motion, placing, parts, physics, modifiers, words")}), &[]),
         tool("examples", "Working scripts, found by words.",
             json!({"find": text("e.g. table, wheel, pipe; empty lists all")}), &[]),
         tool("excerpt", "Read current script lines. start is 1-based, limit 1-100, find matches literal text. A long line is cut: go on with the start and column it returns.",
@@ -158,17 +158,72 @@ fn requested_preview(args: &mut Value) -> Result<Option<Value>, String> {
     Ok(Some(view))
 }
 
+/// A small vocabulary for clients that already write .rz. The model tool
+/// dispatches to the regular operations, including their guards and history.
+pub(super) fn author_schema() -> &'static Value {
+    static AUTHOR: OnceLock<Value> = OnceLock::new();
+    AUTHOR.get_or_init(|| json!({
+        "name":"model",
+        "inputSchema":{"type":"object","properties":{
+            "script":{"type":"string"}, "set":{"type":"object"}, "out":{"type":"string"},
+            "size":{"type":"string"}, "check":{"type":"boolean"}
+        }}
+    }))
+}
+
+fn author_request(args: &Value) -> Result<(&'static str, Value), String> {
+    let fields = args.as_object().filter(|m| !m.is_empty() && m.values().all(|v| !v.is_null()))
+        .ok_or("model needs script, set, out, size or check:true; omit unused fields")?;
+    let mut args = crate::args::fitted(author_schema(), args)?;
+    if let Some(name) = args["size"].as_str() {
+        if fields.len() != 1 { return Err("send size by itself".into()); }
+        return Ok(("measure", if name.is_empty() { json!({}) } else { json!({"part":name}) }));
+    }
+    if let Some(check) = args["check"].as_bool() {
+        if fields.len() != 1 || !check { return Err("send check:true by itself".into()); }
+        return Ok(("check", json!({})));
+    }
+    // A CSS hex color in JSON is already a string. Turn it into an .rz
+    // string literal before the parser sees the leading comment character.
+    // Leave quoted expressions, numbers and units exactly as written.
+    if let Some(settings) = args.get_mut("set").and_then(Value::as_object_mut) {
+        for value in settings.values_mut() {
+            let hex = value.as_str().and_then(|s| s.strip_prefix('#'));
+            if hex.is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())) {
+                *value = Value::String(value.to_string());
+            }
+        }
+    }
+    Ok(("make", args))
+}
+
 impl Server {
-    /// None when there is no tool of that name. Failures are answers with `isError`.
+    #[cfg(test)]
     pub(crate) fn call(&mut self, name: &str, args: &Value) -> Option<Value> {
+        self.call_with(name, args, Reply::Full)
+    }
+
+    /// None when there is no tool of that name. Failures are answers with `isError`.
+    pub(crate) fn call_with(&mut self, name: &str, args: &Value, reply: Reply) -> Option<Value> {
+        let request;
+        let (name, args) = if reply == Reply::Author {
+            if name != "model" { return None; }
+            request = match author_request(args) {
+                Ok(request) => request,
+                Err(e) => return Some(json!({"content":[{"type":"text","text":e}],"isError":true})),
+            };
+            (request.0, &request.1)
+        } else {
+            (name, args)
+        };
         let mut structured = None;
         let protected = if name == "ship" { self.ship_paths() } else { Vec::new() };
         let ship = |s: &mut Server, a: &Value| s.ship(a, &protected);
         let single: &dyn Fn(&mut Server, &Value) -> Result<Answer, String> = match name {
-            "make" => &Server::make,
-            "edit" => &Server::edit,
+            "make" => &|s, a| s.make_with(a, reply),
+            "edit" => &|s, a| s.edit_with(a, reply),
             "look" => &|s, a| { s.warm()?; s.look(a) },
-            "measure" => &|s, a| if a["picture"].is_null() { s.warm()?; measure::measure_built(s.scene()?, a, s.built_shapes()).map(Answer::from) } else { s.measure_picture(a) },
+            "measure" => &|s, a| if a["picture"].is_null() { s.warm()?; measure::measure_with(s.scene()?, a, s.built_shapes(), reply).map(Answer::from) } else { s.measure_picture(a) },
             "check" => &Server::paged_check,
             "excerpt" => &Server::excerpt,
             "vary" => &Server::vary,

@@ -397,6 +397,7 @@ mod tests {
             ask: Default::default(),
             imports: Default::default(),
             assets: Default::default(),
+            placed: Default::default(),
             looks: Vec::new(),
             depth: 0,
             line: 0,

@@ -582,3 +582,30 @@ show box(30cm, 18cm, 2cm) - holes |> arch() |> max_edge(1cm) |> remesh(3mm)";
     // the area of the sides makes about 30 000 even triangles
     assert!((28_000..34_000).contains(&m.indices.len()), "{}", m.indices.len());
 }
+
+#[test]
+fn tiling_a_lathe_changes_only_uv0_and_keeps_whole_wraps() {
+    let src = "show lathe(64, 112mm,0mm, 120mm,0mm, 120mm,54mm, 112mm,54mm, 112mm,0mm)";
+    let before = one(src);
+    for (args, shift) in [("6,1", [0., 0.]), ("6,1,-0.25,0.375", [-0.25, 0.375])] {
+        let after = one(&format!("{src} |> tile_uv({args})"));
+        let mut expected = before.clone();
+        for uv in &mut expected.uvs {
+            uv[0] = uv[0] * 6. + shift[0];
+            uv[1] += shift[1];
+        }
+        assert_eq!(after, expected);
+        let coords = &after.uvs;
+        assert!(coords.iter().any(|uv| uv[0] == shift[0]));
+        assert!(coords.iter().any(|uv| uv[0] == 6. + shift[0]));
+    }
+}
+
+#[test]
+fn tile_counts_cannot_open_seams_or_collapse_an_axis() {
+    for args in ["", "1", "1,0", "-1,2", "1,1.5", "1m,2", "1,2,0.1", "1,2,0,1mm"] {
+        let src = format!("show box(1m,1m,1m) |> tile_uv({args})");
+        let err = reze_script::compile(&src, &[]).unwrap_err();
+        assert!(err.contains("tile_uv"), "{src}: {err}");
+    }
+}

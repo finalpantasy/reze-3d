@@ -43,6 +43,42 @@ fn check_move(density: f64) {
 }
 
 #[test]
+fn an_edit_can_reuse_a_plain_chart_larger_than_one_raw_record() {
+    let pages = Arc::new(Pages::default());
+    let scene = || {
+        let (mut model, mut plan) = pair(false, 5, 1301.);
+        // Force a single large sheet. Two smaller sheets would clip both
+        // charts below the raw record limit and never exercise the table.
+        let atlas = plan.atlas.as_mut().unwrap();
+        atlas.size = 2048;
+        atlas.count = 1;
+        // One large chart with a diagonal edge and one small neighbor.
+        for p in &mut model.meshes[1].data.positions {
+            p[0] *= 0.1;
+            p[1] *= 0.1;
+        }
+        (model, plan)
+    };
+    let (mut original, mut plan) = scene();
+    let store = pages.clone();
+    plan.patch_cache = Some(Box::new(move || Some(store.clone())));
+    let cold = finish(&mut original, &plan).unwrap();
+    assert_eq!(cold["sheet_size"], 2048);
+    assert_eq!(cold["painted_patches"]["eligible"], 2);
+    assert_eq!(pages.counts().1, 2);
+    // 1301 texel intervals, the far endpoint and five pixels of padding.
+    let cells = 1307usize.pow(2);
+    let largest = pages.inner.lock().unwrap().records.values().map(Vec::len).max();
+    assert_eq!(largest, Some(cells.div_ceil(2) + 1 + 8 * 9 + 32));
+
+    let (mut changed, plan) = scene();
+    changed.materials[1].1.base_color[0] = 1.;
+    let (edited, hits, total) = cached(changed, plan, pages);
+    assert_eq!((hits, total), (1, 2));
+    assert_ne!(edited.textures, original.textures);
+}
+
+#[test]
 fn projection_color_bytes_uvs_and_high_geometry_are_part_of_the_key() {
     let pages = Arc::new(Pages::default());
     let (original, hits, total) = cached(striped_model(), plan(), pages.clone());

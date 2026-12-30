@@ -17,6 +17,7 @@ pub struct Sheet {
     pub file: String,
     pub views: Option<String>,
     pub zoom: Option<String>,
+    pub card: Option<String>,
 }
 
 impl Sheet {
@@ -26,6 +27,9 @@ impl Sheet {
         let mut args: Vec<String> = [model, "-o", &self.file, "--sheet", "--size", "640x480", "--views", views].map(String::from).into();
         if let Some(part) = &self.zoom {
             args.extend(["--zoom".into(), part.clone()]);
+        }
+        if let Some(card) = &self.card {
+            args.extend(["--card".into(), card.clone()]);
         }
         reze_view::shot::shot(&args, crate::picture::compile)?;
         Ok(views.split(',').count())
@@ -56,7 +60,7 @@ struct Last {
     found: BTreeMap<String, u64>,
 }
 
-fn file(out: &str) -> String {
+pub(super) fn file(out: &str) -> String {
     format!("{out}.round.json")
 }
 
@@ -67,17 +71,19 @@ fn last(out: &str) -> Option<Last> {
     Some(Last { shapes: changes::kept(&v["shapes"])?, found })
 }
 
-/// Says what this round did, and leaves its shapes and findings for the next one.
-pub fn told(out: &str, store: &SceneStore, r: &Report) -> Result<String, String> {
+/// Keep the previous shapes and findings until the new sheet is drawn.
+pub fn told(out: &str, store: &SceneStore, r: &Report) -> Result<(String, reze_files::Out), String> {
     let (shapes, found, last) = (changes::shapes(store), counted(r), last(out));
     let now = json!({"shapes": changes::keep(&shapes), "found": found});
-    reze_files::write(file(out), now.to_string()).map_err(|e| format!("cannot write '{}': {e}", file(out)))?;
+    let fail = |e| format!("cannot write '{}': {e}", file(out));
+    let history = reze_files::Out::new(file(out)).map_err(fail)?;
+    reze_files::write(history.path(), now.to_string()).map_err(fail)?;
     let mut text = match &last {
         Some(l) => changes::between(&l.shapes, &shapes) + "\n",
         None => String::from("first round: nothing to compare with yet\n"),
     };
     text += &checked(r, &found, last.as_ref().map(|l| &l.found));
-    Ok(text)
+    Ok((text, history))
 }
 
 fn checked(r: &Report, found: &BTreeMap<String, u64>, before: Option<&BTreeMap<String, u64>>) -> String {

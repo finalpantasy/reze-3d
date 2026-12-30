@@ -7,6 +7,8 @@ use crate::noise::{
 };
 use reze_types::{TextureRecipe, TextureStats};
 
+pub(crate) mod uv_image;
+
 pub struct RawMaps {
     pub albedo_rgb: Vec<u8>,
     pub normal_rgb: Vec<u8>,
@@ -50,6 +52,9 @@ fn sanitize_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 
 pub fn generate_raw_maps(size: u32, recipe: &TextureRecipe) -> RawMaps {
     // Self-contained generators do not use the procedural scratch maps.
+    if let Some(tile) = uv_image::source(recipe) {
+        return tile.preview(size);
+    }
     match recipe {
         TextureRecipe::Mat { name, .. } if name == "scan" => return crate::scan::maps(size, recipe),
         TextureRecipe::Mat { .. } => return crate::finish::mat_maps(size, recipe),
@@ -489,7 +494,9 @@ fn procedural(size: u32, recipe: &TextureRecipe, direct: bool) -> RawMaps {
             seed_used = *seed;
             let safe_col = sanitize_rgb(*base_color, [0.88, 0.84, 0.74]);
             let threads = (*threads_per_tile).clamp(6, 128) as f32;
-            normal_strength = 1.4;
+            // The Sobel stencil spans a fixed number of texels. Doubling the
+            // tile resolution halves its physical span for the same weave.
+            normal_strength = 1.4 * (size as f32 / crate::WOVEN_REFERENCE_SIZE as f32);
 
             let slub_field = Fbm::<3>::new(s, 12, *seed);
             rows(&|y, height, albedo_f, rough, metal_bin| {
@@ -891,6 +898,12 @@ fn procedural(size: u32, recipe: &TextureRecipe, direct: bool) -> RawMaps {
 }
 
 pub fn compute_stats(albedo_rgb: &[u8], normal_rgb: &[u8], orm_rgb: &[u8]) -> TextureStats {
+    stats_with_channels::<3>(albedo_rgb, normal_rgb, orm_rgb)
+}
+
+/// Opacity does not contribute to metal luminance. Read RGB directly from
+/// either layout to avoid allocating another image just for the statistics.
+pub(crate) fn stats_with_channels<const N: usize>(albedo: &[u8], normal_rgb: &[u8], orm_rgb: &[u8]) -> TextureStats {
     let n = orm_rgb.len() / 3;
     if n == 0 {
         return TextureStats::default();
@@ -916,7 +929,7 @@ pub fn compute_stats(albedo_rgb: &[u8], normal_rgb: &[u8], orm_rgb: &[u8]) -> Te
             mid_cnt += 1;
         }
         if mt > 0.5 {
-            let rgb = [0, 1, 2].map(|c| linear[albedo_rgb[idx + c] as usize]);
+            let rgb = [0, 1, 2].map(|c| linear[albedo[i * N + c] as usize]);
             m_lum_sum += linear_luminance(rgb) as f64;
             m_cnt += 1;
         }

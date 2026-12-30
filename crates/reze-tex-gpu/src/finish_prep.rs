@@ -122,16 +122,6 @@ fn fbm3(p: V, m: f32, oct: u32, seed: u64) -> f32 {
     sum / all
 }
 
-fn repeat_of(r: &TextureRecipe) -> f32 {
-    match r {
-        TextureRecipe::Mat { repeat, .. } => *repeat,
-        TextureRecipe::Surface { scale, .. } => scale.unwrap_or(1.0),
-        TextureRecipe::Composite { base, .. } | TextureRecipe::Finish { base, .. } => repeat_of(base),
-        _ => 1.0,
-    }
-    .clamp(0.005, 50.0)
-}
-
 fn painted_metal(base: &TextureRecipe) -> bool {
     reze_tex::painted_metal(base)
 }
@@ -1223,11 +1213,16 @@ impl<'a> PackBuilder<'a> {
 
     fn compile_scene(
         &mut self,
-        base: &TextureRecipe,
+        recipe: &TextureRecipe,
         layers: &[Layer],
         marks: &[Mark],
         allow_look_coats: bool,
     ) -> RezeResult<u32> {
+        // The scale belongs to the projection. Keep sharing the same source pixels.
+        let base = match recipe {
+            TextureRecipe::Finish { base, .. } => base.as_ref(),
+            _ => recipe,
+        };
         for l in layers {
             if !["wear", "dirt", "dust", "rust", "wet", "vary"].contains(&l.kind.as_str())
                 && !WATERS.contains(&l.kind.as_str())
@@ -1356,11 +1351,9 @@ impl<'a> PackBuilder<'a> {
                 let look_scene_id = match c.look.as_deref() {
                     Some(look_rec) if allow_look_coats => {
                         let sid = match look_rec {
-                            TextureRecipe::Finish {
-                                base: lb,
-                                layers: ll,
-                                marks: lm,
-                            } => self.compile_scene(lb, ll, lm, false)?,
+                            TextureRecipe::Finish { layers, marks, .. } => {
+                                self.compile_scene(look_rec, layers, marks, false)?
+                            }
                             other => self.compile_scene(other, &[], &[], false)?,
                         };
                         let cm = (c.marks as u32).min(stamps.len() as u32);
@@ -1404,7 +1397,7 @@ impl<'a> PackBuilder<'a> {
 
         self.scenes[scene_id as usize] = SceneRecord {
             tile_id,
-            repeat: repeat_of(base),
+            repeat: recipe.tile_repeat_m(),
             plain_paint: painted_metal(base),
             scanned: matches!(base, TextureRecipe::Mat { name, .. } if name == "scan"),
             has_shore,
@@ -1883,7 +1876,7 @@ pub fn prepare_finish_job(
     main_node_count: u32,
     main_tri_count: u32,
     size: u32,
-    base: &TextureRecipe,
+    recipe: &TextureRecipe,
     layers: &[Layer],
     marks: &[Mark],
     seed: u64,
@@ -1910,7 +1903,7 @@ pub fn prepare_finish_job(
         pictures: Vec::new(),
     };
 
-    builder.compile_scene(base, layers, marks, true)?;
+    builder.compile_scene(recipe, layers, marks, true)?;
 
     let tile_atlas = TileAtlas::build(&builder.tiles);
     let mut pack = Vec::new();
@@ -2318,4 +2311,39 @@ pub fn prepare_legacy_job(
         pictures: vec![0],
         is_finish: false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn different_coat_repeats_share_the_same_gpu_tile() {
+        let mesh = MeshData {
+            positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            indices: vec![[0, 1, 2]],
+            normals: vec![[0., 0., 1.]; 3],
+            uvs: vec![[0., 0.], [1., 0.], [0., 1.]],
+            ..Default::default()
+        };
+        let recipe = serde_json::from_value(json!({
+            "kind":"finish", "repeat_m":0.2, "base":{"kind":"woven_fabric"},
+            "layers":[{"kind":"coat","coat":{
+                "mask":{"ramp":{"dir":[0,1,0],"from":0.2,"to":0.4}},
+                "look":{"kind":"finish", "repeat_m":0.02, "base":{"kind":"woven_fabric"}}
+            }}]
+        })).unwrap();
+        let TextureRecipe::Finish { layers, marks, .. } = &recipe else { unreachable!() };
+        let job = prepare_finish_job(
+            &mesh, [0.; 3], [1., 1., 0.], 2.0, 0, 1, 128, &recipe,
+            layers, marks, 1, false, false, 0.0, 0,
+        ).unwrap();
+        // Each packed scene starts with the atlas tile ID and repeat in metres.
+        let start = job.uniforms.pack_a[1] as usize;
+        let scenes = &job.scene_pack[start..];
+        assert_eq!(scenes[0], scenes[16]);
+        assert_eq!(f32::from_bits(scenes[1]), 0.2);
+        assert_eq!(f32::from_bits(scenes[17]), 0.02);
+    }
 }

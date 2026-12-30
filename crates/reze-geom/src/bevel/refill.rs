@@ -135,21 +135,93 @@ impl Flat {
         let p: Vec<Vec2> = rings.concat();
         let mut sum = 0.0;
         let mut out = Vec::with_capacity(cuts.len());
+        let mut collapsed = Vec::new();
         for t in cuts {
             let t = [t.x, t.y, t.z].map(|i| i as usize);
             let [a, b, c] = t.map(|i| p[i]);
             let (bx, by, cx, cy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
             let twice = bx * cy - by * cx;
-            if twice < -eps * (bx.hypot(by) + cx.hypot(cy)) {
+            let limit = eps * (bx.hypot(by) + cx.hypot(cy));
+            if twice < -limit {
                 return None;
             }
+            let tri = t.map(|i| names[i]);
+            // The projection can give a straight line a small nonzero area.
+            // Check suspect cuts against the positions the mesh actually stores.
+            if twice <= limit {
+                let [a, b, c] = tri.map(place);
+                if (b - a).cross(c - a).dot(self.normal) <= 0.0 {
+                    collapsed.push(out.len());
+                }
+            }
             sum += twice;
-            out.push(t.map(|i| names[i]));
+            out.push(tri);
+        }
+        if !collapsed.is_empty() {
+            split_spans(&mut out, &collapsed, place, self.normal)?;
         }
         let ring = |r: &Vec<Vec2>| (0..r.len()).map(|i| (r[i], r[(i + 1) % r.len()])).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f64>();
         let whole = rings.iter().map(ring).sum::<f64>();
         ((sum - whole).abs() <= 1e-6 * whole.abs() + eps * reach).then_some(out)
     }
+}
+
+/// A cut across aligned rims can jump over a vertex C on its way from A to B.
+/// Split the triangle on the other side of AB at C. The new diagonal CD keeps
+/// both triangles, their winding and every boundary edge. Process long spans
+/// first so a chain of collinear cuts always has a real triangle to split.
+fn split_spans(
+    tris: &mut [[u32; 3]],
+    flat: &[usize],
+    place: &dyn Fn(u32) -> DVec3,
+    normal: DVec3,
+) -> Option<()> {
+    let mut spans = Vec::with_capacity(flat.len());
+    for &i in flat {
+        let mut t = tris[i];
+        let len = |k: usize| place(t[k]).distance_squared(place(t[(k + 1) % 3]));
+        let k = (0..3).max_by(|&a, &b| len(a).total_cmp(&len(b)))?;
+        let length = len(k);
+        t.rotate_left(k);
+        spans.push((length, i, t));
+    }
+    spans.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut edges = std::collections::HashMap::with_capacity(3 * tris.len());
+    for (i, &[a, b, c]) in tris.iter().enumerate() {
+        for (u, v, w) in [(a, b, c), (b, c, a), (c, a, b)] {
+            if edges.insert((u, v), (i, w)).is_some() {
+                return None;
+            }
+        }
+    }
+    for (_, i, [a, b, c]) in spans {
+        let (j, d) = edges.remove(&(b, a))?;
+        if edges.remove(&(a, b))? != (i, c) || edges.contains_key(&(c, d)) || edges.contains_key(&(d, c)) {
+            return None;
+        }
+        for (f, t) in [(i, [a, d, c]), (j, [d, b, c])] {
+            let [p, q, r] = t.map(place);
+            if (q - p).cross(r - p).dot(normal) <= 0.0 {
+                return None;
+            }
+            tris[f] = t;
+            for k in 0..3 {
+                edges.insert((t[k], t[(k + 1) % 3]), (f, t[(k + 2) % 3]));
+            }
+        }
+    }
+    Some(())
+}
+
+#[test]
+fn split_a_chain_from_its_longest_span_without_changing_the_outline() {
+    // Three consecutive segments along X share one off-axis point below them.
+    let place = |v: u32| if v == 4 { -DVec3::Y } else { f64::from(v) * DVec3::X };
+    let mut tris = [[0, 2, 1], [0, 3, 2], [3, 0, 4]];
+    split_spans(&mut tris, &[0, 1], &place, DVec3::Z).unwrap();
+    assert_eq!(tris, [[0, 4, 1], [4, 2, 1], [4, 3, 2]]);
+    // A boundary span has no opposite triangle and must use the existing fallback.
+    assert!(split_spans(&mut [[0, 2, 1]], &[0], &place, DVec3::Z).is_none());
 }
 
 /// A side of an outline and a point it must not meet. With its own end as the point, the side must

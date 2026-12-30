@@ -1,11 +1,67 @@
 //! Model -> .glb. Vertex data is written straight from the model, without a second buffer.
 
-use std::{borrow::Cow, fs::File, io::Write, path::Path};
+use std::{borrow::Cow, collections::HashMap, fs::File, io::Write, path::Path};
 
 use rayon::prelude::*;
 use serde_json::{json, Map, Value};
 
 use crate::Model;
+use reze_types::{ImportedSampler, ImportedTextureRole as Role, ImportedTextureTransform};
+
+/// The KHR_texture_transform payload shared by direct and scene exports.
+pub fn texture_transform_json(t: &ImportedTextureTransform) -> Value {
+    let mut v = json!({"offset": t.offset, "scale": t.scale, "rotation": t.rotation});
+    if let Some(tc) = t.tex_coord {
+        v["texCoord"] = json!(tc);
+    }
+    v
+}
+
+/// Each distinct image and sampler pair needs its own glTF texture, even
+/// when the pixels are shared. UV transforms belong to the binding instead.
+pub struct ImageTextures<'a> {
+    textures: &'a mut Vec<Value>,
+    samplers: &'a mut Vec<Value>,
+    pairs: HashMap<(usize, Option<usize>), usize>,
+    settings: HashMap<(u32, u32, Option<u32>, Option<u32>), usize>,
+}
+
+impl<'a> ImageTextures<'a> {
+    /// Append after any textures already supplied by the scene.
+    pub fn new(textures: &'a mut Vec<Value>, samplers: &'a mut Vec<Value>) -> Self {
+        Self { textures, samplers, pairs: HashMap::new(), settings: HashMap::new() }
+    }
+
+    /// Return the texture index for this use of an encoded image.
+    pub fn bind(&mut self, image: usize, sampler: Option<ImportedSampler>) -> usize {
+        let sampler = sampler.map(|s| {
+            let key = (s.wrap_s, s.wrap_t, s.min_filter, s.mag_filter);
+            *self.settings.entry(key).or_insert_with(|| {
+                let mut v = json!({"wrapS": s.wrap_s, "wrapT": s.wrap_t});
+                if let Some(f) = s.min_filter {
+                    v["minFilter"] = json!(f);
+                }
+                if let Some(f) = s.mag_filter {
+                    v["magFilter"] = json!(f);
+                }
+                // Procedurally generated materials may already use this sampler.
+                if let Some(at) = self.samplers.iter().position(|q| q == &v) {
+                    return at;
+                }
+                self.samplers.push(v);
+                self.samplers.len() - 1
+            })
+        });
+        *self.pairs.entry((image, sampler)).or_insert_with(|| {
+            let mut texture = json!({"source": image});
+            if let Some(i) = sampler {
+                texture["sampler"] = json!(i);
+            }
+            self.textures.push(texture);
+            self.textures.len() - 1
+        })
+    }
+}
 
 struct Bin<'a> {
     parts: Vec<Cow<'a, [u8]>>,
@@ -96,33 +152,66 @@ pub fn write_glb(model: &Model, path: &Path) -> Result<(), String> {
         }
     }
 
+    // Retain the implicit one-texture-per-image path for ordinary materials.
+    let has_samplers = model.materials.iter().any(|m| m.texture_settings.iter().any(|s| s.sampler.is_some()));
+    let mut textures = if has_samplers { Vec::new() } else { (0..model.images.len()).map(|i| json!({"source": i})).collect() };
+    let mut samplers = Vec::new();
+    let mut bindings = ImageTextures::new(&mut textures, &mut samplers);
+    let mut has_transform = false;
     let materials: Vec<Value> = model
         .materials
         .iter()
         .map(|m| {
-            let tex = |i: usize| json!({"index": i});
+            let mut tex = |i: usize, role| {
+                let settings = m.sampling(role);
+                let index = if has_samplers { bindings.bind(i, settings.and_then(|s| s.sampler)) } else { i };
+                let mut info = json!({"index": index});
+                if let Some(s) = settings.filter(|s| s.tex_coord != 0) {
+                    info["texCoord"] = json!(s.tex_coord);
+                }
+                if let Some(t) = settings.and_then(|s| s.transform.as_ref()) {
+                    info["extensions"] = json!({"KHR_texture_transform": texture_transform_json(t)});
+                    has_transform = true;
+                }
+                info
+            };
             let mut pbr = json!({"baseColorFactor": m.base_color, "metallicFactor": m.metallic, "roughnessFactor": m.roughness});
             if let Some(i) = m.base_texture {
-                pbr["baseColorTexture"] = tex(i);
+                pbr["baseColorTexture"] = tex(i, Role::BaseColor);
             }
             if let Some(i) = m.metal_rough_texture {
-                pbr["metallicRoughnessTexture"] = tex(i);
+                pbr["metallicRoughnessTexture"] = tex(i, Role::MetallicRoughness);
             }
             let glow = m.emissive.map(|e| if e.is_finite() { e.max(0.0) } else { 0.0 });
             let peak = glow.into_iter().fold(1.0, f32::max);
             let mut o = json!({"name": m.name, "pbrMetallicRoughness": pbr, "emissiveFactor": glow.map(|e| e / peak),
                 "alphaMode": m.alpha, "doubleSided": m.double_sided});
+            if m.alpha == "MASK" && m.alpha_cutoff.is_finite() && m.alpha_cutoff != 0.5 {
+                o["alphaCutoff"] = json!(m.alpha_cutoff.max(0.0));
+            }
             if peak > 1.0 {
                 o["extensions"] = json!({"KHR_materials_emissive_strength": {"emissiveStrength": peak}});
             }
+            if let Some(c) = m.clearcoat.filter(|c| c.factor.is_finite() && c.roughness.is_finite()) {
+                o["extensions"]["KHR_materials_clearcoat"] = json!({
+                    "clearcoatFactor": c.factor.clamp(0.0, 1.0),
+                    "clearcoatRoughnessFactor": c.roughness.clamp(0.0, 1.0)
+                });
+            }
             if let Some(i) = m.normal_texture {
-                o["normalTexture"] = tex(i);
+                o["normalTexture"] = tex(i, Role::Normal);
+                if m.normal_scale.is_finite() && m.normal_scale != 1.0 {
+                    o["normalTexture"]["scale"] = json!(m.normal_scale);
+                }
             }
             if let Some(i) = m.emissive_texture {
-                o["emissiveTexture"] = tex(i);
+                o["emissiveTexture"] = tex(i, Role::Emissive);
             }
             if let Some(i) = m.occlusion_texture {
-                o["occlusionTexture"] = tex(i);
+                o["occlusionTexture"] = tex(i, Role::Occlusion);
+                if m.occlusion_strength.is_finite() && m.occlusion_strength != 1.0 {
+                    o["occlusionTexture"]["strength"] = json!(m.occlusion_strength.clamp(0.0, 1.0));
+                }
             }
             o
         })
@@ -197,20 +286,32 @@ pub fn write_glb(model: &Model, path: &Path) -> Result<(), String> {
     let mut roots = Vec::new();
     for i in 0..nodes.len() {
         match model.nodes.get(i).and_then(|n| n.parent) {
+            // A synthetic units parent can span roots of several scenes.
+            Some(p) if model.in_scene(p) && !model.in_scene(i) => {}
             Some(p) => match nodes[p].as_object_mut().and_then(|o| o.entry("children").or_insert_with(|| json!([])).as_array_mut()) {
                 Some(kids) => kids.push(json!(i)),
                 None => return Err("broken node tree".into()),
             },
-            None => roots.push(i),
+            None if model.nodes.is_empty() || model.in_scene(i) => roots.push(i),
+            None => {}
         }
     }
 
     let mut root = json!({"asset": {"version": "2.0", "generator": "reze-io"}, "scene": 0, "scenes": [{"nodes": roots}]});
-    if materials.iter().any(|m| m["extensions"].is_object()) {
-        root["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+    let mut used = Vec::new();
+    for key in ["KHR_materials_emissive_strength", "KHR_materials_clearcoat"] {
+        if materials.iter().any(|m| m["extensions"][key].is_object()) {
+            used.push(key);
+        }
     }
-    let textures: Vec<Value> = (0..images.len()).map(|i| json!({"source": i})).collect();
+    if has_transform {
+        used.push("KHR_texture_transform");
+    }
+    if !used.is_empty() {
+        root["extensionsUsed"] = json!(used);
+    }
     for (key, list) in [
+        ("samplers", samplers),
         ("nodes", nodes), ("meshes", meshes), ("materials", materials), ("images", images), ("textures", textures),
         ("skins", skins), ("animations", animations), ("accessors", std::mem::take(&mut bin.accessors)),
         ("bufferViews", std::mem::take(&mut bin.views)),

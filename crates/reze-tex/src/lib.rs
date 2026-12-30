@@ -13,6 +13,7 @@ mod cards;
 mod body;
 mod finish;
 mod hidden;
+mod image_blend;
 pub mod mask;
 mod memory;
 pub mod mat;
@@ -26,6 +27,7 @@ mod water;
 pub mod scan;
 pub mod vfx;
 
+pub use finish::pigments;
 pub use memory::{fit_resident_budget, fit_texture_budget, set_texture_size, small_pictures, texture_memory, SheetFootprint};
 pub use reze_text::fonts_mark;
 pub use bake::{bake_mesh_content_hash, bake_mesh_raw_maps, bake_mesh_textures, MeshBakeOptions};
@@ -34,8 +36,16 @@ pub use finish::repaint::{paint_shape, PaintCache};
 use reze_types::{GeneratedTextureMaps, RezeError, RezeResult, TextureDef};
 use reze_types::spent::{on, Work};
 use sha2::{Digest, Sha256};
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+/// Largest opt-in edge for generated maps. Automatic sizes stay smaller.
+pub const MAX_TEXTURE_SIZE: u32 = 8192;
+
+pub fn valid_texture_size(size: u32) -> bool {
+    size.is_power_of_two() && (64..=MAX_TEXTURE_SIZE).contains(&size)
+}
 
 /// Round a normalized channel to the nearest byte, including half steps.
 #[inline]
@@ -62,6 +72,8 @@ pub fn worn_scans_missing() -> Option<String> {
 /// Complete scan materials have a separate key in `scan::hash_files`.
 enum PictureFile<'a> {
     Path(&'a str),
+    /// A picture laid over a surface, reduced by the area each texel covers.
+    Tile(&'a str),
     Map(&'a str, &'a str),
 }
 
@@ -79,8 +91,8 @@ fn pictures(recipe: &reze_types::TextureRecipe) -> Vec<PictureFile<'_>> {
     use reze_types::TextureRecipe as R;
     match recipe {
         R::Mat { name, .. } if name == "scan" || name.starts_with("decal_") || name.starts_with("relief_") => Vec::new(),
-        R::Mat { path, .. } => path.as_deref().into_iter().map(PictureFile::Path).collect(),
-        R::Finish { base, layers, marks } => {
+        R::Mat { name, path, .. } => path.as_deref().into_iter().map(|p| if name == "image" { PictureFile::Tile(p) } else { PictureFile::Path(p) }).collect(),
+        R::Finish { base, layers, marks, .. } => {
             let mut all = pictures(base);
             for coat in layers.iter().filter_map(|layer| layer.coat.as_ref()) {
                 mask_files(&coat.mask, &mut all);
@@ -107,9 +119,35 @@ pub fn reads_images(recipe: &reze_types::TextureRecipe) -> bool {
     scan::has_scan(recipe) || finish::has_worn(recipe) || !pictures(recipe).is_empty()
 }
 
+// Keep the original relief and hashes at the standard tile resolution.
+const WOVEN_REFERENCE_SIZE: u32 = 1024;
+
+// Saved bakes retain their old images and hashes across engine versions.
+// Distinguish new woven normals even when the weave is inside a masked coat.
+fn hash_woven_relief(h: &mut Sha256, size: u32, recipe: &reze_types::TextureRecipe) {
+    use reze_types::TextureRecipe as R;
+    fn woven(recipe: &R) -> bool {
+        match recipe {
+            R::WovenFabric { .. } => true,
+            R::Composite { base, .. } => woven(base),
+            R::Finish { base, layers, .. } => {
+                woven(base) || layers.iter().filter_map(|l| l.coat.as_ref()?.look.as_deref()).any(woven)
+            }
+            _ => false,
+        }
+    }
+    if size != WOVEN_REFERENCE_SIZE && woven(recipe) {
+        h.update(b"woven-relief-v2");
+    }
+}
+
 /// Adds what is in the picture files now. A recipe without pictures keeps its old hash. A file
 /// that can not be read is an error: maps made without it must not get a name that looks good.
 pub(crate) fn hash_pictures(recipe: &reze_types::TextureRecipe, h: &mut Sha256) -> RezeResult<()> {
+    // Earlier UV tiles could cache a fallback color after a decode failure.
+    if recipes::uv_image::source(recipe).is_some() {
+        h.update(b"uv-picture-2");
+    }
     if let Some(name) = scan::name_of(recipe) {
         scan::hash_files(name, h)?;
     }
@@ -122,8 +160,9 @@ pub(crate) fn hash_pictures(recipe: &reze_types::TextureRecipe, h: &mut Sha256) 
     }
     for picture in pictures(recipe) {
         match picture {
-            PictureFile::Path(path) => {
-                h.update([1]);
+            PictureFile::Path(path) | PictureFile::Tile(path) => {
+                // Area-filtered tiles never share a key with older center-sampled maps.
+                h.update([if matches!(picture, PictureFile::Tile(_)) { 4 } else { 1 }]);
                 h.update(file_digest(std::path::Path::new(path)).map_err(|e| {
                     RezeError::texture(format!("picture '{path}': {e} (use a PNG or JPEG file)"))
                 })?);
@@ -168,23 +207,36 @@ pub fn hash_sources(recipe: &reze_types::TextureRecipe, h: &mut Sha256) -> RezeR
 pub fn recipe_content_hash(def: &TextureDef) -> RezeResult<String> {
     let mut hasher = Sha256::new();
     hasher.update(def.size.to_le_bytes());
-    hasher.update(def.recipe.canonical_bytes());
+    // Share plain pictures by file contents. Preserve projection, opacity
+    // and every other setting. Other recipes can depend on the filename.
+    use reze_types::TextureRecipe::Mat;
+    if matches!(&def.recipe, Mat { name, path: Some(_), .. }
+        if matches!(name.as_str(), "image" | "image_uv" | "image_blend" | "image_uv_blend"))
+    {
+        let mut recipe = def.recipe.clone();
+        if let Mat { path, .. } = &mut recipe {
+            *path = None;
+        }
+        hasher.update(recipe.canonical_bytes());
+    } else {
+        hasher.update(def.recipe.canonical_bytes());
+    }
+    // Track the original path even when another source provided the maps.
     hash_pictures(&def.recipe, &mut hasher)?;
+    hash_woven_relief(&mut hasher, def.size, &def.recipe);
     Ok(format!("{:x}", hasher.finalize()))
 }
 
 
 /// Base color, normal and occlusion/roughness/metal pictures, packed side by side.
-fn encode_maps(size: u32, raw: &recipes::RawMaps, grain: bool) -> RezeResult<[Vec<u8>; 3]> {
+fn encode_maps(size: u32, raw: recipes::RawMaps, grain: bool) -> RezeResult<[Vec<u8>; 3]> {
     let color = if grain { png_enc::encode_grain } else { png_enc::encode_rgb8_png };
-    let (albedo, (normal, orm)) = rayon::join(
+    // Give each worker ownership of its source. With one worker, release
+    // the two data maps before compressing a potentially detailed albedo.
+    let encode = |rgb: Vec<u8>| png_enc::encode_rgb8_png(size, &rgb);
+    let ((normal, orm), albedo) = rayon::join(
+        || rayon::join(|| encode(raw.normal_rgb), || encode(raw.orm_rgb)),
         || color(size, &raw.albedo_rgb),
-        || {
-            rayon::join(
-                || png_enc::encode_rgb8_png(size, &raw.normal_rgb),
-                || png_enc::encode_rgb8_png(size, &raw.orm_rgb),
-            )
-        },
     );
     Ok([albedo?, normal?, orm?])
 }
@@ -196,14 +248,32 @@ pub fn generate_textures(def: &TextureDef) -> RezeResult<GeneratedTextureMaps> {
 /// As `generate_textures`, with an optional source group to reuse fitted
 /// planes. Cache keys and all checks still refer to this definition.
 pub fn generate_with_fits(def: &TextureDef, fits: Option<&scan::Fits>) -> RezeResult<GeneratedTextureMaps> {
-    if !def.size.is_power_of_two() || !(64..=4096).contains(&def.size) {
+    if !valid_texture_size(def.size) {
         return Err(RezeError::texture(format!(
-            "texture '{}' size {} must be a power of two in [64, 4096]",
+            "texture '{}' size {} must be a power of two in [64, {MAX_TEXTURE_SIZE}]",
             def.id, def.size
         )));
     }
     scan::check(&def.recipe)?;
     let content_hash = recipe_content_hash(def)?;
+    if let reze_types::TextureRecipe::Mat { name, path, rough, metal, .. } = &def.recipe {
+        if matches!(name.as_str(), "image_blend" | "image_uv_blend") {
+            return image_blend::generate(
+                def.size, path.as_deref().unwrap_or(""), name == "image_uv_blend",
+                *rough, *metal, with_extensions(content_hash, &def.recipe),
+            );
+        }
+    }
+    if let Some(tile) = recipes::uv_image::source(&def.recipe) {
+        let mut raw = on(Work::Maps, || tile.load(def.size))?;
+        let stats = std::mem::take(&mut raw.stats);
+        let [albedo_png, normal_png, orm_png] = on(Work::Encode, || encode_maps(def.size, raw, false))?;
+        return Ok(GeneratedTextureMaps {
+            size: def.size, albedo_png, normal_png, orm_png,
+            content_hash: with_extensions(content_hash, &def.recipe),
+            stats,
+        });
+    }
     if let reze_types::TextureRecipe::CardAtlas{card_kind,tiles,base_color,seed}=&def.recipe{
         if !matches!(*tiles,1|2|4)||def.size / *tiles < 64 || base_color.iter().any(|v|!v.is_finite()||!(0.0..=1.0).contains(v)){return Err(RezeError::texture("card atlas requires 1/2/4 tiles per side, >=64 pixels per tile, finite RGB in [0,1]"));}
         let (rgba,raw)=cards::generate(def.size,*card_kind,*tiles,*base_color,*seed);
@@ -226,6 +296,7 @@ pub fn generate_with_fits(def: &TextureDef, fits: Option<&scan::Fits>) -> RezeRe
             }
         }
     });
+    let stats = raw.stats.clone();
     let [albedo_png, normal_png, orm_png] = on(Work::Encode, || {
         if scan::is_scan(&def.recipe) {
             scan::encode(def.size, &def.recipe, &raw)
@@ -234,7 +305,7 @@ pub fn generate_with_fits(def: &TextureDef, fits: Option<&scan::Fits>) -> RezeRe
             // Bakes can carry colored wear, lettering or decals.
             let grain = matches!(&def.recipe,
                 reze_types::TextureRecipe::Mat { name, path: None, .. } if name.starts_with("tint_"));
-            encode_maps(def.size, &raw, grain)
+            encode_maps(def.size, raw, grain)
         }
     })?;
 
@@ -244,7 +315,7 @@ pub fn generate_with_fits(def: &TextureDef, fits: Option<&scan::Fits>) -> RezeRe
         normal_png,
         orm_png,
         content_hash: with_extensions(content_hash, &def.recipe),
-        stats: raw.stats,
+        stats,
     })
 }
 
@@ -293,6 +364,13 @@ pub struct TextureCache {
     prepared: HashSet<String>,
 }
 
+// A file can change between lookup, baking and admission. A late result
+// must never be cached under the new file's key and shared with its copies.
+// Material extension pairs follow the recipe hash, separated by semicolons.
+fn matches_recipe_key(maps: &GeneratedTextureMaps, key: &str) -> bool {
+    maps.content_hash.split(';').next() == Some(key)
+}
+
 impl TextureCache {
     pub fn new() -> Self {
         Self::default()
@@ -312,13 +390,15 @@ impl TextureCache {
             return Ok((cached.clone(), !self.prepared.remove(&key)));
         }
         let maps = Arc::new(generate_textures(def)?);
-        self.by_hash.insert(key, maps.clone());
+        if matches_recipe_key(&maps, &key) {
+            self.by_hash.insert(key, maps.clone());
+        }
         Ok((maps, false))
     }
 
     pub fn add_prepared(&mut self, def: &TextureDef, maps: GeneratedTextureMaps) {
         let Ok(key) = recipe_content_hash(def) else { return };
-        if !self.by_hash.contains_key(&key) {
+        if matches_recipe_key(&maps, &key) && !self.by_hash.contains_key(&key) {
             self.by_hash.insert(key.clone(), Arc::new(maps));
             self.prepared.insert(key);
         }
@@ -337,6 +417,28 @@ impl TextureCache {
 mod tests {
     use super::*;
     use reze_types::TextureRecipe;
+
+    #[test]
+    fn only_projected_image_files_move_off_the_old_sampling_key() {
+        use serde_json::json;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let mut old = Sha256::new();
+        old.update([1]);
+        old.update(file_digest(&path).unwrap());
+        let old = old.finalize();
+        let key = |spec| {
+            let mut h = Sha256::new();
+            hash_pictures(&serde_json::from_value(spec).unwrap(), &mut h).unwrap();
+            h.finalize()
+        };
+        let tile = json!({"kind": "mat", "name": "image", "path": path, "repeat": 1.0});
+        let paint = json!({"kind": "mat", "name": "paint", "repeat": 1.0});
+        let coat = json!({"kind": "coat", "coat": {"mask": "all", "look": tile}});
+        let mark = json!({"image": path, "size_m": 0.1});
+        assert_ne!(key(tile.clone()), old);
+        assert_eq!(key(json!({"kind": "finish", "base": paint, "layers": [coat]})), key(tile));
+        assert_eq!(key(json!({"kind": "finish", "base": paint, "marks": [mark]})), old);
+    }
 
     #[test]
     fn byte_conversion_matches_round_at_every_half_step_and_saturates() {
@@ -500,7 +602,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_sizes() {
-        for bad in [0, 32, 100, 300, 8192] {
+        for bad in [0, 32, 100, 300, 8191, 8193, 16384] {
             let def = TextureDef {
                 id: "bad".into(),
                 size: bad,

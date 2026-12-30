@@ -7,11 +7,86 @@ use super::*;
 /// Places tried for each copy before `scatter` says the ground is full.
 const TRIES: usize = 60;
 
+/// Lives for one editor check. Reusing a source never requires a temporary
+/// GLB or importing its names into the parent script.
+#[derive(Clone, Default)]
+pub(super) struct Sources(Rc<std::cell::RefCell<Read>>);
+
+#[derive(Default)]
+struct Read {
+    files: HashMap<std::path::PathBuf, Shape>,
+    active: Vec<std::path::PathBuf>,
+}
+
+impl Sources {
+    fn read(&self, path: &Path) -> Res<()> {
+        if self.0.borrow().files.contains_key(path) {
+            return Ok(());
+        }
+        // Resolve aliases for cycle detection, keeping the given directory
+        // for relative paths inside a symlinked script.
+        let identity = path.canonicalize().map_err(|e| e.to_string())?;
+        {
+            let mut seen = self.0.borrow_mut();
+            if seen.active.contains(&identity) {
+                return Err("this model uses itself in a circle".into());
+            }
+            if seen.active.len() >= 64 {
+                return Err("too many nested models for the editor".into());
+            }
+            seen.active.push(identity);
+        }
+        let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let program = parse::program(&source)?;
+        let dir = path.parent().ok_or("the model needs a parent directory")?;
+        let scene = run_with_models(&program, &[], dir, None, None, Some(self.clone()))?;
+        crate::emit::commands(&scene, (crate::Share::Off, false, false))?;
+        let mut pieces = Vec::new();
+        for out in scene.out {
+            if let Out::Part { pieces: part, .. } = out {
+                pieces.extend(part.into_iter().filter(|p| p.extra.is_none() || p.is_model()));
+            }
+        }
+        let mut seen = self.0.borrow_mut();
+        seen.active.pop();
+        seen.files.insert(path.into(), pieces.into());
+        Ok(())
+    }
+
+    pub(super) fn expand(&self, shape: &[Piece]) -> Res<Vec<Piece>> {
+        fn add(files: &Read, pieces: &[Piece], at: &Mat, out: &mut Vec<Piece>, left: &mut usize) -> Res<()> {
+            *left = left.checked_sub(pieces.len()).ok_or("too many pieces to measure in the editor")?;
+            for p in pieces {
+                if let Some((_, path, _, _)) = p.model() {
+                    if let Some(parts) = files.files.get(&path) {
+                        add(files, parts, &times(at, &p.place), out, left)?;
+                        continue;
+                    }
+                }
+                out.push(p.moved(at));
+            }
+            Ok(())
+        }
+        let mut out = Vec::new();
+        let mut left = MAX_SCRIPT_LOOP_ITERATIONS;
+        add(&self.0.borrow(), shape, &IDENTITY, &mut out, &mut left)?;
+        Ok(out)
+    }
+}
+
 impl Run {
     pub(super) fn model_shape(&mut self, v: &[Val]) -> Res<Val> {
         let [Val::Text(file)] = v else {
             return Err("write it as model(\"lantern.glb\")".into());
         };
+        // A loop can place the same model hundreds of times. Reuse only the
+        // untouched recipe, so each copy still gets its own transform and node.
+        let site = (self.here, self.line);
+        if let Some((previous, shape)) = self.placed.get(&site) {
+            if previous == file {
+                return Ok(Val::Shape(shape.clone()));
+            }
+        }
         let dir = self.files[self.here].dir().ok_or("model: built-in parts can't use files")?;
         let path = dir.join(file);
         let path = std::path::absolute(&path).unwrap_or(path);
@@ -24,6 +99,11 @@ impl Run {
         let glb = match path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).as_deref() {
             Some("glb") => path,
             Some("rz") => {
+                if let Some(sources) = &self.ask.sources {
+                    sources.read(&path).map_err(|e| format!("model '{file}': {e}"))?;
+                    let what = json!({"model": path, "called": called, "asked": file, "line": self.line});
+                    return Ok(Val::Shape(vec![place::marker(what, IDENTITY)].into()));
+                }
                 let build = crate::MODEL_BUILDER.get().ok_or("model: a .rz can't be built here; name its .glb")?;
                 build(&path).map_err(|e| format!("model '{file}': {e}"))?
             }
@@ -34,7 +114,9 @@ impl Run {
         // the recipe is only built when the script asks about the shape
         let recipe = json!({"op": "file", "path": path, "stamp": stamp});
         let what = json!({"model": path, "called": called, "asked": file, "line": self.line});
-        Ok(Val::Shape(vec![Piece { extra: Some(what.into()), ..Piece::new(recipe, [0.0; 3], [0.0; 3]) }].into()))
+        let shape: Shape = vec![Piece { extra: Some(what.into()), ..Piece::new(recipe, [0.0; 3], [0.0; 3]) }].into();
+        self.placed.insert(site, (file.clone(), shape.clone()));
+        Ok(Val::Shape(shape))
     }
 
     /// `scatter` for models: on faces that look up, by the same seeds, and clear of each other.

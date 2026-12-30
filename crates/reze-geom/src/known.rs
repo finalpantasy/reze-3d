@@ -88,6 +88,7 @@ impl Known {
             | GeomOp::Transform { inner, .. }
             | GeomOp::Mirror { inner, .. }
             | GeomOp::ProjectUv { inner, .. }
+            | GeomOp::Modify { inner, with: reze_ops::Modifier::TileUv { .. } }
             | GeomOp::Bevel { inner, .. }
             | GeomOp::FormulaWarp { inner, .. } => self.fill(inner, &recipe["inner"]),
             _ => {}

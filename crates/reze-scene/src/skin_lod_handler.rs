@@ -240,7 +240,10 @@ pub(crate) fn handle_bind_skin(
             for vi in 0..vcount {
                 let mut js = joints[vi];
                 let mut ws = weights[vi];
-                let mut sum = 0.0f32;
+                // Explicit weights are relative. Even a very small positive
+                // lane can move a vertex far if the joint has a long reach.
+                // Four finite f32 values can exceed the range of an f32 sum.
+                let mut sum = 0.0f64;
                 for k in 0..4 {
                     if !ws[k].is_finite() || ws[k] < 0.0 {
                         return Err(RezeError::invalid(format!(
@@ -248,26 +251,26 @@ pub(crate) fn handle_bind_skin(
                             ws[k]
                         )));
                     }
-                    if ws[k] > 1e-6 {
+                    if ws[k] > 0.0 {
                         if (js[k] as usize) >= n_joints {
                             return Err(RezeError::invalid(format!(
                                 "explicit joint index {} at vertex {vi} out of bounds ({n_joints})",
                                 js[k]
                             )));
                         }
-                        sum += ws[k];
+                        sum += f64::from(ws[k]);
                     } else {
                         ws[k] = 0.0;
                         js[k] = 0;
                     }
                 }
-                if sum <= 1e-9 {
+                if sum == 0.0 {
                     return Err(RezeError::invalid(format!(
                         "explicit skin weights at vertex {vi} sum to zero"
                     )));
                 }
                 for k in 0..4 {
-                    ws[k] /= sum;
+                    ws[k] = (f64::from(ws[k]) / sum) as f32;
                 }
                 j_norm.push(js);
                 w_norm.push(ws);

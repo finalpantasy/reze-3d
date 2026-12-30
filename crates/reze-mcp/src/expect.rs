@@ -6,7 +6,7 @@
 use glam::DVec3;
 use reze_scene::SceneStore;
 
-use crate::measure::{self, Part};
+use crate::measure::{self, meters, mm, Part};
 
 /// What to look for in the script.
 #[derive(Debug, PartialEq)]
@@ -181,19 +181,10 @@ fn bounds(p: &Part, axis: usize) -> (f64, f64) {
     p.tris.iter().flatten().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v: &DVec3| (lo.min(v[axis]), hi.max(v[axis])))
 }
 
-fn shown(v: f64) -> f64 {
-    let r = (v * 1e4).round() / 1e4;
-    if r == 0.0 {
-        0.0
-    } else {
-        r
-    }
-}
-
 fn off(got: f64, want: f64, tolerance: f64) -> Option<String> {
-    // a tenth of a micron of slack for the f32 points of the mesh
+    // one micron of slack for the f32 points of the mesh
     ((got - want).abs() > tolerance + 1e-6).then(|| {
-        format!("measured {} m, want {} m ({:+} mm, allowed {} mm)", shown(got), shown(want), ((got - want) * 1e4).round() / 10.0, (tolerance * 1e4).round() / 10.0)
+        format!("measured {} m, want {} m ({:+} mm, allowed {} mm)", meters(got), meters(want), mm(got - want), mm(tolerance))
     })
 }
 
@@ -231,7 +222,7 @@ fn judge(parts: &[Part], subject: &str, want: &Want) -> Result<Option<String>, S
                 let b = reze_check::making::solid(&p.tris).map_err(|why| format!("{}: {why}", p.name))?;
                 let w = b.wall.ok_or_else(|| format!("{}: no two faces look away from each other", p.name))?;
                 if w.least < least * (1.0 - 1e-5) - 1e-6 {
-                    return Ok(Some(format!("{}: thinnest {} mm at [{} {} {}], want at least {} mm", p.name, (w.least * 1e5).round() / 100.0, shown(w.at.x), shown(w.at.y), shown(w.at.z), (least * 1e5).round() / 100.0)));
+                    return Ok(Some(format!("{}: thinnest {} mm at [{} {} {}], want at least {} mm", p.name, mm(w.least), meters(w.at.x), meters(w.at.y), meters(w.at.z), mm(*least))));
                 }
             }
             None
@@ -276,6 +267,10 @@ fn judge(parts: &[Part], subject: &str, want: &Want) -> Result<Option<String>, S
             }
         }
     })
+}
+
+pub(crate) fn has_expectations(source: &str) -> bool {
+    lines(source).next().is_some()
 }
 
 /// Measures every `expect` comment of `source` on the built scene. None when it has none.

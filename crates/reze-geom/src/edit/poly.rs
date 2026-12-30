@@ -694,13 +694,13 @@ impl Mesh {
         self.trace(&sides, &[], &like)
     }
 
-    pub fn from_mesh(meshes: &[(MeshData, Option<u16>)]) -> RezeResult<Mesh> {
+    pub fn from_mesh(meshes: &[(MeshData, Option<u16>)], mut owners: Option<&mut Vec<usize>>) -> RezeResult<Mesh> {
         let mut m = Mesh::default();
         m.has_uv1=meshes.iter().any(|(v,_)|!v.uvs1.is_empty());
         m.has_colors = meshes.iter().any(|(v, _)| !v.colors.is_empty());
         let (mut lo, mut hi) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
         for (mesh, paint) in meshes {
-            let (a, b) = m.take(mesh, *paint)?;
+            let (a, b) = m.take(mesh, *paint, owners.as_deref_mut())?;
             (lo, hi) = (lo.min(a), hi.max(b));
         }
         m.size = if lo.x <= hi.x { (hi - lo).max_element() } else { 0.0 };
@@ -709,7 +709,7 @@ impl Mesh {
 
     /// Recover each part at its own scale. The separation between unrelated
     /// parts must not affect welding, sliver removal or tests for coplanarity.
-    fn take(&mut self, mesh: &MeshData, paint: Option<u16>) -> RezeResult<(DVec3, DVec3)> {
+    fn take(&mut self, mesh: &MeshData, paint: Option<u16>, owners: Option<&mut Vec<usize>>) -> RezeResult<(DVec3, DVec3)> {
         let first = self.v.len();
         let (mut lo, mut hi) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
         let p: Vec<DVec3> = mesh.positions.iter().map(|p| {
@@ -719,7 +719,8 @@ impl Mesh {
         }).collect();
         let size = if lo.x <= hi.x { (hi - lo).max_element() } else { 0.0 };
         let weld = (size * 3e-7).max(1e-5);
-        let at = weld_points(&p, weld);
+        let mut at = weld_points(&p, weld);
+        let intact = keep_closed_edges(mesh, &p, &mut at);
         let mut id = Vec::with_capacity(p.len());
         for (r, point) in at.into_iter().zip(p) {
             id.push(if r == id.len() { self.add(point) } else { id[r] });
@@ -768,14 +769,29 @@ impl Mesh {
         }
         drop(id);
         // A narrow triangle can carry a distinct color or UV1 sample.
-        if !t.has_uv1 && !t.has_colors {
+        if !intact && !t.has_uv1 && !t.has_colors {
             t.drop_slivers(size * 1e-7);
         }
         t.refresh_all();
+        let mut local = if let Some(all) = owners {
+            if t.f.len() != mesh.indices.len() {
+                return Err(super::bad("edit: cannot preserve skin or tangents across collapsed input triangles"));
+            }
+            let start = all.len();
+            all.extend(0..t.f.len());
+            Some(&mut all[start..])
+        } else {
+            None
+        };
         // Imported UV1 can encode different affine maps on adjacent triangles.
         if !t.has_uv1 {
-            t.join_flat();
+            t.join_flat(local.as_deref_mut())?;
             t.drop_straight(first);
+        }
+        if let Some(local) = local {
+            for owner in local {
+                *owner += self.f.len();
+            }
         }
         self.v = t.v;
         if self.f.is_empty() {
@@ -829,7 +845,7 @@ impl Mesh {
     }
 
     /// Joins triangles into the flat faces they came from.
-    fn join_flat(&mut self) {
+    fn join_flat(&mut self, owners: Option<&mut [usize]>) -> RezeResult<()> {
         // A repeated direction prevents a join on *either* side of an edge.
         let mut h = HashMap::with_capacity(self.f.len() * 3);
         for (i, f) in self.f.iter().enumerate() {
@@ -890,15 +906,23 @@ impl Mesh {
         drop(taken);
         if groups.len() == self.f.len() {
             // All the input triangles are already in the required order.
-            return;
+            return Ok(());
         }
         groups.sort_by_key(|g| g[0]);
         let made: Vec<Vec<Poly>> = groups.par_iter().map(|g| self.join_group(g)).collect();
+        if let Some(owners) = owners {
+            let mut first = 0;
+            for (g, faces) in groups.iter().zip(&made) {
+                super::tags::record(owners, first, &self.f, g, faces)?;
+                first += faces.len();
+            }
+        }
         self.f = made.into_iter().flatten().collect();
         for f in &mut self.f {
             (f.made, f.dirty) = (false, false);
         }
         self.refresh_all();
+        Ok(())
     }
 
     /// Compare the UVs interpolated along the two diagonals at their
@@ -1265,6 +1289,35 @@ fn touches(h: &[DVec2], outer: &[DVec2]) -> bool {
             p.distance(a + (b - a) * t) < 1e-9 + 1e-7 * (b - a).length()
         })
     })
+}
+
+/// An imported solid can be thinner than the automatic seam tolerance.
+/// If a real edge would disappear, prefer a closed surface recovered by
+/// joining only equal positions. Explicit weld steps still use their distance.
+fn keep_closed_edges(mesh: &MeshData, p: &[DVec3], at: &mut [usize]) -> bool {
+    if !at.iter().enumerate().any(|(i, &j)| i != j && p[i] != p[j]) {
+        return false;
+    }
+    let mut collapsed = false;
+    for t in &mesh.indices {
+        // Invalid indices are reported by take with the original face number.
+        if t.iter().any(|&i| i as usize >= at.len()) {
+            return false;
+        }
+        let [a, b, c] = t.map(|i| at[i as usize]);
+        collapsed |= a == b || b == c || a == c;
+    }
+    if !collapsed {
+        return false;
+    }
+    let exact = crate::csg::equal_points(mesh);
+    if !crate::csg::each_edge_has_two_sides(mesh, &exact) {
+        return false;
+    }
+    for (i, v) in at.iter_mut().zip(exact) {
+        *i = v as usize;
+    }
+    true
 }
 
 /// For each point the first point within `d` of it (itself if none).

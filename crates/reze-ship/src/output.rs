@@ -667,6 +667,9 @@ pub fn ship(input: &[u8], p: &Profile, o: &Options) -> Result<Shipped, String> {
 
     // detail levels
     let max_error = kind.max_error as f32 * size;
+    if !max_error.is_finite() || kind.max_error < 0.0 {
+        return Err(format!("kind.{}.max_error must be finite and nonnegative at model scale", o.kind));
+    }
     let budget_keep = (kind.triangles as f64 / source_triangles as f64).min(1.0);
     let source = lod::part_soups(&sc, None, &parts);
     let morph_splits = lod::MorphSplits::read(&doc, &sc)?;
@@ -676,11 +679,12 @@ pub fn ship(input: &[u8], p: &Profile, o: &Options) -> Result<Shipped, String> {
         .enumerate()
         .map(|(i, &ratio)| {
             // a source within budget stays untouched at full detail
-            let (mut keep, mut limit) = (ratio * budget_keep, max_error * (i as f32 + 1.0) / kind.lods.len() as f32);
+            let mut keep = ratio * budget_keep;
+            let mut limit = (max_error * (i as f32 + 1.0) / kind.lods.len() as f32).min(max_error);
             loop {
                 let mut level = lod::level(&sc, keep, limit, i);
                 morph_splits.protect(&sc, &mut level);
-                if i == 0 && budget_keep >= 1.0 {
+                if keep >= 1.0 {
                     return (level, (0.0, 0.0));
                 }
                 if i > 0 {
@@ -691,6 +695,11 @@ pub fn ship(input: &[u8], p: &Profile, o: &Options) -> Result<Shipped, String> {
                 // too much lost: keep more and prune less
                 if error.0 <= max_error || limit < max_error * 0.05 {
                     return (level, error);
+                }
+                // An exact or underflowed zero cannot shrink again. Even a
+                // surface projected onto itself can have a small roundoff gap.
+                if limit == 0.0 {
+                    return (lod::level(&sc, 1.0, 0.0, i), (0.0, 0.0));
                 }
                 (keep, limit) = ((keep * 1.5).min(1.0), limit * 0.5);
             }
@@ -827,7 +836,7 @@ pub fn ship(input: &[u8], p: &Profile, o: &Options) -> Result<Shipped, String> {
         r,
         "triangles",
         levels[0].triangles <= kind.triangles,
-        format!("{} at full detail, budget {}{}", levels[0].triangles, kind.triangles, if budget_keep < 1.0 { format!(" (reduced from {source_triangles})") } else { String::new() }),
+        format!("{} at full detail, budget {}{}", levels[0].triangles, kind.triangles, if levels[0].triangles < source_triangles { format!(" (reduced from {source_triangles})") } else { String::new() }),
         "lower sides/segments in the source, or raise the budget in the profile",
     );
     let levels_ok = levels.len() >= kind.lods.len().min(2) || source_triangles < 500;

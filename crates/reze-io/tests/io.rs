@@ -616,8 +616,82 @@ fn print_files_say_what_is_open_or_missing() {
     reze_io::write_glb(&m, &glb).unwrap();
     let told = convert(&glb, &d.join("m.3mf"), Options::default()).unwrap().warnings;
     assert!(told.iter().any(|w| w.contains("not closed") && w.contains("Arm (3 edges)")), "{told:?}");
-    for name in ["m.obj", "m.step", "m"] {
+    let obj = d.join("m.obj");
+    convert(&glb, &obj, Options::default()).unwrap();
+    let text = std::fs::read_to_string(&obj).unwrap();
+    let faces: usize = m.meshes.iter().flat_map(|mesh| &mesh.prims).map(|p| p.indices.len() / 3).sum();
+    assert_eq!(text.lines().filter(|line| line.starts_with("f ")).count(), faces);
+    for name in ["m.ply", "m.step", "m"] {
         let e = convert(&glb, &d.join(name), Options::default()).unwrap_err();
-        assert!(e.contains(".stl or .3mf") && !d.join(name).exists(), "{e}");
+        assert!(e.contains(".obj, .stl or .3mf") && !d.join(name).exists(), "{e}");
     }
+}
+
+#[test]
+fn printing_a_drilled_plate_preserves_facet_locations_and_volume() {
+    use glam::DVec3;
+    use std::f64::consts::TAU;
+
+    let d = dir("plate_precision");
+    let recipe = r#"
+let holes = for i in 0..4: for j in 0..3: cylinder(4mm, 12mm, 64) |> move(i*30mm - 45mm, -2mm, j*25mm - 25mm)
+show (box(120mm, 8mm, 80mm) |> move(y: 4mm)) - holes
+"#;
+    script(&d, recipe);
+    let stl = d.join("plate.stl");
+    let printed = convert(&d.join("engine.glb"), &stl, Options::default()).unwrap();
+    assert!(
+        !printed.warnings.iter().any(|w| w.contains("not closed")),
+        "{:?}",
+        printed.warnings
+    );
+
+    // Read the delivered binary32 millimetres directly. Loading the STL back
+    // into a metre-based f32 mesh would add a second rounding step.
+    let data = fs::read(stl).unwrap();
+    let count = u32::from_le_bytes(data[80..84].try_into().unwrap()) as usize;
+    assert_eq!(data.len(), 84 + count * 50);
+    let mut points = std::collections::HashSet::new();
+    let mut edges = std::collections::HashSet::new();
+    let point = |p: [u32; 3]| DVec3::from_array(p.map(|b| f64::from(f32::from_bits(b))));
+    let mut volume = 0.;
+    for face in data[84..].chunks_exact(50) {
+        let [u, v, w] = [12, 24, 36].map(|start| {
+            let p = [start, start + 4, start + 8].map(|i| f32::from_le_bytes(face[i..i + 4].try_into().unwrap()));
+            p.map(|x| (x + 0.).to_bits())
+        });
+        for (i, j) in [(u, v), (v, w), (w, u)] {
+            points.insert(i);
+            assert!(i != j && edges.insert((i, j)), "zero or repeated directed edge");
+        }
+        let [a, b, c] = [u, v, w].map(point);
+        volume += a.dot(b.cross(c)) / 6.;
+    }
+
+    // Opposite winding at every edge, Euler characteristic of twelve open bores.
+    assert!(edges.iter().all(|&(i, j)| edges.contains(&(j, i))));
+    assert_eq!(
+        points.len() as isize - (edges.len() / 2) as isize + count as isize,
+        2 - 2 * 12
+    );
+    let points: Vec<_> = points.into_iter().map(point).collect();
+    for x in [-45., -15., 15., 45.] {
+        for y in [-25., 0., 25.] {
+            for k in 0..64 {
+                let (s, c) = (TAU * k as f64 / 64.).sin_cos();
+                for z in [0., 8.] {
+                    let expected = DVec3::new(x + 4. * c, y + 4. * s, z);
+                    assert!(
+                        points.iter().any(|p| p.distance(expected) < 2e-5),
+                        "missing corner at {expected}"
+                    );
+                }
+            }
+        }
+    }
+    // Use the exact area of each 64-sided bore.
+    let bore = 32. * 4. * 4. * (TAU / 64.).sin();
+    let expected = (120. * 80. - 12. * bore) * 8.;
+    assert!((volume - expected).abs() < 0.01, "{volume} instead of {expected} mm³");
+    fs::remove_dir_all(d).unwrap();
 }

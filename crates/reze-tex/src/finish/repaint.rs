@@ -84,7 +84,7 @@ pub(super) fn has_letters(mask: &reze_types::mask::Mask) -> bool {
 /// The only ignored input is the base pigment. Use these options with the
 /// ordinary mesh bake key, in a separate namespace from finished pictures.
 pub fn paint_shape(opts: &MeshBakeOptions) -> Option<MeshBakeOptions> {
-    let TextureRecipe::Finish { base, layers, marks } = &opts.base_recipe else { return None };
+    let TextureRecipe::Finish { base, layers, marks, .. } = &opts.base_recipe else { return None };
     let TextureRecipe::Mat { name, colors, path, .. } = base.as_ref() else { return None };
     if !matches!(name.as_str(), "paint" | "lacquer") || colors.len() != 1 || path.is_some() || !marks.is_empty()
         || layers.len() > MAX_LAYERS || opts.size > 2048
@@ -428,9 +428,9 @@ mod tests {
         other = mesh.clone();
         other.uvs[1][0] += 0.01;
         assert_ne!(first, key(&other, &original));
-        for change in 0..6 {
+        for change in 0..7 {
             let mut opts = original.clone();
-            let TextureRecipe::Finish { base, layers, .. } = &mut opts.base_recipe else { unreachable!() };
+            let TextureRecipe::Finish { base, repeat_m, layers, .. } = &mut opts.base_recipe else { unreachable!() };
             let TextureRecipe::Mat { rough, .. } = base.as_mut() else { unreachable!() };
             match change {
                 0 => opts.seed += 1,
@@ -438,6 +438,7 @@ mod tests {
                 2 => *rough = Some(0.2),
                 3 => layers[2].amount *= 0.5,
                 4 => layers[3].coat.as_mut().unwrap().mask = reze_types::mask::Mask::All,
+                5 => *repeat_m = Some(0.2),
                 _ => layers.swap(0, 1),
             }
             assert_ne!(first, key(&mesh, &opts));
@@ -448,7 +449,7 @@ mod tests {
     fn unsupported_looks_keep_the_regular_path() {
         for change in 0..8 {
             let mut opts = finish([0.8; 3]);
-            let TextureRecipe::Finish { base, layers, marks } = &mut opts.base_recipe else { unreachable!() };
+            let TextureRecipe::Finish { base, layers, marks, .. } = &mut opts.base_recipe else { unreachable!() };
             let TextureRecipe::Mat { name, path, colors, .. } = base.as_mut() else { unreachable!() };
             match change {
                 0 => *name = "scan".into(),

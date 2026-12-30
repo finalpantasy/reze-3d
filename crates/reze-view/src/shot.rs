@@ -49,7 +49,7 @@ pub const SHOT_HELP: &str = "reze shot FILE.rz|.glb|.gltf -o PICTURE.png [option
   --no-ground            no shade under the model
   --quality 1..8         passes per picture, times 16 (default 4)
   --vram MB              most card memory to use (default 1000)
-  --texture-max 512|1k|2k|4k  requested picture edge (default 4k; smaller if budget requires)
+  --texture-max 512|1k|2k|4k|8k|16k  longest texture edge (default 4k, subject to card and memory limits)
   --card NAME            part of a GPU's name, or software for a CPU Vulkan driver (slow)
   --times                where the time went, on stderr
   --notes                every note about the model's pictures, one line each
@@ -113,7 +113,8 @@ pub(crate) fn options(args: &[String], mut own: impl FnMut(&str, &mut dyn FnMut(
             "--vram" => o.vram = (number(a, &value()?, 150.0, 1e6)? as u64) << 20,
             "--texture-max" => o.texture_pixels = match value()?.as_str() {
                 "512" => 512, "1k" => 1024, "2k" => 2048, "4k" => 4096,
-                v => return Err(format!("--texture-max takes 512, 1k, 2k or 4k, not '{v}'")),
+                "8k" => 8192, "16k" => 16384,
+                v => return Err(format!("--texture-max takes 512, 1k, 2k, 4k, 8k or 16k, not '{v}'")),
             },
             "--card" => o.card = Some(value()?),
             "--times" => o.times = true,
@@ -260,6 +261,10 @@ pub(crate) fn open(o: &Options, compile: Compile) -> Res<(Gpu, Scene, u32, Limit
     open_with_sky(o, compile, None)
 }
 
+fn card_options(o: &Options, max_edge: u32) -> Options {
+    Options { texture_pixels: o.texture_pixels.min(max_edge), ..o.clone() }
+}
+
 fn open_with_sky(o: &Options, compile: Compile, env: Option<&Path>) -> Res<(Gpu, Scene, u32, Limits)> {
     let t = Instant::now();
     let tell = |what: &str| if o.times { eprintln!("{:8.1} ms  {what}", t.elapsed().as_secs_f64() * 1e3) };
@@ -282,6 +287,10 @@ fn open_with_sky(o: &Options, compile: Compile, env: Option<&Path>) -> Res<(Gpu,
     });
     let sky = sky?;
     let mut gpu=gpu?;
+    // Apply the adapter limit before choosing source mips, including on a
+    // retry after counting geometry. Do not change the output frame size.
+    let requested = o.texture_pixels;
+    let o = &card_options(o, gpu.device.limits().max_texture_dimension_2d);
     let available=headroom(&gpu);
     let (_,first)=budget_with_available(o,available)?;
     let model=load(&o.file,compile,first)?;
@@ -295,6 +304,9 @@ fn open_with_sky(o: &Options, compile: Compile, env: Option<&Path>) -> Res<(Gpu,
     let (edge,limits)=budget_with_available(o,available)?;
     check_model_allocation(&mut model,at,limits.texture_bytes)?;
     check_gpu_texture_support(&gpu,&model)?;
+    if requested > limits.texture_pixels {
+        model.notes.push(format!("texture max {requested} reduced to {} by the card's dimension limit", limits.texture_pixels));
+    }
     model.notes.push(budget_note(o,available,limits));
     gpu.set_sky(sky, edge);
     let scene = gpu.load(model, at, None)?;
@@ -719,13 +731,32 @@ mod texture_budget_tests {
         assert!(reload_budget(&o,edge,o.size,1000<<20,None).is_err());
     }
     #[test]
+    fn high_resolution_request_respects_card_before_decode() {
+        let original = opt(&["a.glb", "--texture-max", "16k", "--size", "1024x512"]).unwrap();
+        let available = card_options(&original, 8192);
+        let (edge, limits) = budget(&available).unwrap();
+        assert_eq!(limits.texture_pixels, 8192);
+        assert_eq!(original.texture_pixels, 16384);
+        assert_eq!(available.size, original.size);
+        assert_eq!(reload_budget(&available, edge, available.size, 10 << 20, None).unwrap().texture_pixels, 8192);
+        assert_eq!(card_options(&available, 16384).texture_pixels, 8192);
+    }
+    #[test]
     fn texture_cap_is_independent_of_screen_size() {
         let o=opt(&["a.glb"]).unwrap();
         assert_eq!(o.size,(1280,720));
         assert_eq!(budget(&o).unwrap().1.texture_pixels,4096);
         let o=opt(&["a.glb","--size","640x480","--texture-max","2k"]).unwrap();
         assert_eq!(budget(&o).unwrap().1.texture_pixels,2048);
-        assert!(opt(&["a.glb","--texture-max","8k"]).is_err());
+        for (label, size) in [("8k", 8192), ("16k", 16384)] {
+            let o = opt(&["a.glb", "--size", "320x240", "--texture-max", label]).unwrap();
+            assert_eq!(budget(&o).unwrap().1.texture_pixels, size);
+            let reduced = reload_budget(&o, 512, o.size, 200 << 20, Some(60 << 20)).unwrap();
+            assert_eq!(reduced.texture_pixels, size);
+            assert_eq!(reduced.texture_bytes, 60 << 20);
+        }
+        assert!(opt(&["a.glb", "--texture-max", "32k"]).is_err());
+        assert!(opt(&["a.glb", "--size", "16384x1024"]).is_err());
     }
 }
 

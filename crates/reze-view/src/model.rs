@@ -802,7 +802,12 @@ fn share_embedded(jobs: &mut Vec<(usize, Role)>, looks: &mut [Look], d: &Doc) {
 
 impl Model {
     pub fn load(file: Vec<u8>, dir: &Path, limits: Limits) -> Res<Model> {
-        let d = Doc::parse(file, dir)?;
+        Self::from_doc(Doc::parse(file, dir)?, dir, limits).map(|(model, _)| model)
+    }
+
+    /// Load a document already inspected by a caller such as film. Return its
+    /// JSON for scene extensions and release the source buffers after loading.
+    pub fn from_doc(d: Doc, dir: &Path, limits: Limits) -> Res<(Model, Value)> {
         let j = &d.json;
         let mut notes = d.ignored();
         let mut jobs = Vec::new();
@@ -959,7 +964,7 @@ impl Model {
         notes.extend(more);
         notes.sort();
         notes.dedup();
-        Ok(Model { words, short, long, prims, materials, looks, textures, clips, notes, nodes, order, meshes, skins })
+        Ok((Model { words, short, long, prims, materials, looks, textures, clips, notes, nodes, order, meshes, skins }, d.json))
     }
 
     /// Resolve a clip by name or number. A still holds the last pose. A sequence

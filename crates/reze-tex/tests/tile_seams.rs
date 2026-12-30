@@ -62,8 +62,14 @@ fn all_named_materials_are_exact_unit_periodic() {
 #[test]
 fn baked_maps_wrap_cleanly_at_tile_borders() {
     let cases = [
+        ("canvas", 0.048),
+        ("canvas", 0.2),
         ("knit", 0.10f32),
         ("knit", 0.02),
+        ("denim", 0.004),
+        ("denim", 0.016),
+        ("denim", 0.08),
+        ("aged_brass", 0.3),
         ("brushed_steel", 0.25),
         ("brushed_steel", 0.02),
         ("wood", 1.0),

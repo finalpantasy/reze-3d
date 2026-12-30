@@ -93,6 +93,12 @@ pub enum Modifier {
         normal: [f64; 3],
     },
     Wireframe { thickness: ScalarInput },
+    /// Repeat existing UV0 tiles. Integral counts keep wrapped seams periodic.
+    TileUv {
+        count: [u32; 2],
+        #[serde(default)]
+        offset: [f64; 2],
+    },
     /// Picks triangles, then edits them in order.
     Faces {
         select: Select,

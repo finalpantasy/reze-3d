@@ -4,6 +4,7 @@
 use crate::mat::{self, Ctx, Px};
 use crate::noise::{height_to_normals, splitmix64};
 use crate::picture::Picture;
+use crate::tiles::{Normals, Surface, Tile};
 use crate::recipes::{compute_stats, generate_raw_maps, RawMaps};
 use crate::to_u8;
 use rayon::prelude::*;
@@ -16,6 +17,7 @@ use crate::mask::SegmentGrid;
 use std::sync::Arc;
 
 pub(crate) mod repaint;
+pub mod pigments;
 mod around;
 mod film;
 mod raster;
@@ -37,6 +39,7 @@ pub(crate) fn has_worn(recipe: &TextureRecipe) -> bool {
 }
 mod edge_cells;
 mod fields;
+mod image;
 use fields::{At, Projection};
 use repaint::Record;
 
@@ -83,6 +86,15 @@ pub(crate) fn norm(a: V) -> V {
         scale(a, 1.0 / l)
     } else {
         [0.0, 1.0, 0.0]
+    }
+}
+
+fn adjust(p: &mut mat::Px, rough: Option<f32>, metal: Option<f32>) {
+    if let Some(r) = rough {
+        p.r = r + (p.r - 0.55) * 0.4;
+    }
+    if let Some(m) = metal {
+        p.m = m;
     }
 }
 
@@ -133,32 +145,33 @@ pub(crate) fn mat_maps_steep(size: u32, recipe: &TextureRecipe, steep: f32) -> R
         return greyed(mat_maps_steep(size, &plain, steep));
     }
     if let Some(inner) = name.strip_prefix("dyed_") {
-        // the grey set times a linear colour, a roughness and a metal share, as the material would do it
-        let mut grey = recipe.clone();
-        if let TextureRecipe::Mat { name, colors, rough, metal, .. } = &mut grey {
-            *name = format!("tint_{inner}");
+        // Quantize the grey values exactly as a separate tint tile would.
+        // Each of the 256 possible bytes has one final color and gloss, so
+        // the two tint passes can write the final pixels and collect stats once.
+        let mut plain = recipe.clone();
+        if let TextureRecipe::Mat { name, colors, rough, metal, .. } = &mut plain {
+            *name = inner.to_string();
             colors.clear();
             (*rough, *metal) = (None, None);
         }
-        let mut maps = mat_maps(size, &grey);
         let dye = colors.first().copied().unwrap_or([1.0; 3]);
-        maps.albedo_rgb.par_chunks_mut(3).for_each(|p| {
-            for (x, d) in p.iter_mut().zip(dye) {
-                // plain paint is one flat colour
-                let was = if crate::mat_vehicle::flat(inner) { 1.0 } else { crate::noise::srgb_to_linear(*x as f32 / 255.0) };
-                *x = to_u8(crate::noise::linear_to_srgb(was * d));
-            }
+        let flat = crate::mat_vehicle::flat(inner);
+        let rgb: [[u8; 3]; 256] = std::array::from_fn(|i| {
+            let light = if flat { 1.0 } else { crate::noise::srgb_to_linear(i as f32 / 255.0) };
+            dye.map(|d| to_u8(crate::noise::linear_to_srgb(light * d)))
         });
-        let by = |x: u8, k: Option<f32>| (x as f32 * k.unwrap_or(1.0)).round().clamp(0.0, 255.0) as u8;
-        maps.orm_rgb.par_chunks_mut(3).for_each(|o| (o[1], o[2]) = (by(o[1], *rough), by(o[2], *metal)));
-        maps.stats = compute_stats(&maps.albedo_rgb, &maps.normal_rgb, &maps.orm_rgb);
-        return maps;
+        let by = |v: u8, k: Option<f32>| (v as f32 * k.unwrap_or(1.0)).round().clamp(0.0, 255.0) as u8;
+        let gloss: [u8; 256] = std::array::from_fn(|i| by(i as u8, *rough));
+        let metal = by(255, *metal);
+        return tint_maps(mat_maps(size, &plain), |g| rgb[g as usize], |r| (gloss[r as usize], metal));
     }
     let s = size as usize;
     let info = mat::info(name).unwrap_or(&mat::ALL[mat::ALL.len() - 3]);
     let ctx = context(size, info, colors, *repeat, *seed);
     // A missing picture shows as magenta; the script checks the file before it gets here.
-    let picture = (name == "image").then(|| Picture::load(path.as_deref().unwrap_or("")).ok());
+    let picture = (name == "image").then(|| {
+        Picture::load(path.as_deref().unwrap_or("")).ok().map(|p| image::prepare(p, s))
+    });
     // Plain paint samples the same six lattices across the tile. Bound their
     // size even for extreme user repeats and leave tiny previews on the scalar path.
     let (grain, cloud) = (ctx.n(0.004) as usize, ctx.n(0.25) as usize);
@@ -169,14 +182,20 @@ pub(crate) fn mat_maps_steep(size: u32, recipe: &TextureRecipe, steep: f32) -> R
     let sample = |i: usize, a: &mut [u8], o: &mut [u8]| {
         let (x, y) = (i % s, i / s);
         let mut p = match &picture {
-            Some(Some(p)) => {
-                let tall = (p.w as f32 / p.h as f32).round().max(1.0);
-                // Picture::sample wraps at pixel edges. Sample the output
-                // centers before repeating, so 1:1 maps keep every texel.
-                let u = (x as f32 + 0.5) / s as f32;
-                let v = (y as f32 + 0.5) / s as f32;
-                let c = p.sample(u, v * tall);
-                Px { c: [c[0], c[1], c[2]], h: 0.5, r: 0.6, m: 0.0 }
+            Some(Some((p, tall))) => {
+                // When each row of a repeat aligns, the center tap is the
+                // source pixel itself. Otherwise interpolate between centers.
+                let tall = *tall;
+                let color = if p.w == s && p.h * tall as usize == s {
+                    let [r, g, b, _] = p.rgba[(y % p.h) * s + x];
+                    [r, g, b].map(|x| x as f32 / 255.0)
+                } else {
+                    let u = (x as f32 + 0.5) / s as f32;
+                    let v = (y as f32 + 0.5) / s as f32;
+                    let [r, g, b, _] = p.sample(u, v * tall);
+                    [r, g, b]
+                };
+                Px { c: color, h: 0.5, r: 0.6, m: 0.0 }
             }
             Some(None) => Px { c: [1.0, 0.0, 1.0], h: 0.5, r: 0.5, m: 0.0 },
             None => match &paint {
@@ -185,12 +204,7 @@ pub(crate) fn mat_maps_steep(size: u32, recipe: &TextureRecipe, steep: f32) -> R
                 None => mat::texel(info.name, &ctx, x as f32 / s as f32, y as f32 / s as f32),
             },
         };
-        if let Some(r) = rough {
-            p.r = r + (p.r - 0.55) * 0.4;
-        }
-        if let Some(m) = metal {
-            p.m = *m;
-        }
+        adjust(&mut p, *rough, *metal);
         a.copy_from_slice(&p.c.map(to_u8));
         o.copy_from_slice(&[255, to_u8(p.r.clamp(0.03, 0.98)), to_u8(p.m)]);
         p.h.clamp(0.0, 1.0)
@@ -252,7 +266,11 @@ fn shade_hollows(orm_rgb: &mut [u8], height: &[f32], s: usize, info: &mat::Info)
 
 /// A grey set any paint colour can tint: brightness around 0.9, roughness around 0.75, metal 1,
 /// so the material factors give the colour, the gloss and whether it is metal.
-fn greyed(mut raw: RawMaps) -> RawMaps {
+fn greyed(raw: RawMaps) -> RawMaps {
+    tint_maps(raw, |g| [g; 3], |r| (r, 255))
+}
+
+fn tint_maps(mut raw: RawMaps, color: impl Fn(u8) -> [u8; 3], finish: impl Fn(u8) -> (u8, u8)) -> RawMaps {
     // Summing millions of normalized samples in f32 can stop counting them
     // altogether. Accumulate byte values exactly, including the 3:6:1 weights.
     let n = (raw.albedo_rgb.len() / 3).max(1) as f64;
@@ -264,25 +282,22 @@ fn greyed(mut raw: RawMaps) -> RawMaps {
     let gain = 0.9 / mean.max(0.02 * 10.0 * 255.0);
     for p in raw.albedo_rgb.chunks_exact_mut(3) {
         let g = to_u8(lum(p) as f32 * gain);
-        p.fill(g);
+        p.copy_from_slice(&color(g));
     }
     for p in raw.orm_rgb.chunks_exact_mut(3) {
-        p[1] = to_u8(0.75 + (p[1] as f32 - rough) / 255.0);
-        p[2] = 255;
+        let r = to_u8(0.75 + (p[1] as f32 - rough) / 255.0);
+        (p[1], p[2]) = finish(r);
     }
     raw.stats = compute_stats(&raw.albedo_rgb, &raw.normal_rgb, &raw.orm_rgb);
     raw
 }
 
-/// Metres one tile of a recipe covers.
-fn repeat_of(r: &TextureRecipe) -> f32 {
-    match r {
-        TextureRecipe::Mat { repeat, .. } => *repeat,
-        TextureRecipe::Surface { scale, .. } => scale.unwrap_or(1.0),
-        TextureRecipe::Composite { base, .. } | TextureRecipe::Finish { base, .. } => repeat_of(base),
-        _ => 1.0,
+/// Coats may contain either a complete finish or a plain tile.
+fn parts(recipe: &TextureRecipe) -> (&TextureRecipe, &[Layer], &[Mark]) {
+    match recipe {
+        TextureRecipe::Finish { base, layers, marks, .. } => (base, layers, marks),
+        base => (base, &[], &[]),
     }
-    .clamp(0.005, 50.0)
 }
 
 pub(crate) fn noise3(p: V, seed: u64) -> f32 {
@@ -491,7 +506,7 @@ struct Point {
 }
 
 struct Scene<'a> {
-    tile: std::sync::Arc<RawMaps>,
+    tile: Arc<Tile>,
     tile_size: usize,
     repeat: f32,
     lo: V,
@@ -532,8 +547,7 @@ struct Sampler<'a> {
     tile_size: usize,
     repeat: f32,
     albedo: &'a [u8],
-    normal: &'a [u8],
-    orm: &'a [u8],
+    surface: Option<&'a Surface>,
 }
 
 impl Sampler<'_> {
@@ -548,7 +562,8 @@ impl Sampler<'_> {
         };
         let (x0, x1, tx) = axis(u);
         let (y0, y1, ty) = axis(v);
-        let offsets = [y0 * s + x0, y0 * s + x1, y1 * s + x0, y1 * s + x1].map(|i| i * 3);
+        let pixels = [y0 * s + x0, y0 * s + x1, y1 * s + x0, y1 * s + x1];
+        let (a, b, c, d) = ((y0 * s + x0) * 3, (y0 * s + x1) * 3, (y1 * s + x0) * 3, (y1 * s + x1) * 3);
         // A multiplication by the reciprocal differs by one ulp for some
         // bytes. Tabulate the 256 divisions used by the reference sampler.
         const UNIT: [f32; 256] = {
@@ -561,30 +576,42 @@ impl Sampler<'_> {
             v
         };
         let sample = |map: &[u8]| {
-            // A repaint needs just two RGB pairs. Only the last column
-            // crosses the seam. A full pass shares four offsets across maps.
-            if !FULL && x1 != 0 {
-                let [upper, lower] = [offsets[0], offsets[2]].map(|i| {
-                    <&[u8; 6]>::try_from(&map[i..i + 6]).unwrap()
-                });
-                return [0, 1, 2].map(|k| {
-                    let [a, b, c, d] = [upper[k], upper[k + 3], lower[k], lower[k + 3]]
-                        .map(|x| UNIT[x as usize]);
-                    lerp(lerp(a, b, tx), lerp(c, d, tx), ty)
-                });
-            }
-            let texels = offsets.map(|i| <&[u8; 3]>::try_from(&map[i..i + 3]).unwrap());
-            [0, 1, 2].map(|k| {
-                let [a, b, c, d] = texels.map(|p| UNIT[p[k] as usize]);
-                lerp(lerp(a, b, tx), lerp(c, d, tx), ty)
-            })
+            // Interpolate the four registered RGB taps directly. Avoid
+            // rebuilding a temporary array of references for every channel.
+            let filter = |a: &[u8; 3], b: &[u8; 3], c: &[u8; 3], d: &[u8; 3]| {
+                let channel = |k: usize| {
+                    let top = lerp(UNIT[a[k] as usize], UNIT[b[k] as usize], tx);
+                    let bottom = lerp(UNIT[c[k] as usize], UNIT[d[k] as usize], tx);
+                    lerp(top, bottom, ty)
+                };
+                [channel(0), channel(1), channel(2)]
+            };
+            let rgb = |i: usize| <&[u8; 3]>::try_from(&map[i..i + 3]).unwrap();
+            filter(rgb(a), rgb(b), rgb(c), rgb(d))
         };
         let color = sample(self.albedo);
-        if FULL {
-            [color, sample(self.orm), sample(self.normal)]
-        } else {
+        if !FULL {
             // Repaint pages already contain the finished normal and ORM.
-            [color, [0.0; 3], [0.0; 3]]
+            return [color, [0.0; 3], [0.0; 3]];
+        }
+        match self.surface.expect("full samples include surface data") {
+            Surface::Maps { normal, orm } => [color, sample(orm), sample(normal)],
+            Surface::Coating { normal, ao, metal, rough } => {
+                let [a, b, c, d] = pixels.map(|i| UNIT[rough[i] as usize]);
+                let r = lerp(lerp(a, b, tx), lerp(c, d, tx), ty);
+                let orm = [UNIT[*ao as usize], r, UNIT[*metal as usize]];
+                let n = match normal {
+                    Normals::Flat(p) => p.map(|v| UNIT[v as usize]),
+                    Normals::Indexed { rgb, indices } => {
+                        let texels = pixels.map(|i| rgb[indices[i] as usize]);
+                        [0, 1, 2].map(|k| {
+                            let [a, b, c, d] = texels.map(|p| UNIT[p[k] as usize]);
+                            lerp(lerp(a, b, tx), lerp(c, d, tx), ty)
+                        })
+                    }
+                };
+                [color, orm, n]
+            }
         }
     }
 
@@ -634,7 +661,7 @@ impl Scene<'_> {
     fn sampler(&self) -> Sampler<'_> {
         Sampler {
             tile_size: self.tile_size, repeat: self.repeat, albedo: &self.tile.albedo_rgb,
-            normal: &self.tile.normal_rgb, orm: &self.tile.orm_rgb,
+            surface: Some(&self.tile.surface),
         }
     }
 
@@ -654,8 +681,10 @@ impl Scene<'_> {
         if self.layers.is_empty() {
             return q;
         }
-        let edge = self.out.near(p).max(0.0);
-        let hollow = self.inner.near(p).max(0.0);
+        // A narrow mask can leave most of a part bare. Look up each edge
+        // distance at most once and only for an effect that reaches it.
+        let edge = std::cell::LazyCell::new(|| self.out.near(p).max(0.0));
+        let hollow = std::cell::LazyCell::new(|| self.inner.near(p).max(0.0));
         let h_span = self.hi[1] - self.lo[1];
         let low = if h_span > 1e-4 {
             1.0 - ((p[1] - self.lo[1]) / h_span).clamp(0.0, 1.0)
@@ -670,8 +699,10 @@ impl Scene<'_> {
                 inked = inked.max(c.marks.min(self.stamps.len()));
                 if c.letters && self.worn.is_some() {
                     printed = printed.max(c.field.at(p, n));
+                }                let k = c.field.at(p, n);
+                if k > 0.0 {
+                    q = self.masked((c, k), q.clone(), q, p, n, record);
                 }
-                q = self.masked(c, q.clone(), q, p, n, record);
                 if last == Some(i) {
                     self.ink(&mut q, p, n, inked..self.stamps.len());
                 }
@@ -704,9 +735,18 @@ impl Scene<'_> {
                 }
                 continue;
             }
-            let before = coat.map(|_| q.clone());
+            // Evaluate an effect's mask before running noise, rust and
+            // occlusion. Keep every positive weight, including soft edges.
+            let before = if let Some(c) = coat {
+                let k = c.field.at(p, n);
+                if k == 0.0 { continue; }
+                Some(((c, k), q.clone()))
+            } else {
+                None
+            };
             match l.kind.as_str() {
                 "wear" => {
+                    let edge = *edge;
                     let solid = !self.painted() && q.m < 0.5 && l.color.is_none() && self.scanned;
                     let k = effects::wear(at, edge, a, seed, solid);
                     if k > 0.0 {
@@ -728,6 +768,7 @@ impl Scene<'_> {
                     }
                 }
                 "dirt" => {
+                    let hollow = *hollow;
                     let (k, fine) = effects::dirt(at, n, hollow, low, q.ao, self.scanned, a, seed);
                     if k > 0.0 {
                         let col = l.color.unwrap_or([0.27, 0.2, 0.13]);
@@ -745,6 +786,7 @@ impl Scene<'_> {
                     q.ao *= 1.0 - 0.3 * hollow * a;
                 }
                 "grime" => {
+                    let hollow = *hollow;
                     let hid = self.hidden.as_ref().map_or(0.0, |h| h.at(p, n));
                     let cloud = at.field(0.13, 5, seed);
                     let mottle = at.field(0.018, 4, seed + 1);
@@ -782,6 +824,8 @@ impl Scene<'_> {
                     q.ao *= 1.0 - a * k;
                 }
                 "rust" => {
+                    let edge = *edge;
+                    let hollow = *hollow;
                     let big = at.field(0.11, 5, seed);
                     let fine = at.field(0.01, 4, seed + 1);
                     let v = edge * 0.3 + hollow * 0.45 + low.powi(2) * 0.25
@@ -790,7 +834,7 @@ impl Scene<'_> {
                     let k = sm(0.62 - 0.62 * a, 0.68 - 0.62 * a, v);
                     // thin brown runs that start under an edge or a rusty spot and fade downward
                     let stain = if k == 1.0 { 0.0 } else {
-                        effects::run_down(&self.out, at, n, a, seed + 2) * (1.0 - k)
+                        effects::run_down(&self.out, at, n, a, seed, self.hi[1]) * (1.0 - k)
                     };
                     q.c = record.mix(q.c, mix_rust(stain), (stain * 1.1).min(0.88));
                     q.r = lerp(q.r, 0.72, stain);
@@ -813,6 +857,7 @@ impl Scene<'_> {
                     }
                 }
                 "dust" => {
+                    let hollow = *hollow;
                     // settles on what faces up: tops, ledges, the upper side of every bump
                     let up = sm(0.55, 0.92, n[1]);
                     let soft = at.field(0.09, 4, seed) - 0.5;
@@ -851,7 +896,7 @@ impl Scene<'_> {
                 }
                 _ => {}
             }
-            if let (Some(c), Some(before)) = (coat, before) {
+            if let Some((c, before)) = before {
                 q = self.masked(c, before, q, p, n, record);
             }
         }
@@ -885,11 +930,7 @@ impl Scene<'_> {
     }
 
     /// The point after a layer, taken back to `before` where the mask leaves it bare.
-    fn masked(&self, coat: &Masked, before: Point, q: Point, p: V, n: V, record: &mut Record<'_>) -> Point {
-        let k = coat.field.at(p, n);
-        if k <= 0.0 {
-            return before;
-        }
+    fn masked(&self, (coat, k): (&Masked, f32), before: Point, q: Point, p: V, n: V, record: &mut Record<'_>) -> Point {
         let on = match &coat.look {
             Some(look) => look.shade(p, n),
             None => q,
@@ -944,7 +985,7 @@ fn painted_scan(name: &str) -> bool {
 /// This is also the substrate flag passed to the GPU.
 pub fn painted_metal(base: &TextureRecipe) -> bool {
     let TextureRecipe::Mat { name, path, .. } = base else { return false };
-    matches!(name.as_str(), "paint" | "lacquer")
+    matches!(name.as_str(), "paint" | "lacquer" | "cracked_paint" | "dyed_cracked_paint")
         || enamel_or_powder(name)
         || (name == "scan" && path.as_deref().and_then(|p| p.rsplit('/').next()).is_some_and(painted_scan))
 }
@@ -965,15 +1006,25 @@ pub(crate) fn changed_wear(recipe: &TextureRecipe) -> bool {
     })
 }
 
+/// Only active rust layers need a new bake after the runoff change.
+pub(crate) fn rust_runs(recipe: &TextureRecipe) -> bool {
+    let TextureRecipe::Finish { layers, .. } = recipe else { return false };
+    layers.iter().any(|layer| {
+        if let Some(look) = layer.coat.as_ref().and_then(|coat| coat.look.as_deref()) {
+            return rust_runs(look);
+        }
+        layer.kind == "rust" && layer.amount.is_finite() && layer.amount > 0.0
+    })
+}
+
 /// Everything the points of one mesh need to know about their look.
 fn prepare<'a>(
     mesh: &MeshData,
     size: u32,
-    base: &TextureRecipe,
-    layers: &'a [Layer],
-    marks: &[Mark],
+    recipe: &'a TextureRecipe,
     seed: u64,
 ) -> RezeResult<Scene<'a>> {
+    let (base, layers, marks) = parts(recipe);
     for l in layers {
         if !["wear", "worn", "dirt", "grime", "dust", "rust", "wet", "shade", "vary"].contains(&l.kind.as_str()) && !WATERS.contains(&l.kind.as_str()) && l.coat.as_ref().is_none_or(|c| c.look.is_none()) {
             return Err(RezeError::invalid(format!("layer \"{}\": use wear, worn, dirt, grime, dust, rust, wet or shade", l.kind)));
@@ -993,7 +1044,7 @@ fn prepare<'a>(
     } else {
         (Vec::new(), Vec::new())
     };
-    let tile_size = size.clamp(512, 4096);
+    let tile_size = size.clamp(512, crate::MAX_TEXTURE_SIZE);
     // Coats on this one mesh have the same scale, seed and frame of reference.
     // Prepare each distinct look once, keeping a separate field for each mask.
     let mut looks = Vec::new();
@@ -1015,7 +1066,7 @@ fn prepare<'a>(
     Ok(Scene {
         tile: crate::tiles::tile(tile_size, base),
         tile_size: tile_size as usize,
-        repeat: repeat_of(base),
+        repeat: recipe.tile_repeat_m(),
         lo,
         hi,
         out: Edges::new(out, reach),
@@ -1047,10 +1098,7 @@ fn coat<'a>(
         if let Some((_, prepared)) = looks.iter().find(|(key, _)| *key == recipe) {
             return Ok(Arc::clone(prepared));
         }
-        let prepared = Arc::new(match recipe {
-            TextureRecipe::Finish { base, layers, marks } => prepare(mesh, size, base, layers, marks, seed)?,
-            base => prepare(mesh, size, base, &[], &[], seed)?,
-        });
+        let prepared = Arc::new(prepare(mesh, size, recipe, seed)?);
         looks.push((recipe, Arc::clone(&prepared)));
         Ok(prepared)
     }).transpose()?;
@@ -1114,12 +1162,11 @@ fn grow_islands(covered: &mut [bool], s: usize, mut copy: impl FnMut(usize, usiz
 pub(crate) fn bake(
     mesh: &MeshData,
     size: u32,
-    base: &TextureRecipe,
-    layers: &[Layer],
-    marks: &[Mark],
+    recipe: &TextureRecipe,
     seed: u64,
     cache: Option<&dyn repaint::PaintCache>,
 ) -> RezeResult<RawMaps> {
+    let (base, layers, _) = parts(recipe);
     if mesh.uvs.len() != mesh.positions.len() {
         return Err(RezeError::texture("this mesh has no UVs to bake into; unwrap it first"));
     }
@@ -1139,10 +1186,10 @@ pub(crate) fn bake(
     // An empty page index goes straight to the usual single raster pass.
     if let Some(store) = cache.filter(|c| c.has_blocks(strips::count(side))) {
         let mut output = on(Work::Bake, || strips::Output::new(mesh, side, false));
-        let tile = size.clamp(512, 4096);
+        let tile = size.clamp(512, crate::MAX_TEXTURE_SIZE);
         let color = on(Work::Maps, || crate::tiles::pigment(tile, base, || repaint::color(tile, base)));
         let sample = Sampler {
-            tile_size: tile as usize, repeat: repeat_of(base), albedo: &color, normal: &[], orm: &[],
+            tile_size: tile as usize, repeat: recipe.tile_repeat_m(), albedo: &color, surface: None,
         };
         let reused = on(Work::Bake, || output.visit(mesh, |block, hits, strip| {
             let Some(bytes) = store.read(block) else { return false };
@@ -1165,7 +1212,7 @@ pub(crate) fn bake(
         if reused != 0 { partial = Some((output, store, reused)); }
     }
 
-    let scene = on(Work::Maps, || prepare(mesh, size, base, layers, marks, seed))?;
+    let scene = on(Work::Maps, || prepare(mesh, size, recipe, seed))?;
     let start = std::time::Instant::now();
     let mut output = if let Some((output, store, reused)) = partial {
         for _ in 0..reused { store.reused(); }
@@ -1291,6 +1338,40 @@ mod tests {
     }
 
     #[test]
+    fn baking_a_dye_matches_the_quantized_grey_set_and_material_factors() {
+        for (name, color, rough, metal) in [
+            ("paint", [0.01f32, 0.57, 1.0], Some(0.0f32), Some(1.0f32)),
+            ("wood", [0.0, 0.31, 0.07], None, Some(0.0)),
+            ("enamel_paint", [0.17, 0.93, 0.04], Some(0.55), Some(0.4)),
+            ("tire_rubber", [1.0; 3], Some(0.85), None),
+        ] {
+            let tint = serde_json::from_value(serde_json::json!({
+                "kind": "mat", "name": format!("tint_{name}"), "repeat": 0.4, "seed": 21,
+            })).unwrap();
+            let dyed = serde_json::from_value(serde_json::json!({
+                "kind": "mat", "name": format!("dyed_{name}"), "repeat": 0.4, "seed": 21,
+                "colors": [color], "rough": rough, "metal": metal,
+            })).unwrap();
+            let mut reference = mat_maps(65, &tint);
+            for p in reference.albedo_rgb.chunks_exact_mut(3) {
+                for (v, dye) in p.iter_mut().zip(color) {
+                    let g = if crate::mat_vehicle::flat(name) { 1.0 } else { crate::noise::srgb_to_linear(*v as f32 / 255.0) };
+                    *v = to_u8(crate::noise::linear_to_srgb(g * dye));
+                }
+            }
+            for p in reference.orm_rgb.chunks_exact_mut(3) {
+                p[1] = (p[1] as f32 * rough.unwrap_or(1.0)).round() as u8;
+                p[2] = (p[2] as f32 * metal.unwrap_or(1.0)).round() as u8;
+            }
+            let actual = mat_maps(65, &dyed);
+            assert_eq!(reference.albedo_rgb, actual.albedo_rgb, "{name}");
+            assert_eq!(reference.normal_rgb, actual.normal_rgb, "{name}");
+            assert_eq!(reference.orm_rgb, actual.orm_rgb, "{name}");
+            assert_eq!(actual.stats, compute_stats(&reference.albedo_rgb, &reference.normal_rgb, &reference.orm_rgb));
+        }
+    }
+
+    #[test]
     fn tint_keeps_the_dark_floor_and_the_roughness_contrast() {
         let tile = greyed(RawMaps {
             albedo_rgb: vec![0, 0, 0, 2, 2, 2],
@@ -1327,6 +1408,36 @@ mod tests {
         assert_eq!(tile.orm_rgb, [255, 128, 51].repeat(4));
         assert_eq!(tile.normal_rgb, [128, 128, 255].repeat(4));
         assert_eq!(image_tile(2, 1, &rgb[..6], 2).albedo_rgb, rgb[..6].repeat(2));
+    }
+
+    #[test]
+    fn image_tile_reduction_keeps_one_texel_threads_at_every_phase() {
+        // Four bands of identical thread count with four positions in each
+        // output pixel. A center tap would alternate solid black and grey.
+        let threads: Vec<u8> = (0..16).flat_map(|y| {
+            (0..16).flat_map(move |x| [if x % 4 == y / 4 { 255 } else { 0 }; 3])
+        }).collect();
+        let tile = image_tile(16, 16, &threads, 4);
+        // One quarter white in linear light.
+        assert_eq!(tile.albedo_rgb, [137; 48]);
+        assert_eq!(tile.orm_rgb, [255, 128, 51].repeat(16));
+        assert_eq!(tile.normal_rgb, [128, 128, 255].repeat(16));
+    }
+
+    #[test]
+    fn image_tile_reduction_weights_partial_texels_and_repeats_rows() {
+        let mut stripe = [0u8; 13 * 3];
+        stripe[3 * 3] = 255;
+        // Pixel 3 contributes one quarter to the first 3.25-pixel footprint
+        // and three quarters to the next. A one-row source repeats vertically.
+        let red = |n: f32| to_u8(crate::noise::linear_to_srgb(n / 13.0));
+        let row = [red(1.), 0, 0, red(3.), 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(image_tile(13, 1, &stripe, 4).albedo_rgb, row.repeat(4));
+        let col: Vec<u8> = row.chunks_exact(3).flat_map(|p| p.repeat(4)).collect();
+        assert_eq!(image_tile(1, 13, &stripe, 4).albedo_rgb, col);
+        let woven: Vec<u8> = (0..8).flat_map(|y| [if y == 0 { 255 } else { 0 }; 16 * 3]).collect();
+        let expected = [[137; 12], [0; 12]].concat().repeat(2);
+        assert_eq!(image_tile(16, 8, &woven, 4).albedo_rgb, expected);
     }
 
     #[test]
@@ -1444,6 +1555,40 @@ mod tests {
     }
 
     #[test]
+    fn all_map_channels_match_centered_bilinear_filtering() {
+        for s in [1usize, 5, 16] {
+            let pattern = |m: usize| (0..s * s * 3).map(|i| (m * i + 17) as u8).collect::<Vec<_>>();
+            let (c, o, n) = (pattern(37), pattern(83), pattern(167));
+            let surface = Surface::Maps { normal: n.clone(), orm: o.clone() };
+            let sampler = Sampler { tile_size: s, repeat: 1.0, albedo: &c, surface: Some(&surface) };
+            // Include the last column, last row, both seams and every channel.
+            for y in 0..s {
+                for x in 0..s {
+                    for (tx, ty) in [(0.0, 0.0), (0.125, 0.25), (0.375, 0.375)] {
+                        let uv = |i: usize, t: f32| (i as f32 + 0.5 + t) / s as f32;
+                        let (u, v) = (uv(x, tx), uv(y, ty));
+                        let ref_map = |data: &[u8]| {
+                            let at = |i: usize, j: usize, k: usize| {
+                                data[((j % s) * s + i % s) * 3 + k] as f32 / 255.
+                            };
+                            let a = u * s as f32 - 0.5 - x as f32;
+                            let b = v * s as f32 - 0.5 - y as f32;
+                            [0, 1, 2].map(|k| {
+                                let row = |j| lerp(at(x, j, k), at(x + 1, j, k), a);
+                                lerp(row(y), row(y + 1), b).to_bits()
+                            })
+                        };
+                        let expected = [ref_map(&c), ref_map(&o), ref_map(&n)];
+                        let full = sampler.tap::<true>(u, v);
+                        assert_eq!(full.map(|rgb| rgb.map(f32::to_bits)), expected, "{s} {u} {v}");
+                        assert_eq!(sampler.tap::<false>(u, v), [full[0], [0.; 3], [0.; 3]]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn all_three_maps_wrap_at_the_same_seam() {
         let mut tile = brick_scan_tile(16);
         for (i, x) in tile.normal_rgb.iter_mut().enumerate() {
@@ -1476,13 +1621,75 @@ mod tests {
     }
 
     #[test]
+    fn level_tiles_keep_every_roughness_texel_and_all_wrapped_samples() {
+        let maps = || {
+            let mut m = brick_scan_tile(7);
+            for (i, p) in m.orm_rgb.chunks_exact_mut(3).enumerate() {
+                p.copy_from_slice(&[235, (31 * i) as u8, 97]);
+            }
+            for p in m.normal_rgb.chunks_exact_mut(3) { p.copy_from_slice(&[127, 129, 254]); }
+            m
+        };
+        let tile = Tile::from(maps());
+        let Surface::Coating { normal: Normals::Flat(_), rough, .. } = &tile.surface else { panic!("constant planes retained") };
+        assert_eq!(rough.len(), 49);
+        let full = maps();
+        let surface = Surface::Maps { normal: full.normal_rgb, orm: full.orm_rgb };
+        let linear = Sampler { tile_size: 7, repeat: 0.5, albedo: &tile.albedo_rgb, surface: Some(&surface) };
+        let compact = Sampler { surface: Some(&tile.surface), ..linear };
+        for i in -30..=30 {
+            let (u, v) = (i as f32 / 14., i as f32 / 23.);
+            assert_eq!(compact.tap::<true>(u, v), linear.tap::<true>(u, v));
+        }
+        for i in 0..3 {
+            let mut map = maps();
+            let channel = match i {
+                0 => map.normal_rgb.last_mut().unwrap(),
+                1 => &mut map.orm_rgb[48 * 3],
+                _ => map.orm_rgb.last_mut().unwrap(),
+            };
+            *channel -= 1;
+            assert!(matches!(Tile::from(map).surface, Surface::Maps { .. }));
+        }
+    }
+
+    #[test]
+    fn indexed_normals_sample_exactly_and_collisions_keep_the_full_maps() {
+        let maps = || {
+            let mut m = brick_scan_tile(16);
+            for (i, p) in m.normal_rgb.chunks_exact_mut(3).enumerate() {
+                p.copy_from_slice(&[120 + (i / 16) as u8, 120 + (i % 16) as u8, 254 + (i & 1) as u8]);
+            }
+            for p in m.orm_rgb.chunks_exact_mut(3) { p[0] = 255; p[2] = 1; }
+            m
+        };
+        let tile = Tile::from(maps());
+        let Surface::Coating { normal: Normals::Indexed { indices, .. }, .. } = &tile.surface
+            else { panic!("expected indexed normals") };
+        assert_eq!(indices.len(), 256);
+        let full = maps();
+        let surface = Surface::Maps { normal: full.normal_rgb, orm: full.orm_rgb };
+        let linear = Sampler { tile_size: 16, repeat: 1., albedo: &tile.albedo_rgb, surface: Some(&surface) };
+        let indexed = Sampler { surface: Some(&tile.surface), ..linear };
+        for i in -255..=255 {
+            let (u, v) = (i as f32 / 129., i as f32 / 93.);
+            assert_eq!(indexed.tap::<true>(u, v), linear.tap::<true>(u, v));
+        }
+        for p in [[136, 120, 254], [120, 136, 254], [120, 120, 255]] {
+            let mut map = maps();
+            map.normal_rgb[255 * 3..].copy_from_slice(&p);
+            assert!(matches!(Tile::from(map).surface, Surface::Maps { .. }));
+        }
+    }
+
+    #[test]
     fn projection_matches_wrapped_coordinates_at_texel_and_tile_boundaries() {
         for side in [1usize, 7, 32] {
             let mut tile = brick_scan_tile(side);
             for (i, x) in tile.albedo_rgb.iter_mut().enumerate() { *x = (i * 139) as u8; }
+            let surface = Surface::Maps { normal: tile.normal_rgb, orm: tile.orm_rgb };
             let sampler = Sampler {
-                tile_size: side, repeat: 0.75, albedo: &tile.albedo_rgb,
-                normal: &tile.normal_rgb, orm: &tile.orm_rgb,
+                tile_size: side, repeat: 0.75, albedo: &tile.albedo_rgb, surface: Some(&surface),
             };
             let half = 0.5 / side as f32;
             for x in [-16_777_216.0, -1.0, -half, -0.0, half, 1.0 - half, 1.0, 1_000_000.25] {
@@ -1570,7 +1777,7 @@ mod tests {
                 normal_rgb: tile.normal_rgb.clone(),
                 orm_rgb: tile.orm_rgb.clone(),
                 stats: tile.stats.clone(),
-            }),
+            }.into()),
             tile_size: 16,
             repeat: 1.0,
             lo: [0.0, 0.0, 0.0],
@@ -1585,6 +1792,38 @@ mod tests {
             plain: false,
             shore: None,
             scanned: true,
+        }
+    }
+
+    #[test]
+    fn a_masked_effect_only_shades_covered_points() {
+        // Vary always records its gain when it runs, even on uniform paint.
+        let tile = brick_scan_tile(16);
+        let layer: Layer = serde_json::from_value(serde_json::json!({
+            "kind":"vary", "amount":0.9,
+            "coat":{"mask":{"ramp":{"dir":[1.0,0.0,0.0],"from":0.0,"to":1.0}}}
+        })).unwrap();
+        let layers = [layer];
+        let bare = test_scene(&tile, &[]);
+        let effect = test_scene(&tile, &layers);
+        let mut masked = test_scene(&tile, &layers);
+        let mask = &layers[0].coat.as_ref().unwrap().mask;
+        masked.coats[0] = Some(Masked {
+            field: Field::new(mask, None, &MeshData::default(), 0.001).unwrap(),
+            look: None, depth: 0.0, px: 0.001, marks: 0, letters: false,
+        });
+        let n = [0., 0., 1.];
+        for (x, weight) in [(-0.1, 0.0), (0.0, 0.0), (0.5, 0.5), (1.0, 1.0)] {
+            let p = [x, 0.25, 0.0];
+            let (a, b) = (bare.shade(p, n), effect.shade(p, n));
+            let mut ops = Vec::new();
+            let q = masked.shade_with(At::single(p), n, &mut Record(Some(&mut ops)));
+            assert_eq!(ops.is_empty(), weight == 0.0, "wasted shading at x={x}");
+            assert_eq!(q.c, lerp3(a.c, b.c, weight));
+            assert_eq!(q.r, lerp(a.r, b.r, weight));
+            if weight == 0.0 {
+                assert_eq!((q.n, q.ao, q.m), (a.n, a.ao, a.m));
+            }
         }
     }
 

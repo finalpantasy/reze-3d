@@ -103,7 +103,7 @@ fn decode_rgb(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
 
 #[test]
 fn rejects_non_pot_and_out_of_range_sizes_and_handles_extreme_params() {
-    for bad in [0, 1, 16, 32, 100, 192, 255, 300, 8192] {
+    for bad in [0, 1, 16, 32, 100, 192, 255, 300, 8191, 8193, 16384] {
         let def = TextureDef {
             id: "bad_size".into(),
             size: bad,

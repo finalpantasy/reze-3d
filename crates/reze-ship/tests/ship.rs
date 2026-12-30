@@ -46,6 +46,50 @@ fn options() -> Options {
 }
 
 #[test]
+fn zero_detail_error_terminates_with_the_exact_source() {
+    let mut d = Doc {
+        json: json!({"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"scene":0,"nodes":[{"mesh":0}]}),
+        bin: vec![],
+    };
+    ball(&mut d, 0.5, 8);
+    let bytes = d.write().unwrap();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for tolerance in [0.0, 1e-100, 1e-45] {
+            let mut profile = profile::load("engine-a").unwrap();
+            let prop = profile.kind.get_mut("prop").unwrap();
+            prop.max_error = tolerance;
+            prop.triangles = 12;
+            let done = ship(&bytes, &profile, &options()).unwrap();
+            let lods = list(&done.manifest, "lods");
+            assert_eq!(lods.len(), 1);
+            assert_eq!(lods[0]["triangles"], 48);
+            assert_eq!(lods[0]["shape_error_cm"], 0.0);
+            assert_eq!(lods[0]["largest_gap_cm"], 0.0);
+            assert!(!done.pass, "the exact source exceeds the triangle budget");
+            assert!(!done.text.contains("reduced from"));
+        }
+        send.send(()).unwrap();
+    });
+    receive.recv_timeout(std::time::Duration::from_secs(30)).expect("detail retries must stop");
+}
+
+#[test]
+fn invalid_detail_error_is_rejected_by_profiles_and_ship() {
+    let preset = profile::text("engine-a").unwrap();
+    let bytes = model();
+    for value in ["nan", "inf", "-0.01"] {
+        let text = preset.replace("max_error = 0.05", &format!("max_error = {value}"));
+        assert!(profile::parse(&text).unwrap_err().contains("max_error"));
+        let mut p = profile::load("engine-a").unwrap();
+        let prop = p.kind.get_mut("prop").unwrap();
+        prop.max_error = value.parse().unwrap();
+        prop.lods = vec![1.0];
+        assert!(ship(&bytes, &p, &options()).err().unwrap().contains("max_error"));
+    }
+}
+
+#[test]
 fn ships_levels_collision_sockets_and_clips() {
     let p = profile::load("engine-a").unwrap();
     let done = ship(&model(), &p, &options()).unwrap();

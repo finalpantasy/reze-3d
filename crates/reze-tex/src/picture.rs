@@ -24,6 +24,17 @@ fn png_frame(size: usize) -> Option<Vec<[u8; 4]>> {
 }
 
 impl Picture {
+    /// One picture per authored UV square. Sample texel centers and clamp
+    /// the footprint so resizing doesn't mix the opposite edges of a label.
+    #[inline]
+    pub(crate) fn sample_uv(&self, x: usize, y: usize, side: usize) -> [f32; 4] {
+        let coord = |i: usize, len: usize| {
+            let edge = 0.5 / len as f32;
+            ((i as f32 + 0.5) / side as f32).clamp(edge, 1.0 - edge)
+        };
+        self.sample(coord(x, self.w), coord(y, self.h))
+    }
+
     pub fn load(path: &str) -> RezeResult<Picture> {
         reze_files::used(path);
         let data = std::fs::read(path).map_err(|e| RezeError::texture(format!("picture '{path}': {e} (use a PNG or JPEG file)")))?;

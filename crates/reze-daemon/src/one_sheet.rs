@@ -577,6 +577,10 @@ pub fn pack_one_sheet(in_path: &Path, out_path: &Path, size: u32, density: f64) 
         }
     } else {
         for (ni, node) in io_model.nodes.iter().enumerate() {
+            // a node of another scene is kept in the file, but not shown
+            if !io_model.in_scene(ni) {
+                continue;
+            }
             let Some(mi) = node.mesh else { continue };
             let Some(mesh) = io_model.meshes.get(mi) else { continue };
             let xf = worlds[ni];

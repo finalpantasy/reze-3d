@@ -97,6 +97,7 @@ fn probe() -> String {
     [
         section("struct Lamp {", "struct U {"),
         section("fn rand_word()", "fn rand1()"),
+        section("fn path_chance(", "fn power2("),
         section("fn lum(", "\n"),
         r#"
 struct Settings { lamp_count: u32, size: vec2u, min_samples: u32, noise: f32 }
@@ -106,6 +107,8 @@ var<private> lamps: array<Lamp, 17>;
 var<private> halves: array<vec2u, 12>;
 @group(0) @binding(0) var<storage, read_write> results: array<vec4f>;
 "#,
+        section("fn mapped_normal(", "fn surface("),
+        section("fn relief_shadow(", "/// Light sent toward v"),
         section("struct LampPick", "/// Light from the sun"),
         section("fn quiet_pixel", "// Snapshot all rows"),
         r#"
@@ -127,6 +130,21 @@ var<private> halves: array<vec2u, 12>;
   let still = quiet_pixel(vec4f(16.0), 16.0);
   let noisy = quiet_pixel(vec4f(16.0, 16.0, 16.0, 32.0), 16.0);
   var valid = still && !noisy && !quiet_pixel(vec4f(0.0), 15.0);
+  // A faint reflection should not turn into one full-strength flash.
+  // Sweep midpoints so this checks energy and the second moment exactly.
+  let faint = 1.0 / 64.0;
+  let keep = path_chance(faint);
+  var total = 0.0;
+  var squares = 0.0;
+  for (var k = 0u; k < 64u; k++) {
+    if (f32(k) + 0.5) / 64.0 < keep {
+      let value = faint / keep;
+      total += value;
+      squares += value * value;
+    }
+  }
+  valid = valid && path_chance(0.0) == 0.0 && path_chance(1.5) == 0.95;
+  valid = valid && abs(total - 1.0) < 1e-5 && squares <= 0.125;
   // A short last group must not make equal lamps return either 32 or 2.
   u.lamp_count = 17u;
   for (var k = 0u; k < 17u; k++) {
@@ -149,6 +167,27 @@ var<private> halves: array<vec2u, 12>;
   valid = valid && quiet_patch(vec2u(0u));
   u.noise = 0.0;
   valid = valid && !quiet_pixel(vec4f(16.0), 16.0);
+  // A bilinear mixture can be shorter than either input. Preserve its
+  // direction, multiply XY by the scale, then normalize the whole vector.
+  let rgb = 1024u;
+  let short = vec3f(0.65, 0.5, 0.65);
+  let direction = normalize(vec3f(1.0, 0.0, 1.0));
+  valid = valid && distance(mapped_normal(short, 1.0, rgb), direction) < 1e-5;
+  valid = valid && distance(mapped_normal(short, -2.0, rgb), normalize(vec3f(-2.0, 0.0, 1.0))) < 1e-5;
+  valid = valid && distance(mapped_normal(vec3f(0.5), 0.0, rgb), vec3f(0.0, 0.0, 1.0)) < 1e-5;
+  // A BC5 texture stores only XY. Its blue channel must have no influence.
+  let xy = vec2f(0.8, 0.5);
+  valid = valid && distance(mapped_normal(vec3f(xy, 0.0), 1.0, 0u), vec3f(0.6, 0.0, 0.8)) < 1e-5;
+  valid = valid && distance(mapped_normal(vec3f(xy, 1.0), 1.0, 0u), vec3f(0.6, 0.0, 0.8)) < 1e-5;
+  // The 45-degree slope projects twice as much light as the surface
+  // beneath it at (3, 0, 1). The visibility curve maps 1/2 to 5/8.
+  let up = vec3f(0.0, 0.0, 1.0);
+  let grazing = normalize(vec3f(3.0, 0.0, 1.0));
+  valid = valid && abs(relief_shadow(up, direction, grazing) - 0.625) < 1e-5;
+  valid = valid && relief_shadow(up, direction, up) == 1.0;
+  valid = valid && relief_shadow(up, direction, vec3f(1.0, 0.0, 0.0)) == 0.0;
+  valid = valid && relief_shadow(up, up, grazing) == 1.0;
+  valid = valid && relief_shadow(vec3f(0.0), direction, grazing) == 1.0;
   results[id.x] = vec4f(energy / 32.0, hits, select(0.0, 1.0, valid), tail_hits);
 }
 "#,

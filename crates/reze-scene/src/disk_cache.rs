@@ -180,7 +180,8 @@ impl DiskCache {
             reserved: 0.into(), engine, path, limits,
         };
         // only its own: the names of another script say nothing about why this one makes things
-        let names = cache.read_own(&names_key()).and_then(|b| serde_json::from_slice(&b).ok());
+        // The diagnostic index is written against the pack limit, independently of entries.
+        let names = cache.read_own(&names_key(), limits.pack).and_then(|b| serde_json::from_slice(&b).ok());
         cache.lock().before = names.unwrap_or_default();
         Some(cache)
     }
@@ -191,24 +192,35 @@ impl DiskCache {
 
     /// From this script's pack, or from another one; this one then keeps it too.
     fn read(&self, key: &Key) -> Option<Vec<u8>> {
-        self.read_own(key).or_else(|| {
+        self.read_own(key, self.limits.entry).or_else(|| {
             let bytes = self.borrow(key)?;
             self.write(*key, &bytes);
             Some(bytes)
         })
     }
 
+    fn neighbors(&self) -> std::sync::MutexGuard<'_, Others> {
+        self.others.get_or_init(|| Mutex::new(Others::open(&self.path, &self.engine)))
+            .lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn borrow(&self, key: &Key) -> Option<Vec<u8>> {
-        let others = self.others.get_or_init(|| Mutex::new(Others::open(&self.path, &self.engine)));
-        let mut others = others.lock().unwrap_or_else(|e| e.into_inner());
+        let mut others = self.neighbors();
         let (file, at, len, sum) = *others.at.get(key)?;
+        if len > self.limits.entry {
+            return None;
+        }
         // its owner may have moved or cut it since: only the checked content counts
         content(others.files.get_mut(file)?, at, len, sum)
     }
 
-    fn read_own(&self, key: &Key) -> Option<Vec<u8>> {
+    fn read_own(&self, key: &Key, limit: u64) -> Option<Vec<u8>> {
         let mut pack = self.lock();
         let (at, len, sum) = *pack.at.get(key)?;
+        // Limits may have changed since the record was written.
+        if len > limit {
+            return None;
+        }
         if let Some(bytes) = content(&mut pack.file, at, len, sum) {
             pack.used.insert(*key);
             return Some(bytes);
@@ -272,7 +284,7 @@ impl DiskCache {
 
     fn maps(&self, key: &Key) -> Option<GeneratedTextureMaps> {
         let mut borrowed = false;
-        let mut read = |k: &Key| self.read_own(k).or_else(|| {
+        let mut read = |k: &Key| self.read_own(k, self.limits.entry).or_else(|| {
             borrowed = true;
             self.borrow(k)
         });
@@ -457,6 +469,7 @@ fn records(file: &mut File, size: u64, mut found: impl FnMut(Key, u64, u64, u64)
 fn content(file: &mut File, at: u64, len: u64, sum: u64) -> Option<Vec<u8>> {
     file.seek(SeekFrom::Start(at)).ok()?;
     let mut bytes = Vec::new();
+    bytes.try_reserve_exact(usize::try_from(len).ok()?).ok()?;
     file.take(len).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 == len && check(&bytes) == sum).then_some(bytes)
 }
@@ -722,7 +735,27 @@ pub fn looks() -> Option<Vec<Look>> {
 }
 
 pub(crate) fn texture(def: &TextureDef, fits: Option<&reze_tex::scan::Fits>) -> RezeResult<GeneratedTextureMaps> {
-    let make = || reze_tex::generate_with_fits(def, fits);
+    texture_with(def, || reze_tex::generate_with_fits(def, fits))
+}
+
+/// A scheduling hint only. A candidate in either index goes through the
+/// ordinary single-map checksum, repair and diagnostic path.
+pub(crate) fn missing_texture(def: &TextureDef) -> bool {
+    current().is_none_or(|c| c.missing_texture(def))
+}
+
+impl DiskCache {
+    fn missing_texture(&self, def: &TextureDef) -> bool {
+        let Some(key) = texture_key(def) else { return false };
+        if self.lock().at.contains_key(&key) { return false; }
+        !self.neighbors().at.contains_key(&key)
+    }
+}
+
+pub(crate) fn texture_with(
+    def: &TextureDef,
+    make: impl FnOnce() -> RezeResult<GeneratedTextureMaps>,
+) -> RezeResult<GeneratedTextureMaps> {
     match (current(), texture_key(def)) {
         (Some(c), Some(key)) => c.picture("map", &def.id, key, make),
         _ => make(),
@@ -750,8 +783,7 @@ impl<'a> Paint<'a> {
 
 impl DiskCache {
     fn read_page(&self, key: &Key) -> Option<Vec<u8>> {
-        if self.lock().at.get(key)?.1 > self.limits.entry { return None; }
-        self.read_own(key)
+        self.read_own(key, self.limits.entry)
     }
 
     // A decoder may reject an intact but invalid payload. Replace that
@@ -1137,6 +1169,33 @@ mod picture_tests {
         assert!(disk_usage() <= limits.folder);
         assert!(packs_in(&d.join("bake-pages")).is_empty());
         let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn only_grains_absent_from_both_indexes_should_join_a_batch() {
+        let d = folder("grains");
+        let open = |name: &str| DiskCache::open(&d, name.as_ref(), Limits::default()).unwrap();
+        let grain = |green: f32| TextureDef {
+            id: "plank".into(), size: 64, recipe: serde_json::from_value(serde_json::json!({
+                "kind": "mat", "name": "wood", "repeat": 0.4,
+                "colors": [[0.7, green, 0.25]], "seed": 7,
+            })).unwrap(),
+        };
+        let old = grain(0.2);
+        let edit = grain(0.3);
+        let first = open("plain.rz");
+        assert!(first.missing_texture(&old));
+        first.picture("map", &old.id, texture_key(&old).unwrap(), || Ok(maps(64))).unwrap();
+        assert!(!first.missing_texture(&old));
+        first.close();
+        drop(first);
+        for name in ["plain.rz", "copy.rz"] {
+            let cache = open(name);
+            assert!(!cache.missing_texture(&old), "{name} must reuse the stored color");
+            assert!(cache.missing_texture(&edit), "{name} must generate the edit");
+            cache.close();
+        }
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

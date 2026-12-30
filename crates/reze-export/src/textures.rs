@@ -14,9 +14,18 @@ pub(crate) struct TextureExportResult {
     pub textures: Vec<Value>,
     pub samplers: Vec<Value>,
     pub bindings_by_id: HashMap<String, TextureMaterialBindings>,
-    /// For imported materials: the glTF slot and texture of each image the file had.
-    pub imported: HashMap<String, Vec<(&'static str, usize)>>,
+    pub imported: HashMap<String, Vec<FileTexture>>,
     pub uses_khr_basisu: bool,
+}
+
+/// File materials can share an image while using different map strengths and UV transforms.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileTexture {
+    pub slot: &'static str,
+    pub index: usize,
+    pub parameter: Option<(&'static str, f32)>,
+    pub tex_coord: u32,
+    pub transform: Option<reze_types::ImportedTextureTransform>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,7 +73,7 @@ fn flat(maps: &reze_types::GeneratedTextureMaps) -> Option<Flat> {
     let normal = one_value(&maps.normal_png, pixels)?;
     let orm = one_value(&maps.orm_png, pixels)?;
     // only an untouched normal and no occlusion can be left out
-    if normal[0].abs_diff(128) > 1 || normal[1].abs_diff(128) > 1 || orm[0] < 254 {
+    if normal[0].abs_diff(128) > 1 || normal[1].abs_diff(128) > 1 || normal[2] < 254 || orm[0] < 254 {
         return None;
     }
     let color = if maps.content_hash.contains(";flat=1") {
@@ -290,13 +299,24 @@ pub(crate) fn apply_material_textures(
     mat: &MaterialDef,
     mat_obj: &mut Map<String, Value>,
     tex_res: &TextureExportResult,
+    used: &mut std::collections::BTreeSet<&'static str>,
 ) -> RezeResult<()> {
     let Some(ref tid) = mat.texture_id else {
         return Ok(());
     };
     if let Some(slots) = tex_res.imported.get(tid) {
-        for &(slot, index) in slots {
-            let texture = json!({ "index": index });
+        for &FileTexture { slot, index, parameter, tex_coord, transform } in slots {
+            let mut texture = json!({ "index": index });
+            if tex_coord != 0 {
+                texture["texCoord"] = json!(tex_coord);
+            }
+            if let Some((key, value)) = parameter {
+                texture[key] = json!(value);
+            }
+            if let Some(t) = transform {
+                texture["extensions"] = json!({"KHR_texture_transform": reze_io::texture_transform_json(&t)});
+                used.insert("KHR_texture_transform");
+            }
             match slot {
                 "baseColorTexture" | "metallicRoughnessTexture" => {
                     if let Some(Value::Object(pbr)) = mat_obj.get_mut("pbrMetallicRoughness") {
@@ -498,9 +518,10 @@ pub(crate) fn push_tangent_accessor<'a>(
     bin: &mut BinBuilder<'a>,
     data: &'a MeshData,
     needs_tangents: bool,
+    shared: &mut crate::texture_attributes::Shared<'a>,
 ) -> Option<usize> {
     if !data.tangents.is_empty() {
-        Some(bin.push_late(Seg::Floats(data.tangents.as_flattened()), 5126, "VEC4", 16))
+        Some(shared.push(bin, crate::texture_attributes::Kind::Tangent, &data.tangents))
     } else if needs_tangents && !data.positions.is_empty() {
         Some(bin.push_late(Seg::Tangents(data), 5126, "VEC4", 16))
     } else {

@@ -246,6 +246,12 @@ fn guide_pages_and_a_short_front_page() {
     let front = guide("");
     // about 1,000 tokens at four characters each
     assert!(front.len() < 4200, "{}", front.len());
+    assert_eq!(guide("wear()"), "shape |> wear(amount?, \"#color\"?)");
+    assert!(guide("wear").contains("wear(0.6)"));
+    assert!(guide("quick paint").contains("coat(band, paint("));
+    assert!(guide("quick parts").contains("wall_lamp"));
+    assert!(guide("quick").len() < 1300);
+    assert!(guide("torus").starts_with("torus(radius, tube_radius,"));
     for (topic, needle) in [
         ("modifiers", "bend_along("),
         ("looks", "Look twice"),
@@ -860,8 +866,13 @@ fn make_takes_a_texture_size_and_a_new_folder() {
     let (text, _, failed) = call(&mut s, "make", json!({"textures": "512", "picture": false}));
     assert!(!failed && text.contains("textures: 512"), "{text}");
     assert!(std::fs::metadata(&out).unwrap().len() < draft, "{draft}");
-    let (text, _, failed) = call(&mut s, "make", json!({"textures": "8k"}));
-    assert!(failed && text.contains("1k, 2k or 4k"), "{text}");
+    // Validate the new option without making the normal test run allocate a full 8K set.
+    let (text, _, failed) = call(&mut s, "make", json!({
+        "script": "show box(1m,1m,1m)", "out": out, "textures": "8k", "picture": false
+    }));
+    assert!(!failed && text.contains("textures: 8k"), "{text}");
+    let (text, _, failed) = call(&mut s, "make", json!({"textures": "16k"}));
+    assert!(failed && text.contains("4k or 8k"), "{text}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

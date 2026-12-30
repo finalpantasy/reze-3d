@@ -277,6 +277,40 @@ fn warp_point(f: &[Option<Formula>; 3], v: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| f[i].as_ref().map_or(v[i], |f| f.eval(v)))
 }
 
+/// Recognize the prelude rotation after compilation, including saved recipes.
+/// A name alone would also match a user-defined warp. Both rows must rotate
+/// about the unchanged y axis at exactly the same signed rate.
+fn twist_rate([x, y, z]: &[Option<Formula>; 3]) -> Option<f64> {
+    use Instr::*;
+    if y.as_ref().is_some_and(|f| !matches!(f.code.as_slice(), [Var(1)])) {
+        return None;
+    }
+    let rate = |code: &[Instr]| match code {
+        [Const(k)] => Some(*k),
+        [Const(k), Neg] => Some(-*k),
+        // Script arguments serialize a negative number as (0-k).
+        [Const(0.0), Const(k), Sub] => Some(-*k),
+        _ => None,
+    };
+    let row = |f: &Formula, u, v| {
+        let (op, terms) = f.code.split_last()?;
+        if !matches!((u, op), (0, Add) | (2, Sub)) {
+            return None;
+        }
+        let (cos, sin) = terms.split_at(terms.len() / 2);
+        let [Var(a), Var(1), k @ .., Mul, Cos, Mul] = cos else {
+            return None;
+        };
+        let [Var(b), Var(1), l @ .., Mul, Sin, Mul] = sin else {
+            return None;
+        };
+        let k = rate(k)?;
+        ((*a, *b) == (u, v) && rate(l)? == k).then_some(k)
+    };
+    let k = row(x.as_ref()?, 0, 2)?;
+    (row(z.as_ref()?, 2, 0)? == k).then_some(k)
+}
+
 /// Split every edge longer than `max_edge` until none is left. The choice depends
 /// only on the two end positions, so both sides of an edge split alike.
 pub(crate) fn split_long_edges(m: &mut MeshData, max_edge: f64) -> RezeResult<()> {
@@ -495,23 +529,35 @@ fn push_midpoint(m: &mut MeshData, a: usize, b: usize) -> u32 {
         let (p, q) = (m.uvs[a], m.uvs[b]);
         m.uvs.push(std::array::from_fn(|k| half(p[k], q[k])));
     }
+    interpolate_corner(m, a, b, 0.5);
+    i as u32
+}
+
+/// After appending position and UV, carry the other corner channels along edge a → b.
+pub(crate) fn interpolate_corner(m: &mut MeshData, a: usize, b: usize, t: f64) {
+    let i = m.positions.len() - 1;
+    let mix = |p: f32, q: f32| (f64::from(p) * (1. - t) + f64::from(q) * t) as f32;
     if m.normals.len() == i {
-        let half = (DVec3::from_array(m.normals[a].map(f64::from)) + DVec3::from_array(m.normals[b].map(f64::from))).normalize_or_zero();
-        m.normals.push(half.to_array().map(|v| v as f32));
+        let n = |i: usize| DVec3::from_array(m.normals[i].map(f64::from));
+        let dir = (n(a) * (1. - t) + n(b) * t).normalize_or_zero();
+        m.normals.push(dir.to_array().map(|v| v as f32));
     }
-    if m.uvs1.len()==i && i>0 {let(p,q)=(m.uvs1[a],m.uvs1[b]);m.uvs1.push(std::array::from_fn(|k|((p[k] as f64+q[k] as f64)*0.5)as f32));}
+    if m.uvs1.len() == i {
+        let (p, q) = (m.uvs1[a], m.uvs1[b]);
+        m.uvs1.push(std::array::from_fn(|k| mix(p[k], q[k])));
+    }
     if m.colors.len() == i {
         let (p, q) = (m.colors[a], m.colors[b]);
-        m.colors.push(std::array::from_fn(|k| half(p[k], q[k])));
+        m.colors.push(std::array::from_fn(|k| mix(p[k], q[k])));
     }
     if m.joints.len() == i && m.weights.len() == i {
         // Blend the two skins and keep the four strongest joints.
         let mut all: Vec<(u16, f32)> = Vec::with_capacity(8);
-        for v in [a, b] {
+        for (v, amount) in [(a, (1. - t) as f32), (b, t as f32)] {
             for (&j, &w) in m.joints[v].iter().zip(&m.weights[v]) {
                 match all.iter_mut().find(|e| e.0 == j) {
-                    Some(e) => e.1 += w * 0.5,
-                    None => all.push((j, w * 0.5)),
+                    Some(e) => e.1 += w * amount,
+                    None => all.push((j, w * amount)),
                 }
             }
         }
@@ -522,7 +568,6 @@ fn push_midpoint(m: &mut MeshData, a: usize, b: usize) -> u32 {
         m.joints.push(std::array::from_fn(|k| all[k].0));
         m.weights.push(std::array::from_fn(|k| all[k].1 * scale));
     }
-    i as u32
 }
 
 /// True when the formulas turn space inside out (for example `x = -x`).
@@ -586,6 +631,9 @@ pub(crate) fn warp_owned(
         weld_positions(&mut m, 1e5);
         crate::flats::even_out(&mut m, e);
         halve_long_edges(&mut m, e)?;
+    }
+    if let Some(rate) = twist_rate(&f) {
+        crate::ops::sample_script_twist(&mut m, rate)?;
     }
     // without a word about it, faces follow the bend closely enough to look smooth
     if let Some(e) = max_bend.or(max_edge.is_none().then_some(0.0)) {

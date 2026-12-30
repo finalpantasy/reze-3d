@@ -673,12 +673,7 @@ impl GpuBakeContext {
             )));
         }
         let t0 = Instant::now();
-        if let TextureRecipe::Finish {
-            base,
-            layers,
-            marks,
-        } = &opts.base_recipe
-        {
+        if let TextureRecipe::Finish { layers, marks, .. } = &opts.base_recipe {
             let mesh_pkg = GpuMeshPackage::build(mesh, opts.size, false)?;
             let job = prepare_finish_job(
                 mesh,
@@ -688,7 +683,7 @@ impl GpuBakeContext {
                 mesh_pkg.bvh.nodes.len() as u32,
                 mesh_pkg.bvh.tris.len() as u32,
                 opts.size,
-                base,
+                &opts.base_recipe,
                 layers,
                 marks,
                 opts.seed,

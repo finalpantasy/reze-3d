@@ -94,28 +94,96 @@ const ALIASES: [(&[&str], &str); 8] = [
 /// What to ask instead, when no page has the word.
 const TOPICS: &str = "words (every word by purpose), looks, motion, placing, parts, organic, surfaces, modifiers, materials, creatures, physics, light, headlamp, export, ship";
 
+/// Short, runnable answers for agents and readers working one operation at a time.
+fn quick(topic: &str) -> Option<String> {
+    if matches!(topic, "parts" | "part") {
+        let parts = reze_script::library();
+        let mut out = String::from("use \"parts\"\nAsk reze guide NAME for arguments. Full list with defaults in reze guide parts.\n");
+        for line in parts.lines().skip(1).filter(|l| !l.is_empty()) {
+            if let Some((name, _)) = line.trim_start().split_once('(') {
+                out.push(' ');
+                out.push_str(name);
+            } else {
+                out.push('\n');
+                out.push_str(line);
+                out.push_str(" —");
+            }
+        }
+        return Some(out);
+    }
+    let key = match topic {
+        "" => "start",
+        "modifier" => "modifiers",
+        "painting" | "mask" => "paint",
+        "look" => "looks",
+        "word" | "index" => "words",
+        "surface" => "surfaces",
+        "material" => "materials",
+        "creature" => "creatures",
+        other => other,
+    };
+    for section in include_str!("../../../docs/quick.md").split("\n## ").skip(1) {
+        let (title, example) = section.split_once('\n')?;
+        if title == key {
+            let more = if key == "start" { "reze guide".to_string() } else { format!("reze guide {key}") };
+            return Some(format!("{}\n\nMore in {more}.", example.trim()));
+        }
+    }
+    None
+}
+
+pub fn guide(topic: &str) -> String {
+    let exact = topic.trim().to_lowercase();
+    if let Some(rest) = exact.strip_prefix("quick").filter(|s| s.is_empty() || s.starts_with(char::is_whitespace)) {
+        let word = rest.trim();
+        return quick(word).unwrap_or_else(|| full_guide(word));
+    }
+    full_guide(topic)
+}
+
 /// The whole page without a topic; a subject's own page; else the paragraphs and built-ins that
 /// mention the words.
-pub fn guide(topic: &str) -> String {
+fn full_guide(topic: &str) -> String {
     let page = reze_script::GUIDE.trim_end().to_string();
-    let want = words(topic);
+    let exact = topic.trim().to_lowercase();
+    let name = exact.strip_suffix("()").unwrap_or(&exact).trim_end();
+    let signature = SIGNATURES.iter().find(|s| s.0 == name);
+    // Search folds plurals. A known name like torus or streaks must keep its spelling.
+    let want = if signature.is_some() { vec![name.to_string()] } else { words(topic) };
     if want.is_empty() {
         return page;
     }
     let asked = want.join(" ");
-    // a built-in part by its exact name, unless the language has a word of the same name
-    let exact = topic.trim().to_lowercase();
-    if !SIGNATURES.iter().any(|s| s.0 == exact) {
-        if let Some(mut help) = reze_script::part_help(&exact) {
-            // a part can also be a word of a wider subject
-            if let Some((_, ours)) = ALIASES.iter().find(|a| a.0.contains(&exact.as_str())) {
-                help += &format!("\nAlso see: reze guide {ours}");
-            }
-            if let Some((_, page)) = PAGES.iter().find(|p| p.0.contains(&asked.as_str())) {
-                help = format!("{help}\n\n{}", page.trim_end());
-            }
-            return help;
+    if let Some(&(_, call)) = signature {
+        // Parentheses ask for the arguments alone. Keep the import warning
+        // about units even for this spelling.
+        if name != exact && name != "import" {
+            return call.to_string();
         }
+        // Some operations also lead to a full topic. Answer with the section
+        // that teaches the operation and keep the topic itself available.
+        if let Some((names, text)) = PAGES.iter().find(|p| p.0.contains(&name) && p.0[0] != name) {
+            let pattern = format!("{name}(");
+            let refers = |line: &str| line.match_indices(&pattern).any(|(at, _)| {
+                !line[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            });
+            let mut sections = text.split("\n## ");
+            if let Some(section) = sections.find(|s| refers(s)) {
+                let title = if section.starts_with('#') { "" } else { "## " };
+                let topic = names.get(1).filter(|w| w.strip_suffix('s') == Some(names[0])).unwrap_or(&names[0]);
+                return format!("{call}\n\n{title}{}\n\nSee reze guide {topic} for the full page.", section.trim_end());
+            }
+            return format!("{call}\n\n{}", text.trim_end());
+        }
+    } else if let Some(mut help) = reze_script::part_help(&exact) {
+        // a part can also be a word of a wider subject
+        if let Some((_, ours)) = ALIASES.iter().find(|a| a.0.contains(&exact.as_str())) {
+            help += &format!("\nAlso see: reze guide {ours}");
+        }
+        if let Some((_, page)) = PAGES.iter().find(|p| p.0.contains(&asked.as_str())) {
+            help = format!("{help}\n\n{}", page.trim_end());
+        }
+        return help;
     }
     // a word from another tool: say ours first
     if let [word] = want.as_slice() {
@@ -315,5 +383,64 @@ mod import_guide {
         assert!(guide("donut").contains("torus("));
         assert!(guide("small files").contains("etc1s"));
         assert_eq!(guide(""), reze_script::GUIDE.trim_end());
+    }
+
+    #[test]
+    fn exact_names_keep_their_arguments_including_trailing_s() {
+        for (name, signature) in SIGNATURES {
+            if name.ends_with('s') {
+                assert!(guide(name).starts_with(signature), "{name}");
+            }
+        }
+        for name in ["wear", "glass", "torus", "paint", "res", "skin", "move"] {
+            let text = guide(&format!("  {} () ", name.to_uppercase()));
+            let signature = SIGNATURES.iter().find(|s| s.0 == name).unwrap().1;
+            assert!(text.starts_with(signature) && text.len() < 350, "{name}: {} bytes", text.len());
+        }
+    }
+
+    #[test]
+    fn a_named_operation_gets_the_relevant_section_and_a_route_to_the_page() {
+        for (word, example, topic) in [
+            ("wear", "wear(0.6)", "materials"),
+            ("dirt", "fills", "materials"),
+            ("glass", "clear_glass(", "materials"),
+            ("panel", "opening(", "surfaces"),
+            ("skin", "outline", "surfaces"),
+            ("cloth", "cloth(", "physics"),
+        ] {
+            let text = guide(word);
+            let full = guide(topic);
+            assert!(text.len() < 2600 && text.len() < full.len(), "{word}: {} bytes", text.len());
+            assert!(text.contains(example) && text.contains(&format!("reze guide {topic}")), "{text}");
+        }
+        assert_eq!(guide("materials"), include_str!("../../../docs/materials.md").trim_end());
+        assert_eq!(guide("paint"), include_str!("../../../docs/paint.md").trim_end());
+    }
+
+    #[test]
+    fn quick_pages_include_checked_examples_and_keep_the_full_topic() {
+        for topic in ["", "materials", "paint", "motion", "placing", "modifiers", "organic", "surfaces", "physics", "creatures", "looks", "words"] {
+            let short = guide(&format!("  QUICK   {topic}  "));
+            assert!(short.len() <= 1300 && short.len() < guide(topic).len(), "{topic}: {} bytes", short.len());
+            let code = short.split_once("```rz\n").unwrap().1.split_once("\n```").unwrap().0;
+            reze_script::compile(code, &[]).unwrap_or_else(|e| panic!("{topic}: {e}"));
+            assert!(short.contains(format!("reze guide {topic}").trim_end()), "{topic}");
+        }
+        assert_eq!(guide("quick materials"), guide("quick material"));
+        assert_eq!(guide("quick wear()"), guide("wear()"));
+        assert_eq!(guide("quick import"), guide("import"));
+        assert_eq!(guide("quick unknown_topic"), guide("unknown_topic"));
+        assert_eq!(guide(""), reze_script::GUIDE.trim_end());
+    }
+
+    #[test]
+    fn quick_parts_lists_all_calls_without_the_long_descriptions() {
+        let text = guide("quick parts");
+        assert!(text.starts_with("use \"parts\"") && text.len() < 1800, "{} bytes", text.len());
+        for line in reze_script::library().lines().filter(|l| l.starts_with("  ")) {
+            let name = line.trim().split_once('(').unwrap().0;
+            assert!(text.split_whitespace().any(|w| w == name), "{name}");
+        }
     }
 }

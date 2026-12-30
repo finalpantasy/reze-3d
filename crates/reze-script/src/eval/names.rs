@@ -6,7 +6,7 @@ use super::{at_line, Env, Out, Piece, Res, Run, Val, PLAIN};
 use crate::parse::{Expr, Kind, IT};
 
 /// `name?` may be left out; `name=1` has that value when a later one is given by name.
-const OLD: [(&str, &str); 69] = [
+const OLD: &[(&str, &str)] = &[
     ("box", "w h d pieces=1"),
     ("cylinder", "r h sides?"),
     ("cone", "r1 r2 h sides?"),
@@ -32,6 +32,7 @@ const OLD: [(&str, &str); 69] = [
     ("model", "file"),
     ("bevel", "shape size steps?"),
     ("texture", "shape kind repeat? color1? color2?"),
+    ("texture_uv", "shape kind repeat color1? color2?"),
     ("finish", "shape kind color? rough? metal?"),
     ("scan", "shape name tint? relief?"),
     ("cut", "shape by"),

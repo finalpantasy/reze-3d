@@ -195,6 +195,26 @@ fn make_counts_the_placed_models_and_says_they_were_not_checked() {
 }
 
 #[test]
+fn translated_and_turned_copies_use_the_same_geometry_in_their_own_places() {
+    let d = Desk::new("turned-copies");
+    d.write("corner.rz", "part long = box(2m,1m,40cm) |> move(1m,50cm,0m)\npart deep = box(40cm,1m,2m) |> move(0m,50cm,1m)\n");
+    d.make("corner.rz", "corner.glb");
+    let left = "part left = model(\"corner.glb\") |> move(-5m,0m,0m)";
+    let right = "part right = model(\"corner.glb\") |> rotate_y(45deg) |> move(5m,0m,0m)";
+    for (first, second) in [(left, right), (right, left)] {
+        d.write("scene.rz", &format!("{first}\n{second}\n"));
+        let o = d.reze(&["measure", "scene.rz"]);
+        let text = told(&o);
+        assert!(o.status.success(), "{text}");
+        // The far corner of the local bounding box is empty. Turning that
+        // single box would incorrectly put the farthest point at x = 7.8284.
+        assert!(text.contains("from (-5.2, 0, -1.555635) to (6.555635, 1, 2)"), "{text}");
+        assert!(text.contains("2 copies of a model 2.2 1 2.2"), "{text}");
+        assert!(text.contains("48 triangles; turned"), "{text}");
+    }
+}
+
+#[test]
 fn measure_gives_the_box_of_every_placed_model() {
     let d = Desk::new("measure");
     cafe(&d);
@@ -210,6 +230,38 @@ fn measure_gives_the_box_of_every_placed_model() {
         let o = d.reze(&[&["measure", "s.rz"], ask].concat());
         assert!(!o.status.success() && told(&o).contains("6 placed models"), "{}", told(&o));
     }
+}
+
+#[test]
+fn different_model_files_with_the_same_basename_are_measured_separately() {
+    let d = Desk::new("same-basename");
+    for (folder, size) in [("left", "30cm,20cm,24mm"), ("right", "45cm,60cm,36mm")] {
+        std::fs::create_dir_all(d.0.join(folder)).unwrap();
+        d.write("source.rz", &format!("show box({size})\n"));
+        d.make("source.rz", &format!("{folder}/door.glb"));
+    }
+    let left = "part left = model(\"left/door.glb\") |> move(-1m,0m,0m)";
+    let right = "part right = model(\"right/door.glb\") |> move(1m,0m,0m)";
+    d.write("pair.rz", &format!("{left}\n{right}\n"));
+    let a = "left/door.glb: size 0.3 0.2 0.024";
+    let b = "right/door.glb: size 0.45 0.6 0.036";
+    for part in [None, Some("door"), Some("left"), Some("right_door_1"), Some("right/door.glb")] {
+        let mut args = vec!["measure", "pair.rz"];
+        if let Some(part) = part { args.extend(["--part", part]); }
+        let o = d.reze(&args);
+        let text = told(&o);
+        let both = matches!(part, None | Some("door"));
+        assert!(o.status.success(), "{text}");
+        assert_eq!(text.contains(a), both || part == Some("left"), "{part:?}: {text}");
+        assert_eq!(text.contains(b), both || part != Some("left"), "{part:?}: {text}");
+    }
+    d.write("row.rz", &format!("{left}\n{right}\npart extra = model(\"left/door.glb\")\n"));
+    let text = told(&d.reze(&["measure", "row.rz"]));
+    assert!(text.contains("left/door.glb: 2 copies of a model 0.3 0.2 0.024") && text.contains(b), "{text}");
+    let o = d.reze(&["make", "row.rz", "-o", "row.glb"]);
+    let text = told(&o);
+    assert!(o.status.success() && text.contains("3 placed models (2 x left/door.glb, right/door.glb)"), "{text}");
+    assert!(text.contains("left/door.glb: 24 in 2 pieces") && text.contains("right/door.glb: 12"), "{text}");
 }
 
 fn stops(d: &Desk, args: &[&str]) {
@@ -233,7 +285,7 @@ fn a_scene_of_models_only_is_made_and_measured_too() {
     assert!(o.status.success() && said.contains("NOT CHECKED: 1 placed model (post)") && said.contains("# expect lines can't see"), "{said}");
     assert!(!said.contains("clean"), "{said}");
     let said = told(&d.reze(&["measure", "o.rz"]));
-    assert!(said.contains("whole: size 0.5657 1 0.5657") && said.contains("turned, so"), "{said}");
+    assert!(said.contains("whole: size 0.565685 1 0.565685") && said.contains("turned, so"), "{said}");
 }
 
 #[test]
@@ -284,6 +336,36 @@ fn other_commands_that_build_a_script_stop_too() {
         assert!(!o.status.success() && told(&o).contains(option[0]) && told(&o).contains("6 placed models"), "{option:?}\n{}", told(&o));
         assert!(!d.0.join("s.glb").exists());
     }
+}
+
+#[test]
+fn a_model_loop_reuses_its_source_only_for_that_evaluation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static BUILDS: AtomicUsize = AtomicUsize::new(0);
+    let d = Desk::new("same-source");
+    d.write("part.rz", "show box(30cm,20cm,24mm)\n");
+    d.make("part.rz", "part.glb");
+    // The other tests run the CLI in child processes. Count the calls made
+    // by a single evaluation in this test process, including script models.
+    reze_script::MODEL_BUILDER.set(|path| {
+        BUILDS.fetch_add(1, Ordering::Relaxed);
+        Ok(path.with_extension("glb"))
+    }).unwrap();
+    let scene = "part bank = for i in 0..16: model(\"part.rz\") |> move(i*1m,0m,0m)\n";
+    for turn in 1..=2 {
+        let made = reze_script::compile_in(scene, &[], &d.0).unwrap();
+        assert_eq!(made.models.len(), 16);
+        for (i, model) in made.models.iter().enumerate() {
+            let node = made.commands.iter().find(|n| n["op"] == "create_node" && n["id"] == model.node).unwrap();
+            assert_eq!(node["translation"][0].as_f64(), Some(i as f64));
+        }
+        assert_eq!(BUILDS.load(Ordering::Relaxed), turn);
+    }
+    // The same source line can ask for different files in consecutive turns.
+    std::fs::copy(d.0.join("part.glb"), d.0.join("other.glb")).unwrap();
+    let mixed = "part row = model(\"part.glb\") + model(\"other.glb\")\n";
+    let made = reze_script::compile_in(mixed, &[], &d.0).unwrap();
+    assert_eq!(made.models.iter().map(|m| m.asked.as_str()).collect::<Vec<_>>(), ["part.glb", "other.glb"]);
 }
 
 #[test]

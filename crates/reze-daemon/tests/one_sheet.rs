@@ -78,6 +78,7 @@ fn build_twelve_material_glb(path: &std::path::Path) {
             metal_rough_texture: Some(img_mr),
             emissive_texture: None,
             occlusion_texture: None,
+            ..Default::default()
         });
         let col = (i % 4) as f32 * 0.45;
         let row = (i / 4) as f32 * 0.45;
@@ -217,6 +218,7 @@ fn missing_occlusion_texture_never_leaks_mr_red_into_ao() {
             metal_rough_texture: Some(mr),
             emissive_texture: None,
             occlusion_texture: None,
+            ..Default::default()
         });
         m.meshes.push(quad_mesh(i as f32 * 0.6, i));
         m.nodes.push(reze_io::Node { name: format!("n_{i}"), mesh: Some(i), ..Default::default() });
@@ -314,6 +316,7 @@ fn explicit_occlusion_texture_preserves_ao_and_mr_channels() {
             metal_rough_texture: Some(mr),
             emissive_texture: None,
             occlusion_texture: Some(ao),
+            ..Default::default()
         });
         m.meshes.push(quad_mesh(i as f32 * 0.6, i));
         m.nodes.push(reze_io::Node { name: format!("n_{i}"), mesh: Some(i), ..Default::default() });
@@ -392,6 +395,7 @@ fn mask_material_preserves_transparent_cutout_alpha() {
             metal_rough_texture: None,
             emissive_texture: None,
             occlusion_texture: None,
+            ..Default::default()
         });
         m.meshes.push(quad_mesh(i as f32 * 0.6, i));
         m.nodes.push(reze_io::Node { name: format!("o_{i}"), mesh: Some(i), ..Default::default() });
@@ -415,6 +419,7 @@ fn mask_material_preserves_transparent_cutout_alpha() {
         metal_rough_texture: None,
         emissive_texture: None,
         occlusion_texture: None,
+        ..Default::default()
     });
     m.meshes.push(quad_mesh(1.2, 2));
     m.nodes.push(reze_io::Node { name: "mask_node".into(), mesh: Some(2), ..Default::default() });
@@ -547,6 +552,7 @@ fn missing_normals_and_blend_opacity_are_preserved() {
         metal_rough_texture: None,
         emissive_texture: None,
         occlusion_texture: None,
+        ..Default::default()
     });
     // +Z quad with NO vertex normals supplied.
     m.meshes.push(reze_io::Mesh {

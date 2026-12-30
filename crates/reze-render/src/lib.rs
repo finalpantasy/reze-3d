@@ -2086,6 +2086,7 @@ fn parallel_tile_bin(projected: &[ProjectedTri], tiles_x: u32, num_tiles: usize)
     TileBins::Chunked(chunk_bins)
 }
 
+#[derive(Default)]
 struct TileVisResult {
     x0: u32,
     y0: u32,
@@ -2094,7 +2095,25 @@ struct TileVisResult {
     vis0: Vec<VisSample>,
     vis1: Vec<VisSample>,
     tile_vz: Vec<f32>,
+    rgba: Vec<u8>,
     has_blend: bool,
+}
+
+// Four sheet views can share the same visibility and color buffers.
+struct TileScratch {
+    tiles: Vec<TileVisResult>,
+    depth: Vec<f32>,
+    batch: usize,
+}
+
+impl Default for TileScratch {
+    fn default() -> Self {
+        Self {
+            tiles: Vec::new(),
+            depth: Vec::new(),
+            batch: (rayon::current_num_threads() * 4).max(32),
+        }
+    }
 }
 
 fn render_viewport(
@@ -2110,9 +2129,32 @@ fn render_viewport(
     enable_ssao: bool,
 ) -> (Vec<u8>, RenderCullStats) {
     let mut pixels = vec![0u8; (vp_w * vp_h * 4) as usize];
+    let stats = render_viewport_into(
+        tris, explicit_tans, chunk_bounds, mats, textures, cam, vp_w, vp_h, pass, enable_ssao,
+        &mut pixels, vp_w, &mut TileScratch::default(),
+    );
+    (pixels, stats)
+}
+
+fn render_viewport_into(
+    tris: &[RenderTri],
+    explicit_tans: &[[Vec4; 3]],
+    chunk_bounds: &[TriChunkBound],
+    mats: &[MatEntry],
+    textures: &[Arc<DecodedTex>],
+    cam: &Camera,
+    vp_w: u32,
+    vp_h: u32,
+    pass: ShadingPass,
+    enable_ssao: bool,
+    pixels: &mut [u8],
+    stride: u32,
+    scratch: &mut TileScratch,
+) -> RenderCullStats {
     for y in 0..vp_h {
         let bg = viewport_backdrop_rgb(y, vp_h, pass);
-        let row = &mut pixels[(y * vp_w * 4) as usize..((y + 1) * vp_w * 4) as usize];
+        let start = (y * stride * 4) as usize;
+        let row = &mut pixels[start..start + (vp_w * 4) as usize];
         row.as_chunks_mut::<4>().0.fill(bg);
     }
 
@@ -2122,7 +2164,7 @@ fn render_viewport(
     };
 
     if tris.is_empty() || vp_w == 0 || vp_h == 0 {
-        return (pixels, stats);
+        return stats;
     }
 
     let fw = vp_w as f32;
@@ -2307,7 +2349,7 @@ fn render_viewport(
     stats.projected_tris = total_proj;
 
     if total_proj == 0 {
-        return (pixels, stats);
+        return stats;
     }
 
     let mut projected = Vec::with_capacity(total_proj);
@@ -2328,11 +2370,9 @@ fn render_viewport(
         }
     };
 
-    // Pass A: Parallel tile visibility -> per-tile VisSample + linear view_z
-    let tile_vis: Vec<TileVisResult> = (0..num_tiles)
-        .into_par_iter()
-        .filter(|&tid| tile_has_tris(tid))
-        .map(|tile_id| {
+    // Rasterize just the new tiles. Reuse their storage after the previous batch was shaded.
+    let rasterize = |tiles: &mut [TileVisResult], ids: &[usize]| {
+        tiles.par_iter_mut().zip_eq(ids).for_each(|(tv, &tile_id)| {
             let tx = (tile_id as u32) % tiles_x;
             let ty = (tile_id as u32) / tiles_x;
             let x0 = tx * TILE_SIZE;
@@ -2341,8 +2381,11 @@ fn render_viewport(
             let th = (vp_h - y0).min(TILE_SIZE);
             let npix = (tw * th) as usize;
 
-            let mut vis0 = vec![VisSample::default(); npix];
-            let mut vis1 = vec![VisSample::default(); npix];
+            let (vis0, vis1) = (&mut tv.vis0, &mut tv.vis1);
+            vis0.clear();
+            vis1.clear();
+            vis0.resize(npix, VisSample::default());
+            vis1.resize(npix, VisSample::default());
             let mut has_blend = false;
 
             let x1_max = x0 + tw - 1;
@@ -2449,8 +2492,9 @@ fn render_viewport(
                 }
             }
 
-            let tile_vz = if use_ssao {
-                let mut vz = vec![f32::INFINITY; npix];
+            if use_ssao {
+                let vz = &mut tv.tile_vz;
+                vz.resize(npix, f32::INFINITY);
                 for pidx in 0..npix {
                     let s0 = vis0[pidx];
                     let s1 = vis1[pidx];
@@ -2465,40 +2509,13 @@ fn render_viewport(
                         (false, false) => f32::INFINITY,
                     };
                 }
-                vz
-            } else {
-                Vec::new()
-            };
-
-            TileVisResult {
-                x0,
-                y0,
-                tw,
-                th,
-                vis0,
-                vis1,
-                tile_vz,
-                has_blend,
             }
-        })
-        .collect();
-
-    // Populate full-viewport linear depth buffer before Pass B so SSAO has zero 32x32 tile seams
-    let view_z_buf = if use_ssao {
-        let mut buf = vec![f32::INFINITY; (vp_w * vp_h) as usize];
-        for tv in &tile_vis {
-            for ly in 0..tv.th {
-                let gy = tv.y0 + ly;
-                let dst_off = (gy * vp_w + tv.x0) as usize;
-                let src_off = (ly * tv.tw) as usize;
-                let row_len = tv.tw as usize;
-                buf[dst_off..dst_off + row_len]
-                    .copy_from_slice(&tv.tile_vz[src_off..src_off + row_len]);
-            }
-        }
-        buf
-    } else {
-        Vec::new()
+            tv.x0 = x0;
+            tv.y0 = y0;
+            tv.tw = tw;
+            tv.th = th;
+            tv.has_blend = has_blend;
+        });
     };
 
     let contact_range = (cam.radius * 0.14).max(0.01);
@@ -2516,19 +2533,18 @@ fn render_viewport(
         }
     }
 
-    // Pass B: Parallel tile shading reading full-viewport depth buffer
-    let tile_results: Vec<(u32, u32, u32, u32, Vec<u8>)> = tile_vis
-        .par_iter()
-        .map(|tv| {
+    let shade = |tiles: &mut [TileVisResult], view_z_buf: &[f32]| {
+        tiles.par_iter_mut().for_each(|tv| {
             let x0 = tv.x0;
             let y0 = tv.y0;
             let tw = tv.tw;
             let th = tv.th;
             let npix = (tw * th) as usize;
 
+            let tile_rgba = &mut tv.rgba;
+            tile_rgba.resize(npix * 4, 0);
             if !tv.has_blend {
                 // Fast opaque path: avoid allocating sub_rgba0 / sub_rgba1
-                let mut tile_rgba = vec![0u8; npix * 4];
                 for ly in 0..th {
                     let gy = y0 + ly;
                     let bg = viewport_backdrop_rgb(gy, vp_h, pass);
@@ -2551,7 +2567,7 @@ fn render_viewport(
                                 gy,
                                 vp_w,
                                 vp_h,
-                                &view_z_buf,
+                                view_z_buf,
                                 contact_range,
                                 ssao_table,
                                 &ssao_row_offsets,
@@ -2639,7 +2655,7 @@ fn render_viewport(
                         }
                     }
                 }
-                return (x0, y0, tw, th, tile_rgba);
+                return;
             }
 
             let tx = x0 / TILE_SIZE;
@@ -2668,7 +2684,7 @@ fn render_viewport(
                             gy,
                             vp_w,
                             vp_h,
-                            &view_z_buf,
+                            view_z_buf,
                             contact_range,
                             ssao_table,
                             &ssao_row_offsets,
@@ -2848,7 +2864,6 @@ fn render_viewport(
                 }
             }
 
-            let mut tile_rgba = vec![0u8; npix * 4];
             for pidx in 0..npix {
                 let c0 = sub_rgba0[pidx];
                 let c1 = sub_rgba1[pidx];
@@ -2858,25 +2873,54 @@ fn render_viewport(
                 tile_rgba[dst + 2] = ((c0[2] as u16 + c1[2] as u16 + 1) >> 1) as u8;
                 tile_rgba[dst + 3] = 255;
             }
+        });
+    };
 
-            (x0, y0, tw, th, tile_rgba)
-        })
-        .collect();
-
-    for (x0, y0, tw, th, tile_rgba) in tile_results {
-        for ly in 0..th {
-            let gy = y0 + ly;
-            let dst_off = ((gy * vp_w + x0) * 4) as usize;
-            let src_off = (ly * tw * 4) as usize;
-            pixels[dst_off..dst_off + (tw * 4) as usize]
-                .copy_from_slice(&tile_rgba[src_off..src_off + (tw * 4) as usize]);
+    let active: Vec<usize> = (0..num_tiles).filter(|&i| tile_has_tris(i)).collect();
+    let TileScratch { tiles, depth, batch } = scratch;
+    depth.clear();
+    if use_ssao {
+        depth.resize((vp_w * vp_h) as usize, f32::INFINITY);
+    }
+    let mut carried = 0;
+    let mut remaining = active.as_slice();
+    while !remaining.is_empty() {
+        let ready = (*batch).min(remaining.len());
+        // SSAO reaches six pixels. In row-major order the last possible neighbor
+        // is one tile down and one to the right. Earlier depths stay in the image.
+        let live = if use_ssao {
+            let last = remaining[ready - 1] + tiles_x as usize + 1;
+            remaining.partition_point(|&id| id <= last)
+        } else {
+            ready
+        };
+        if tiles.len() < live {
+            tiles.resize_with(live, TileVisResult::default);
         }
+        let fresh = &mut tiles[carried..live];
+        rasterize(fresh, &remaining[carried..live]);
+        if use_ssao {
+            for tv in fresh {
+                for (ly, row) in tv.tile_vz.chunks_exact(tv.tw as usize).enumerate() {
+                    let start = ((tv.y0 + ly as u32) * vp_w + tv.x0) as usize;
+                    depth[start..start + row.len()].copy_from_slice(row);
+                }
+            }
+        }
+        shade(&mut tiles[..ready], depth);
+        for tv in &tiles[..ready] {
+            blit_tile(pixels, stride, tv.x0, tv.y0, &tv.rgba, tv.tw, tv.th);
+        }
+        // Keep the already rasterized neighbors at the front of the next batch.
+        tiles[..live].rotate_left(ready);
+        carried = live - ready;
+        remaining = &remaining[ready..];
     }
 
-    (pixels, stats)
+    stats
 }
 
-fn blit_quadrant(
+fn blit_tile(
     dst: &mut [u8],
     dst_w: u32,
     ox: u32,
@@ -3231,46 +3275,24 @@ pub fn render_preview_with_options(
                 w0 as f32 / h1 as f32,
             );
 
-            let (clash_hits, ((q_tl, s_tl), (q_tr, s_tr), (q_bl, s_bl))) = rayon::join(
+            let mut sheet = vec![0u8; (width * height * 4) as usize];
+            let mut scratch = TileScratch::default();
+            let mut draw = |tris: &[RenderTri], cam: &Camera, x: u32, y: u32, pass| {
+                let offset = ((y * width + x) * 4) as usize;
+                let w = if x == 0 { w0 } else { w1 };
+                let h = if y == 0 { h0 } else { h1 };
+                render_viewport_into(
+                    tris, &explicit_tans, &chunk_bounds, &mats, &textures, cam, w, h, pass,
+                    enable_ssao, &mut sheet[offset..], width, &mut scratch,
+                )
+            };
+            let (clash_hits, (s_tl, s_tr, s_bl)) = rayon::join(
                 || find_clashing_triangles(&tris),
                 || {
-                    let q_tl = render_viewport(
-                        &tris,
-                        &explicit_tans,
-                        &chunk_bounds,
-                        &mats,
-                        &textures,
-                        &c_tl,
-                        w0,
-                        h0,
-                        ShadingPass::Pbr,
-                        enable_ssao,
-                    );
-                    let q_tr = render_viewport(
-                        &tris,
-                        &explicit_tans,
-                        &chunk_bounds,
-                        &mats,
-                        &textures,
-                        &c_tr,
-                        w1,
-                        h0,
-                        ShadingPass::Pbr,
-                        enable_ssao,
-                    );
-                    let q_bl = render_viewport(
-                        &tris,
-                        &explicit_tans,
-                        &chunk_bounds,
-                        &mats,
-                        &textures,
-                        &c_bl,
-                        w0,
-                        h1,
-                        ShadingPass::Wireframe,
-                        enable_ssao,
-                    );
-                    (q_tl, q_tr, q_bl)
+                    let tl = draw(&tris, &c_tl, 0, 0, ShadingPass::Pbr);
+                    let tr = draw(&tris, &c_tr, w0, 0, ShadingPass::Pbr);
+                    let bl = draw(&tris, &c_bl, 0, h0, ShadingPass::Wireframe);
+                    (tl, tr, bl)
                 },
             );
             for idx in clash_hits {
@@ -3291,30 +3313,7 @@ pub fn render_preview_with_options(
                 w1 as f32 / h1 as f32,
             );
 
-            let (q_br, s_br) = render_viewport(
-                &tris,
-                &explicit_tans,
-                &chunk_bounds,
-                &mats,
-                &textures,
-                &c_br,
-                w1,
-                h1,
-                ShadingPass::Clash,
-                enable_ssao,
-            );
-
-            let mut sheet = vec![0u8; (width * height * 4) as usize];
-            blit_quadrant(&mut sheet, width, 0, 0, &q_tl, w0, h0);
-            if width > 1 {
-                blit_quadrant(&mut sheet, width, w0, 0, &q_tr, w1, h0);
-            }
-            if height > 1 {
-                blit_quadrant(&mut sheet, width, 0, h0, &q_bl, w0, h1);
-            }
-            if width > 1 && height > 1 {
-                blit_quadrant(&mut sheet, width, w0, h0, &q_br, w1, h1);
-            }
+            let s_br = draw(&tris, &c_br, w0, h0, ShadingPass::Clash);
 
             // Crisp 2px dark divider lines
             let div = [54, 60, 72, 255];
@@ -3525,6 +3524,46 @@ mod tests {
             true,
         );
         assert_eq!(stats_ds.backface_culled, 0);
+    }
+
+    #[test]
+    fn batched_tiles_match_a_full_pass_across_transparency_and_view_changes() {
+        let mut tris = make_ccw_box_tris(Vec3::ZERO, 0);
+        tris.extend(make_ccw_box_tris(Vec3::new(0.8, 0.2, 0.5), 1));
+        tris.extend(make_ccw_box_tris(Vec3::new(-0.8, 0.1, 0.4), 2));
+        let bounds = build_tri_chunk_bounds(&tris);
+        let mut mats = vec![MatEntry::default(); 3];
+        mats[1].alpha_mode = AlphaMode::Blend;
+        mats[1].base_color[3] = 0.4;
+        mats[2].alpha_mode = AlphaMode::Mask { cutoff: 0.5 };
+        mats[2].base_color[3] = 0.3;
+
+        // Force the next row of depth samples to span several batches. Reuse the
+        // same buffers with different edge tiles, gaps and shading modes.
+        let mut small = TileScratch { batch: 3, ..Default::default() };
+        for (w, h, pass, ao) in [
+            (317, 229, ShadingPass::Pbr, true),
+            (191, 97, ShadingPass::Wireframe, false),
+            (275, 199, ShadingPass::Clash, true),
+        ] {
+            let cam = build_camera(Vec3::ZERO, 1.5, Vec3::new(0.35, 0.4, 1.0), 0.8, w as f32 / h as f32);
+            let stride = w + 7;
+            let draw = |scratch: &mut TileScratch| {
+                let mut out = vec![0xab; (stride * h * 4) as usize];
+                render_viewport_into(
+                    &tris, &[], &bounds, &mats, &[], &cam, w, h, pass, ao,
+                    &mut out[12..], stride, scratch,
+                );
+                for row in out.chunks_exact((stride * 4) as usize) {
+                    assert_eq!(&row[..12], &[0xab; 12]);
+                    assert_eq!(&row[row.len() - 16..], &[0xab; 16]);
+                }
+                out
+            };
+            let reference = draw(&mut TileScratch { batch: usize::MAX, ..Default::default() });
+            let actual = draw(&mut small);
+            assert!(actual == reference, "tile boundary changed a pixel in {w}x{h}");
+        }
     }
 
     #[test]

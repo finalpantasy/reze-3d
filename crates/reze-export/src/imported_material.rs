@@ -82,11 +82,7 @@ impl State {
             .push(json!({"source": image, "sampler": sampler}));
         let mut info = json!({"index": index, "texCoord": b.tex_coord});
         if let Some(t) = &b.transform {
-            let mut v = json!({"offset": t.offset, "scale": t.scale, "rotation": t.rotation});
-            if let Some(tc) = t.tex_coord {
-                v["texCoord"] = json!(tc);
-            }
-            info["extensions"] = json!({"KHR_texture_transform": v});
+            info["extensions"] = json!({"KHR_texture_transform": reze_io::texture_transform_json(t)});
             used.insert("KHR_texture_transform");
         }
         Ok(info)

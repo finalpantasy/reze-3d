@@ -119,22 +119,20 @@ impl<'a> Solid<'a> {
         if first_open(&edges).is_some() {
             // Some builders leave the two sides of a seam a rounding step apart.
             let inv = (1e6 / bounds.size().max(1e-9)).clamp(1e5, 1e10);
-            let mut first: FastMap<(i64, i64, i64), u32> = FastMap::default();
-            let near = |(i, p): (usize, &[f32; 3])| {
-                if !used[i] {
-                    return i as u32;
-                }
-                let [x, y, z] = p.map(|v| (v as f64 * inv).round() as i64);
-                *first.entry((x, y, z)).or_insert(i as u32)
-            };
-            corner = mesh.positions.iter().enumerate().map(near).collect();
+            weld_rounded_seams(mesh, &mut corner, inv);
             edges = Edges::of(mesh, &corner);
-        }
-        if let Some((a, b, count)) = first_open(&edges) {
-            return fail(format!(
-                "is not a closed 2-manifold (edge count={count}) near {:?} to {:?}",
-                mesh.positions[a as usize], mesh.positions[b as usize]
-            ));
+            if let Some((a, b, count)) = first_open(&edges) {
+                return fail(format!(
+                    "is not a closed 2-manifold (edge count={count}) near {:?} to {:?}",
+                    mesh.positions[a as usize], mesh.positions[b as usize]
+                ));
+            }
+            let Some(volume) = welded_volume(mesh, &corner, |i| dvec(mesh.positions[i as usize])) else {
+                return fail("is open because welding the seam would leave a surface with zero volume".into());
+            };
+            if volume <= 0.0 {
+                return fail("has non-positive signed volume after welding the seam".into());
+            }
         }
         if mesh.signed_volume() <= 0.0 {
             return fail("has non-positive signed volume".into());
@@ -172,6 +170,41 @@ pub(crate) fn equal_points(mesh: &MeshData) -> Vec<u32> {
     mesh.positions.iter().enumerate().map(|(i, p)| *first.entry(bits(*p)).or_insert(i as u32)).collect()
 }
 
+/// Round the two sides of an open seam together. If a cell contains both
+/// ends of a real edge, keep those points exact. Otherwise an entire small
+/// solid can collapse, leaving no edges for a closedness check to catch.
+pub(crate) fn weld_rounded_seams(mesh: &MeshData, corner: &mut [u32], per_meter: f64) {
+    // A loose vertex must not stand for a cell that surface points share.
+    let mut used = vec![false; mesh.positions.len()];
+    for &i in mesh.indices.iter().flatten() {
+        used[i as usize] = true;
+    }
+    let mut first = FastMap::default();
+    let near = |(i, p): (usize, &[f32; 3])| {
+        if !used[i] {
+            return i as u32;
+        }
+        let [x, y, z] = p.map(|v| (v as f64 * per_meter).round() as i64);
+        *first.entry((x, y, z)).or_insert(i as u32)
+    };
+    let cell: Vec<u32> = mesh.positions.iter().enumerate().map(near).collect();
+    drop(first);
+    let mut keep_exact = vec![false; cell.len()];
+    for tri in &mesh.indices {
+        for k in 0..3 {
+            let (a, b) = (tri[k] as usize, tri[(k + 1) % 3] as usize);
+            if cell[a] == cell[b] && corner[a] != corner[b] {
+                keep_exact[cell[a] as usize] = true;
+            }
+        }
+    }
+    for (id, v) in corner.iter_mut().zip(cell) {
+        if !keep_exact[v as usize] {
+            *id = v;
+        }
+    }
+}
+
 /// Whether the triangles close up, whatever the mesh says about itself.
 pub(crate) fn is_closed(mesh: &MeshData) -> bool {
     !mesh.indices.is_empty() && first_open(&Edges::of(mesh, &equal_points(mesh))).is_none()
@@ -180,6 +213,64 @@ pub(crate) fn is_closed(mesh: &MeshData) -> bool {
 /// Every edge has one triangle on each side, no more and no less.
 pub(crate) fn each_edge_has_two_sides(mesh: &MeshData, corner: &[u32]) -> bool {
     Edges::of(mesh, corner).runs().all(|(_, e)| e.len() == 2 && (e[0].1 ^ e[1].1) & 1 == 1)
+}
+
+/// Approximate seam repair must leave a volume in every connected shell.
+/// Two nearby open sheets can acquire matching edges when welded. A separate
+/// solid in the same mesh must not hide their collapse.
+pub(crate) fn welded_volume(mesh: &MeshData, corner: &[u32], at: impl Fn(u32) -> DVec3) -> Option<f64> {
+    fn root(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            let next = parent[parent[i as usize] as usize];
+            parent[i as usize] = next;
+            i = next;
+        }
+        i
+    }
+    let mut parent: Vec<u32> = (0..corner.len() as u32).collect();
+    // As in Edges::of, ignore triangles already collapsed on input.
+    // A triangle that only collapses under this weld still needs a check.
+    let triangles = || mesh.indices.iter().filter_map(|tri| {
+        let ids = tri.map(|i| corner[i as usize]);
+        if ids[0] == ids[1] || ids[0] == ids[2] || ids[1] == ids[2] {
+            let [a, b, c] = tri.map(|i| mesh.positions[i as usize]);
+            if a == b || b == c || c == a {
+                return None;
+            }
+        }
+        Some(ids)
+    });
+    for tri in triangles() {
+        let ids = tri.map(|i| root(&mut parent, i));
+        let first = ids[0].min(ids[1]).min(ids[2]);
+        for id in ids {
+            parent[id as usize] = first;
+        }
+    }
+    let mut slots = vec![u32::MAX; parent.len()];
+    let mut shells = Vec::new();
+    for ids in triangles() {
+        let key = root(&mut parent, ids[0]);
+        let origin = at(key);
+        let [a, b, c] = ids.map(|id| at(id) - origin);
+        let terms = a * b.cross(c);
+        let slot = &mut slots[key as usize];
+        if *slot == u32::MAX {
+            *slot = shells.len() as u32;
+            shells.push((0.0_f64, 0.0_f64));
+        }
+        let (volume, magnitude) = &mut shells[*slot as usize];
+        *volume += terms.element_sum();
+        *magnitude += terms.abs().element_sum();
+    }
+    let mut total = 0.0;
+    for (volume, magnitude) in shells {
+        if volume.abs() <= 64.0 * f64::EPSILON * magnitude {
+            return None;
+        }
+        total += volume;
+    }
+    Some(total / 6.0)
 }
 
 /// The sides of all triangles, grouped by edge.
@@ -745,6 +836,20 @@ fn combine_here(op: BooleanOp, lhs: &MeshData, rhs: &MeshData, may_part: bool, a
     } else {
         rayon::join(|| Solid::new(lhs, "lhs"), || Solid::new(rhs, "rhs"))
     };
+    // Only inspect a pair of valid solids. Report malformed input first.
+    if let (Ok(a), Ok(b)) = (&a, &b) {
+        for (side, mesh) in [("lhs", lhs), ("rhs", rhs)] {
+            // Cuts have no joint mapping for new vertices. Even a disjoint
+            // union combines buffers. A disjoint difference returns lhs intact.
+            if (!mesh.joints.is_empty() || !mesh.weights.is_empty())
+                && (op == BooleanOp::Union || a.bounds.overlaps(&b.bounds, 0.0))
+            {
+                return Err(RezeError::geom(format!(
+                    "boolean {side} operand has skin joints or weights that cannot be preserved. Bake a static mesh first."
+                )));
+            }
+        }
+    }
     let (a, b) = (a?, b?);
     let tol = rounding(&a.bounds, &b.bounds);
     // solids set against each other may stand a rounding step apart, which is no gap

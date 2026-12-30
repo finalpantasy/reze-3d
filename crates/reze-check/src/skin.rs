@@ -355,9 +355,9 @@ pub fn check(model: &Model, stiff: &[Solid], o: &Options, out: &mut Vec<Finding>
             }
             let need_tris: usize = limbs.iter().enumerate().filter(|(i, _)| need_limb[*i]).map(|(_, l)| l.tris.len()).sum();
             let now: Vec<Option<Solid>> = if single_frame && need_tris <= PAR_LIMB_TRIS_LIMIT {
-                limbs.par_iter().enumerate().map(|(i, l)| need_limb[i].then(|| Solid::new(&soup(&at, skins, l)))).collect()
+                limbs.par_iter().enumerate().map(|(i, l)| need_limb[i].then(|| Solid::new(soup(&at, skins, l)))).collect()
             } else {
-                limbs.iter().enumerate().map(|(i, l)| need_limb[i].then(|| Solid::new(&soup(&at, skins, l)))).collect()
+                limbs.iter().enumerate().map(|(i, l)| need_limb[i].then(|| Solid::new(soup(&at, skins, l)))).collect()
             };
             drop(at);
             let test_pair = |&(pk, place): &(usize, crate::load::Rigid)| {

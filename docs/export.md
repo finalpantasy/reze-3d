@@ -7,7 +7,7 @@ reze make shop.rz -o shop.glb --texture-budget-mb 64
 reze pack-ktx2 shop.glb small.glb --zstd
 ```
 
-The budget is for generated maps in memory. One 1024 × 1024 set of three RGBA8 maps with mipmaps costs 16 MiB. Reze halves the largest sets until they fit, preferring to keep decals sharp on ties. It never enlarges small maps. The 64 px minimum, atlas sheets and extra baked maps can make a budget impossible. In that case `make` reports the problem before replacing the model. Imported pictures in imported materials stay separate. Use `--textures 4k` on its own for fixed masters.
+The budget is for generated maps in memory. One 1024 × 1024 set of three RGBA8 maps with mipmaps costs 16 MiB. Reze halves the largest sets until they fit, preferring to keep decals sharp on ties. It never enlarges small maps. The 64 px minimum, atlas sheets and extra baked maps can make a budget impossible. In that case `make` reports the problem before replacing the model. Imported pictures in imported materials stay separate. Use `--textures 4k` or `--textures 8k` on its own for fixed masters. Each complete 8K set needs about 1 GiB with mip levels. For one close-up surface use [res(8192)](materials.md#texture-detail-for-close-ups).
 
 Read `render.texture_sizes` for counts by edge length and `render.texture_bytes_rgba8` for the total. Check a close-up after lowering the budget.
 

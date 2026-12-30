@@ -346,12 +346,17 @@ pub fn texture_slots(v: &mut Value, f: &mut dyn FnMut(&mut Value)) {
 }
 
 pub(crate) fn named_texture_slots(v: &mut Value, f: &mut dyn FnMut(&str, &mut Value)) {
+    texture_infos(v, &mut |slot, info| f(slot, &mut info["index"]));
+}
+
+/// Visit the whole texture binding, including the UV set and transform.
+pub(crate) fn texture_infos(v: &mut Value, f: &mut dyn FnMut(&str, &mut Value)) {
     if let Some(o) = v.as_object_mut() {
         for (k, child) in o.iter_mut() {
             if k.ends_with("Texture") && child.get("index").is_some() {
-                f(k, &mut child["index"]);
+                f(k, child);
             } else if k != "extras" {
-                named_texture_slots(child, f);
+                texture_infos(child, f);
             }
         }
     }

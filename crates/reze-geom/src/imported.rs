@@ -17,6 +17,7 @@ pub(crate) fn from_file(op: &GeomOp) -> bool {
         GeomOp::Transform { inner, .. }
         | GeomOp::Mirror { inner, .. }
         | GeomOp::ProjectUv { inner, .. }
+        | GeomOp::Modify { inner, with: reze_ops::Modifier::TileUv { .. } }
         | GeomOp::Bevel { inner, .. }
         | GeomOp::LinearArray { inner, .. }
         | GeomOp::PolarArray { inner, .. } => from_file(inner),

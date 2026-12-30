@@ -1161,18 +1161,29 @@ fn cs_layer_rust(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = sm(0.62 - 0.62 * a, 0.68 - 0.62 * a, v);
 
     var stain = 0.0;
-    if (abs(g.n.y) <= 0.7 && k < 1.0) {
+    if (abs(g.n.y) <= 0.7 && k < 1.0 && g.p.y < U.hi_ao.y) {
         let column = fbm3(vec3<f32>(g.p.x, g.p.y * 0.05, g.p.z), 0.011, 3u, s2);
         let thread = sm(0.5, 0.68, column);
         if (thread > 0.0) {
-            let long_v = 0.08 + 0.45 * fbm3(vec3<f32>(g.p.x, 0.0, g.p.z), 0.05, 2u, add64(s2, vec2<u32>(1u, 0u)));
-            let s22 = add64(s2, vec2<u32>(2u, 0u));
+            // World-space sources, including the upper rim, match finish/effects.rs.
+            let drift = fbm3(vec3<f32>(g.p.x, 0.0, g.p.z), 0.05, 2u, add64(s2, vec2<u32>(1u, 0u)));
+            let long_v = 0.08 + 0.45 * drift;
+            let first = floor(g.p.y / 0.035 - drift) + 1.0;
+            let bias = (a - 0.5) * 0.12;
             var best = 0.0;
-            for (var i = 1; i <= 10; i = i + 1) {
-                let t = f32(i) / 10.5;
-                let o = vec3<f32>(g.p.x, g.p.y + long_v * t, g.p.z);
-                let spot = fbm3(o, 0.035, 3u, s22) + max(near_sharp_edge(out_gid, o), 0.0) * 0.16 + (a - 0.5) * 0.12;
-                best = max(best, sm(0.66, 0.76, spot) * (1.0 - t * t));
+            for (var i = 0; i < 16; i = i + 1) {
+                let y = min((first + f32(i) + drift) * 0.035, U.hi_ao.y);
+                let h = y - g.p.y;
+                let t = h / long_v;
+                let weight = 1.0 - t * t;
+                if (best >= weight) { break; }
+                let o = vec3<f32>(g.p.x, y, g.p.z);
+                let cloud = fbm3(o, 0.11, 3u, seed);
+                if (cloud + 0.16 + bias > 0.65) {
+                    let spot = cloud + max(near_sharp_edge(out_gid, o), 0.0) * 0.16 + bias;
+                    best = max(best, sm(0.65, 0.75, spot) * weight * sm(0.0, 0.01, h));
+                }
+                if (y >= U.hi_ao.y) { break; }
             }
             stain = best * thread * (1.0 - k);
         }

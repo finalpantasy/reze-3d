@@ -2,10 +2,10 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use reze_types::{ExportSceneView, RezeError, RezeResult};
+use reze_types::{ExportSceneView, ImportedSampler, ImportedTextureRole as Role, RezeError, RezeResult};
 use serde_json::json;
 
-use crate::{textures::TextureExportResult, BinBuilder};
+use crate::{textures::{FileTexture, TextureExportResult}, BinBuilder};
 
 pub(crate) fn add(scene: &ExportSceneView<'_>, bin: &mut BinBuilder, out: &mut TextureExportResult) -> RezeResult<()> {
     let mut ids: Vec<&str> = scene.materials.iter().filter(|m| m.1.imported.is_none()).filter_map(|m| m.1.texture_id.as_deref()).filter(|t| t.starts_with("file:")).collect();
@@ -23,23 +23,23 @@ fn add_files(
     if ids.is_empty() {
         return Ok(());
     }
-    if out.samplers.is_empty() {
-        out.samplers.push(json!({"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}));
-    }
-    // Several materials may share an image. The reader can evict a model
-    // before this export ends. Keep a Weak so its Arc address cannot be
-    // reused as another model's key, without retaining mesh or image data.
+    let default = ImportedSampler { mag_filter: Some(9729), min_filter: Some(9987), ..Default::default() };
+    let mut textures = reze_io::ImageTextures::new(&mut out.textures, &mut out.samplers);
+    // Image bytes are shared independently of the sampler used to read them.
+    // The reader can evict a model before this export ends. Keep a Weak so its
+    // Arc address cannot be reused as another model's key, without retaining
+    // mesh or image data.
     let mut written = HashMap::new();
     for &id in ids {
         let (model, material) = resolve(id).map_err(RezeError::invalid)?;
         let m = &model.materials[material];
         let mut slots = Vec::new();
-        for (slot, image) in [
-            ("baseColorTexture", m.base_texture),
-            ("metallicRoughnessTexture", m.metal_rough_texture),
-            ("normalTexture", m.normal_texture),
-            ("emissiveTexture", m.emissive_texture),
-            ("occlusionTexture", m.occlusion_texture),
+        for (slot, image, role) in [
+            ("baseColorTexture", m.base_texture, Role::BaseColor),
+            ("metallicRoughnessTexture", m.metal_rough_texture, Role::MetallicRoughness),
+            ("normalTexture", m.normal_texture, Role::Normal),
+            ("emissiveTexture", m.emissive_texture, Role::Emissive),
+            ("occlusionTexture", m.occlusion_texture, Role::Occlusion),
         ] {
             let Some(image) = image else { continue };
             let key = (Arc::as_ptr(&model), image);
@@ -49,12 +49,21 @@ fn add_files(
                     let found = &model.images[image];
                     let view = bin.push_bytes(&found.data, None);
                     out.images.push(json!({"name": found.name, "bufferView": view, "mimeType": found.mime}));
-                    out.textures.push(json!({"sampler": 0, "source": out.images.len() - 1}));
-                    written.insert(key, (Arc::downgrade(&model), out.textures.len() - 1));
-                    out.textures.len() - 1
+                    written.insert(key, (Arc::downgrade(&model), out.images.len() - 1));
+                    out.images.len() - 1
                 }
             };
-            slots.push((slot, at));
+            let parameter = match slot {
+                "occlusionTexture" if m.occlusion_strength != 1.0 => Some(("strength", m.occlusion_strength)),
+                "normalTexture" if m.normal_scale != 1.0 => Some(("scale", m.normal_scale)),
+                _ => None,
+            };
+            let settings = m.sampling(role);
+            let sampler = settings.and_then(|s| s.sampler).unwrap_or(default);
+            let index = textures.bind(at, Some(sampler));
+            let transform = settings.and_then(|s| s.transform);
+            let tex_coord = settings.map_or(0, |s| s.tex_coord);
+            slots.push(FileTexture { slot, index, parameter, tex_coord, transform });
         }
         out.imported.insert(id.to_string(), slots);
     }
@@ -93,8 +102,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(Arc::weak_count(&source), 0);
-        assert_eq!(out.imported["first"], [("baseColorTexture", 0)]);
-        assert_eq!(out.imported["again"], out.imported["first"]);
+        let bound = |id: &str| out.imported[id].iter().map(|t| (t.slot, t.index)).collect::<Vec<_>>();
+        assert_eq!(bound("first"), [("baseColorTexture", 0)]);
+        assert_eq!(bound("again"), bound("first"));
         assert_eq!(out.images.len(), 1);
         assert_eq!(out.textures.len(), 1);
     }

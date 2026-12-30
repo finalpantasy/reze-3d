@@ -46,6 +46,8 @@ struct Built {
     out: PathBuf,
     textures: Option<u64>,
     report: String,
+    /// Failed and total script expectations in the report.
+    expectations: Option<(usize, usize)>,
     /// None until looked for.
     problems: Option<Vec<String>>,
     /// Only a complete, clean pair of checks on the last export can be reused.
@@ -178,14 +180,17 @@ impl picture::Preview for &Export {
 }
 
 enum TouchingReport {
-    Findings { found: Vec<String>, allowed: Vec<String>, skipped: Vec<String> },
+    /// Complete checks whose only messages describe detached geometry.
+    Loose { key: CheckKey, found: Vec<String>, total: usize },
+    Findings { found: Vec<String>, total: usize, allowed: Vec<String>, skipped: Vec<String> },
     NotChecked(String),
 }
 
 impl TouchingReport {
     fn text(&self, all: bool) -> String {
         match self {
-            Self::Findings { found, allowed, skipped } => {
+            Self::Loose { found, .. } => listed_mode("crossing or loose", found, all),
+            Self::Findings { found, allowed, skipped, .. } => {
                 let mut text = listed_mode("crossing or loose", found, all);
                 if !allowed.is_empty() {
                     text += &listed_mode("allowed contacts, not checked", allowed, all);
@@ -197,6 +202,51 @@ impl TouchingReport {
             }
             Self::NotChecked(e) => format!("crossing or loose: not checked: {e}\n"),
         }
+    }
+}
+
+impl Built {
+    /// Keep every kind of finding visible. Full diagnostics remain available
+    /// through check and in an ordinary rebuild of this same cached export.
+    fn brief(&self, action: &str, reply: crate::Reply) -> String {
+        let mut notes = Vec::new();
+        if let Some((failed, total)) = self.expectations.filter(|(failed, _)| *failed > 0) {
+            notes.push(format!("{failed}/{total} expectations failed"));
+        }
+        if !self.warnings.is_empty() {
+            notes.push(format!("warnings {}", self.warnings.len()));
+        }
+        let mut touching = |total: usize| if total > 0 {
+            notes.push(if reply == crate::Reply::Author {
+                format!("{total} findings")
+            } else {
+                format!("crossing or loose {total}")
+            });
+        };
+        match &self.touching {
+            TouchingReport::Loose { total, .. } => touching(*total),
+            TouchingReport::Findings { total, allowed, skipped, .. } => {
+                touching(*total);
+                if !allowed.is_empty() { notes.push(format!("allowed contacts not checked {}", allowed.len())); }
+                if !skipped.is_empty() { notes.push(format!("not checked {}", skipped.len())); }
+            }
+            TouchingReport::NotChecked(_) => notes.push("crossing or loose not checked".into()),
+        }
+        match &self.problems {
+            Some(items) if !items.is_empty() => notes.push(format!("problems {}", items.len())),
+            Some(_) => (),
+            None => notes.push("problems not checked".into()),
+        }
+        if reply == crate::Reply::Author {
+            let status = if action == "unchanged" { "unchanged" } else { "ok" };
+            return if notes.is_empty() { status.into() } else { format!("{status}; {}", notes.join("; ")) };
+        }
+        let mut text = format!("{action} {}", self.out.display());
+        if !notes.is_empty() {
+            text += &format!("; {}; call check", notes.join("; "));
+        }
+        text.push('\n');
+        text
     }
 }
 
@@ -261,18 +311,37 @@ impl CheckKey {
 fn verify(
     glb: &[u8],
     triangles: usize,
-    previous: Option<CheckKey>,
+    previous: Option<&Built>,
     named: &dyn Fn(&mut [reze_check::Finding]),
 ) -> (TouchingReport, Option<Vec<String>>, Option<CheckKey>) {
     let check_qa = triangles <= CHECKED_BY_MAKE;
     let key = if check_qa { CheckKey::of(glb) } else { None };
-    if key.is_some() && key == previous {
-        let clean = TouchingReport::Findings { found: vec![], allowed: vec![], skipped: vec![] };
-        return (clean, Some(vec![]), key);
+    if let (Some( key), Some(previous)) = ( key, previous) {
+        if previous.clean == Some(key) {
+            let clean = TouchingReport::Findings { found: vec![], total: 0, allowed: vec![], skipped: vec![] };
+            return (clean, Some(vec![]), Some( key));
+        }
+        if let TouchingReport::Loose { key: saved, found, total } = &previous.touching {
+            if *saved == key {
+                return (TouchingReport::Loose { key, found: found.clone(), total: *total }, Some(vec![]), None);
+            }
+        }
     }
-    let report = match reze_check::check(glb, &Default::default()) {
-        Ok(mut r) => {
+    let qa = check_qa.then(|| problems(glb));
+    let report = match reze_check::check_counted(glb, &Default::default()) {
+        Ok((mut r, total)) => {
             named(&mut r.findings);
+            // Loose warnings depend only on geometry and node names in CheckKey.
+            // They never receive source lines from name_cuts. Keep the warnings,
+            // including the checker's count of additional loose pieces.
+            if let Some(key) = key.filter(|_| qa.as_ref().is_some_and(Vec::is_empty)
+                && r.allowed.is_empty() && r.skipped.is_empty() && r.depths.is_empty()
+                && !r.findings.is_empty()
+                && r.findings.iter().all(|f| f.warning && f.kind == "loose" && f.clip.is_none()))
+            {
+                let found = r.findings.iter().map(reze_check::Finding::text).collect();
+                return (TouchingReport::Loose { key, found, total }, qa, None);
+            }
             // The checker's findings carry their own severity. Don't parse its
             // display text (which capitalizes ERROR and limits the shown list).
             // Show errors first, then what is not proven, so the compact MCP list cannot hide them behind warnings.
@@ -280,12 +349,11 @@ fn verify(
             let found: Vec<String> = r.findings.iter()
                 .map(|f| f.text())
                 .collect();
-            TouchingReport::Findings { found, allowed: r.allowed, skipped: r.skipped }
+            TouchingReport::Findings { found, total, allowed: r.allowed, skipped: r.skipped }
         }
         Err(e) => TouchingReport::NotChecked(e),
     };
-    let qa = check_qa.then(|| problems(glb));
-    let clean = matches!(&report, TouchingReport::Findings { found, allowed, skipped }
+    let clean = matches!(&report, TouchingReport::Findings { found, allowed, skipped, .. }
         if found.is_empty() && allowed.is_empty() && skipped.is_empty())
         && qa.as_ref().is_some_and(Vec::is_empty);
     (report, qa, key.filter(|_| clean))
@@ -465,9 +533,14 @@ impl Server {
         self.store.as_ref().ok_or_else(|| "nothing is built yet; call make with a script".into())
     }
 
+    #[cfg(test)]
     pub(crate) fn make(&mut self, args: &Value) -> Result<Answer, String> {
+        self.make_with(args, crate::Reply::Full)
+    }
+
+    pub(crate) fn make_with(&mut self, args: &Value, reply: crate::Reply) -> Result<Answer, String> {
         let mut previous = None;
-        let mut result = self.try_make(args, &mut previous);
+        let mut result = self.try_make(args, &mut previous, reply);
         // This applies to named replacements and same-output drafts too,
         // even though neither takes an automatic backup.
         if result.is_err() && (args["script"].is_string() || args["file"].is_string()) && !self.current_was_kept() {
@@ -485,7 +558,7 @@ impl Server {
                 self.cool();
                 self.restore_previous(old);
             } else {
-                let note = self.retain_previous(old, result.is_ok());
+                let note = self.retain_previous(old, result.is_ok(), reply.short());
                 match &mut result {
                     Ok(answer) => answer.text += &note,
                     Err(error) => {
@@ -498,7 +571,52 @@ impl Server {
         result
     }
 
-    fn try_make(&mut self, args: &Value, previous: &mut Option<Server>) -> Result<Answer, String> {
+    /// An explicit destination change can use the exact bytes already checked
+    /// by make. Keep the ordinary build for any source, parameter, save,
+    /// texture, preview or packing request.
+    fn republish(&mut self, args: &Value, reply: crate::Reply) -> Result<Option<Answer>, String> {
+        let Some(name) = args["out"].as_str() else { return Ok(None) };
+        if args["picture"].as_bool().unwrap_or(!reply.short())
+            || !args.as_object().is_some_and(|m| m.keys().all(|k| matches!(k.as_str(), "out" | "picture" | "model")))
+            || self.history.live.is_some() || self.textures.is_some() || !self.current_was_kept()
+        {
+            return Ok(None);
+        }
+        let out = PathBuf::from(name);
+        let current = self.out_path();
+        let Some(b) = self.built.as_mut() else { return Ok(None) };
+        if b.out == out || b.out != current || b.saved.is_some() || b.textures.is_some()
+            || Some(&b.source) != self.source.as_ref() || b.settings != self.settings || b.dir != self.dir
+            || !out.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
+            || reze_export::reject_usd_glb_target(&out).is_err()
+            || reads_files(&b.source, &b.dir) || !reze_files::unchanged(&self.history.reads)
+        {
+            return Ok(None);
+        }
+        protect_inputs(self.history.inputs().map(PathBuf::as_path), &out, None, None)?;
+        let Some(export) = self.history.export.as_mut().filter(|e| e.out == b.out) else { return Ok(None) };
+        let Some(tail) = b.report.strip_prefix(b.out.to_string_lossy().as_ref()) else { return Ok(None) };
+        let Ok(Some(bytes)) = export.matching_bytes() else { return Ok(None) };
+        let report = format!("{}{tail}", out.display());
+        folder_for(&out)?;
+        reze_files::write(&out, bytes).map_err(|e| Failure::Save(format!("'{}': {e}", out.display())))?;
+
+        // Publish first. On failure the scene, current path and undo stack
+        // still describe the previous successful output.
+        b.report = report;
+        b.out = out.clone();
+        let formatted = || format!("reused export\n{}changed: no part's geometry", b.report);
+        let text = if reply.short() { b.brief("wrote", reply) } else { formatted() };
+        export.out = out.clone();
+        self.out = Some(out);
+        self.history.draft_inputs.clear();
+        self.keep()?;
+        self.claim_output();
+        Ok(Some(Answer::from(text)))
+    }
+
+    fn try_make(&mut self, args: &Value, previous: &mut Option<Server>, reply: crate::Reply) -> Result<Answer, String> {
+        if let Some(answer) = self.republish(args, reply)? { return Ok(answer); }
         let file = args["file"].as_str();
         let source = match (args["script"].as_str(), file) {
             (Some(s), _) => Some(s.to_string()),
@@ -514,7 +632,8 @@ impl Server {
             Some("1k") => Some(1024),
             Some("2k") => Some(2048),
             Some("4k") => Some(4096),
-            Some(v) => return Err(format!("textures is 512, 1k, 2k or 4k, not '{v}'")),
+            Some("8k") => Some(8192),
+            Some(v) => return Err(format!("textures is 512, 1k, 2k, 4k or 8k, not '{v}'")),
         };
         let small = args["small"].as_str().map(PathBuf::from);
         let had_new_source = source.is_some();
@@ -566,7 +685,7 @@ impl Server {
         let ready = [Some(self.out_path()), small.clone()].iter().flatten().try_for_each(|p| folder_for(p));
         let ready = ready.map_err(|e| if self.history.live.is_some() { Failure::Save(e) } else { Failure::Build(e) });
         let prev_inputs = std::mem::take(&mut self.history.draft_inputs);
-        let built = ready.and_then(|()| self.build_with_small(args["picture"].as_bool().unwrap_or(true), small.as_deref()));
+        let built = ready.and_then(|()| self.build_with_small(args["picture"].as_bool().unwrap_or(!reply.short()), small.as_deref(), reply));
         self.history.reloaded = None;
         match built {
             Ok(answer) => Ok(answer),
@@ -623,12 +742,12 @@ impl Server {
     }
 
     pub(crate) fn build(&mut self, want_picture: bool) -> Result<Answer, Failure> {
-        self.build_with_small(want_picture, None)
+        self.build_with_small(want_picture, None, crate::Reply::Full)
     }
 
-    fn build_with_small(&mut self, want_picture: bool, small: Option<&Path>) -> Result<Answer, Failure> {
+    pub(crate) fn build_with_small(&mut self, want_picture: bool, small: Option<&Path>, reply: crate::Reply) -> Result<Answer, Failure> {
         let mut files = reze_files::Read::new();
-        let answer = self.build_once(want_picture, small, &mut files).inspect_err(|_| {
+        let answer = self.build_once(want_picture, small, &mut files, reply).inspect_err(|_| {
             // Only reserve existing imports. Artists may still need to
             // create missing files before retrying this draft.
             self.history.draft_inputs.extend(files.into_iter().filter_map(|(path, digest)| digest.map(|_| path)));
@@ -639,10 +758,12 @@ impl Server {
         Ok(answer)
     }
 
-    fn build_once(&mut self, want_picture: bool, small: Option<&Path>, files: &mut reze_files::Read) -> Result<Answer, Failure> {
+    fn build_once(&mut self, want_picture: bool, small: Option<&Path>, files: &mut reze_files::Read, reply: crate::Reply) -> Result<Answer, Failure> {
         let start = Instant::now();
         let mut source = self.source.clone().unwrap_or_default();
         let out = self.out_path();
+        // Always tell the client where an automatically named file went.
+        let reply = if self.out.is_none() && reply == crate::Reply::Author { crate::Reply::Compact } else { reply };
         // An explicit save can follow the input script. A binary destination
         // must never replace it, including on a warm build, edit or undo.
         // The followed save file counts too: it is protected by file identity.
@@ -668,7 +789,7 @@ impl Server {
                     None => false,
                 };
                 if current {
-                    let mut text = format!("unchanged, {:.1} ms\n{}", ms(start), b.report);
+                    let mut text = if reply.short() { b.brief("unchanged", reply) } else { format!("unchanged, {:.1} ms\n{}", ms(start), b.report) };
                     if let Some(small) = small {
                         let out_file = reze_files::Out::new(small).map_err(|e| Failure::Save(format!("'{}': {e}", small.display())))?;
                         let staged = crate::program::stage_small(&out, &out, small, out_file).map_err(Failure::Save)?;
@@ -739,7 +860,7 @@ impl Server {
         };
         let (built, reused) = store.shape_counts();
         let stats = store.stats();
-        let previous = self.built.as_ref().filter(|_| !stale).and_then(|b| b.clean);
+        let previous = self.built.as_ref().filter(|_| !stale);
         let (touching, found, clean) = verify(&glb, stats.total_triangles as usize, previous, &|f| {
             crate::whose::name_cuts(&source, (settings, &self.dir, (Share::Off, false, false)), detail, f)
         });
@@ -752,12 +873,17 @@ impl Server {
             drop(glb);
             None
         };
-        let parts = crate::measure::parts(&store);
-        let size = crate::measure::size_text(&parts);
-        let names = parts.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
-        let measured = crate::expect::report_parts(&source, &parts).map_or_else(String::new, |e| format!("{}\n", e.text));
-        let shapes = crate::changes::shapes_from_parts(&parts);
-        drop(parts);
+        // Expectations can ask for surface distances. A normal build only
+        // needs the size, names and edit signatures of the indexed geometry.
+        let (shapes, measured) = if crate::expect::has_expectations(&source) {
+            let parts = crate::measure::parts(&store);
+            (crate::changes::shapes_from_parts(&parts), crate::expect::report_parts(&source, &parts))
+        } else {
+            (crate::changes::shapes(&store), None)
+        };
+        let (size, names) = crate::measure::shape_summary(&shapes);
+        let expectations = measured.as_ref().map(|r| (r.failed, r.total));
+        let measured = measured.map_or_else(String::new, |e| format!("{}\n", e.text));
         let report = format!(
             "{} ({} kB)\nsize x y z: {size} m\ntriangles: {}; parts: {}{}{}{}\n{measured}{}{}{}{}",
             out.display(),
@@ -784,10 +910,13 @@ impl Server {
                 None => "problems: not checked on a model this big; call check\n".into(),
             },
         );
-        let mut text = format!("built in {:.0} ms ({built} shapes made, {reused} reused)\n{report}", ms(start));
-        // against another model altogether there is nothing to say
-        if let Some(b) = self.built.as_ref().filter(|b| b.shapes.keys().any(|n| shapes.contains_key(n))) {
-            text = format!("{text}{}{}", if text.ends_with('\n') { "" } else { "\n" }, crate::changes::between(&b.shapes, &shapes));
+        let mut text = String::new();
+        if !reply.short() {
+            text = format!("built in {:.0} ms ({built} shapes made, {reused} reused)\n{report}", ms(start));
+            // against another model altogether there is nothing to say
+            if let Some(b) = self.built.as_ref().filter(|b| b.shapes.keys().any(|n| shapes.contains_key(n))) {
+                text = format!("{text}{}{}", if text.ends_with('\n') { "" } else { "\n" }, crate::changes::between(&b.shapes, &shapes));
+            }
         }
         let read = cache.finish();
         *files = read;
@@ -835,7 +964,7 @@ impl Server {
         }
         self.store = Some(store);
         self.history.reads = std::mem::take(files);
-        self.built = Some(Built {
+        let built = Built {
             shapes,
             source,
             saved: self.history.live.clone(),
@@ -844,6 +973,7 @@ impl Server {
             out: out.clone(),
             textures: self.textures,
             report,
+            expectations,
             problems: found,
             clean,
             touching,
@@ -851,7 +981,9 @@ impl Server {
             warnings,
             png: png.clone(),
             previews: Previews::default(),
-        });
+        };
+        if reply.short() { text = built.brief("wrote", reply); }
+        self.built = Some(built);
         self.history.export = Some(Export { out, digest, len: size_bytes });
         Ok(Answer { text, png })
     }
@@ -1211,7 +1343,7 @@ mod report_tests {
     fn flow_touching_report_expands_cached_sections_only_when_requested() {
         let found: Vec<String> = (1..=10).map(|n| format!("loose {n}")).collect();
         let report = TouchingReport::Findings {
-            found,
+            total: found.len(), found,
             allowed: vec!["allowed one".into(), "allowed two".into()],
             skipped: vec!["skipped one".into(), "skipped two".into()],
         };
@@ -1437,7 +1569,7 @@ mod verification_tests {
         assert_ne!(first, paint);
         assert!(server.built.as_ref().unwrap().clean == key);
         assert_eq!(server.history.export.as_ref().unwrap().digest, reze_files::digest_bytes(&paint));
-        let (_, qa, again) = verify(&paint, 12, key, &|_| panic!("clean repaint reran contact checks"));
+        let (_, qa, again) = verify(&paint, 12, server.built.as_ref(), &|_| panic!("clean repaint reran contact checks"));
         assert!(again == key && qa == Some(vec![]));
 
         let changed = script.replace("#d66522", "#265385").replace("size x 1m", "size x 2m");
@@ -1446,6 +1578,32 @@ mod verification_tests {
         let answer = server.edit(&json!({"name":"side","code":"2m","picture":false})).unwrap();
         assert!(answer.text.contains("expect: 1 of 1"), "{}", answer.text);
         assert!(server.built.as_ref().unwrap().clean != key);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repaint_preserves_geometry_only_loose_warnings_and_rechecks_edits() {
+        let dir = std::env::temp_dir().join(format!("reze-loose-repaint-{}", std::process::id()));
+        let out = dir.join("model.glb");
+        let mut server = Server::default();
+        let script = "let tint = \"#864731\"\nlet width = 30cm\nshow for i in 0..16: box(width,20cm,24mm) |> move(i*36cm,0m,0m) |> paint(tint)";
+        server.make(&json!({"script":script, "out":out, "picture":false})).unwrap();
+        let old = fs::read(&out).unwrap();
+        let original = server.built.as_ref().unwrap().touching.text(true);
+        assert!(original.contains("warning loose") && original.contains("more loose pieces"), "{original}");
+        server.edit(&json!({"name":"tint","code":"\"#26769d\"","picture":false})).unwrap();
+        let paint = fs::read(&out).unwrap();
+        assert_ne!(old, paint);
+        assert_eq!(server.built.as_ref().unwrap().touching.text(true), original);
+
+        let previous = server.built.as_ref().unwrap();
+        let (report, qa, clean) = verify(&old, 192, Some(previous), &|_| panic!("unchanged loose geometry was checked again"));
+        assert_eq!(report.text(true), original);
+        assert!(qa == Some(vec![]) && clean.is_none());
+        server.edit(&json!({"name":"width","code":"32cm","picture":false})).unwrap();
+        let changed = server.built.as_ref().unwrap().touching.text(true);
+        assert_ne!(changed, original);
+        assert!(changed.contains("320 x 200 x 24 mm"), "{changed}");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1463,9 +1621,9 @@ mod verification_tests {
         let key = server.built.as_ref().unwrap().clean;
         assert!(key.is_some());
         let bytes = fs::read(&out).unwrap();
-        let (_, qa, large) = verify(&bytes, CHECKED_BY_MAKE + 1, key, &|_| {});
+        let (_, qa, large) = verify(&bytes, CHECKED_BY_MAKE + 1, server.built.as_ref(), &|_| {});
         assert!(qa.is_none() && large.is_none());
-        let (bad, _, malformed) = verify(&bytes[..20], 12, key, &|_| {});
+        let (bad, _, malformed) = verify(&bytes[..20], 12, server.built.as_ref(), &|_| {});
         assert!(matches!(bad, TouchingReport::NotChecked(_)) && malformed.is_none());
         fs::remove_dir_all(dir).unwrap();
     }

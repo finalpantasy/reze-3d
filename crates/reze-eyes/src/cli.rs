@@ -514,7 +514,11 @@ pub fn compare_run(a: &[String]) -> Result<Output, String> {
         ask.measured = v["camera"]["placed"].as_bool();
     }
     let mut s = find_camera(&m, &r, &ask)?;
-    if let Some(b) = get("before").filter(|b| !b.ends_with(".json")) {
+    // A repeated MCP comparison can use the same private revision on
+    // both sides. Solve and measure it once, retaining both report columns.
+    let before = get("before").filter(|b| !b.ends_with(".json"));
+    let same = before.is_some_and(|b| b == a.file.as_os_str());
+    if let Some(b) = before.filter(|_| !same) {
         // Both versions are judged through the same camera: the one that fits better.
         let mb = scene::load(Path::new(b))?;
         let mut sb = find_camera(&mb, &r, &ask)?;
@@ -543,7 +547,7 @@ pub fn compare_run(a: &[String]) -> Result<Output, String> {
             t += if ask.measured.is_some() { "\nNo numbers are given: the model is not where the camera looks.\n" } else { "\nNo numbers are given, because the camera behind the reference was not found. Try --view side|front|top or AZ:EL, --mask, or 4 or more --pairs.\n" };
         }
         Some(rep) => {
-            if let Some(o) = &old {
+            if let Some(o) = old.as_ref().or_else(|| same.then_some(&v)) {
                 let (bt, bv) = before_after(o, &v);
                 t += &bt;
                 v["change"] = bv;

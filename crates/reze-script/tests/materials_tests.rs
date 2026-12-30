@@ -8,6 +8,17 @@ fn named<'a>(all: &'a [Value], op: &str) -> Vec<&'a Value> {
 }
 
 #[test]
+fn cracked_paint_has_a_physical_repeat_and_two_colors() {
+    let all = ops(r##"show box(10cm, 2cm, 10cm) |> texture("cracked_paint", "#ff0000", "#0000ff")"##);
+    let textures = named(&all, "create_texture");
+    assert_eq!(textures.len(), 1);
+    let film = &textures[0]["recipe"];
+    assert_eq!(film["name"], "cracked_paint");
+    assert!((film["repeat"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+    assert_eq!(film["colors"], serde_json::json!([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]));
+}
+
+#[test]
 fn layers_and_lettering_bake_onto_the_mesh() {
     let all = ops("show box(20cm, 10cm, 10cm) |> paint(\"#aa3322\") |> text(\"AB\", 3cm) |> wear(0.5) |> rust(0.3)");
     assert_eq!(named(&all, "bake_mesh_textures").len(), 1);

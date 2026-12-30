@@ -116,27 +116,37 @@ fn fit(commands: &mut [Value], limit: u64, keep_map: impl Fn(&Value) -> bool, sh
             }
         }
     }
+    match_unwrap_sizes(commands, &meshes);
+    Ok(limit - maps)
+}
+
+fn match_unwrap_sizes(commands: &mut [Value], meshes: &HashMap<String, u64>) {
+    if meshes.is_empty() { return; }
     for c in commands.iter_mut().filter(|c| c["op"] == "create_mesh" && c["recipe"]["op"] == "unwrap_uv") {
         if let Some(edge) = c["id"].as_str().and_then(|id| meshes.get(id)) {
             c["recipe"]["tex_size"] = (*edge).into();
         }
     }
-    Ok(limit - maps)
 }
 
-/// `reze make --textures 512|1k|2k|4k`: 4k makes every map a native 4096 master (computed at
-/// that size, not stretched); the others only cap the sizes, for quick builds.
+/// Fixed 4K and 8K masters are generated at the requested size. Smaller
+/// choices only cap existing maps. Recipe inputs and lamps stay small.
 pub fn set_texture_size(commands: &mut [Value], px: u64) {
-    for c in commands {
+    let mut meshes = HashMap::new();
+    for c in &mut *commands {
         let op = c["op"].as_str().unwrap_or("");
         let hidden = c["id"].as_str().is_some_and(|i| i.starts_with('~'));
         if (op == "create_texture" && !hidden) || op == "bake_mesh_textures" {
             let now = c["size"].as_u64().unwrap_or(256);
-            // a lamp's pictures are never written, so they are not made larger
             let lamp = c["recipe"]["name"] == "paint" && !c["recipe"]["emissive_strength"].is_null();
-            c["size"] = Value::from(if px >= 4096 && !lamp { px } else { now.min(px) });
+            let edge = if px >= 4096 && !lamp { px } else { now.min(px) };
+            if let Some(id) = c["mesh_id"].as_str() {
+                meshes.insert(id.to_owned(), edge);
+            }
+            c["size"] = Value::from(edge);
         }
     }
+    match_unwrap_sizes(commands, &meshes);
 }
 
 /// Read image width from PNG IHDR or JPEG SOF header without decoding pixel data.
@@ -172,35 +182,78 @@ fn picture_width(path: &str) -> Option<usize> {
     crate::picture::Picture::load(path).ok().map(|p| p.w)
 }
 
-/// Picture files used as textures that are smaller than 4096 pixels wide: a 4k map made from
-/// one is stretched and holds no more detail than the file.
+/// Report a smaller source once, at the largest size that actually uses
+/// it. The hidden 64 px recipe preview can feed a much larger mesh bake.
 pub fn small_pictures(commands: &[Value]) -> Vec<String> {
-    let mut paths = std::collections::BTreeSet::new();
+    let mut baked = HashMap::new();
+    for c in commands.iter().filter(|c| c["op"] == "bake_mesh_textures") {
+        if let (Some(id), Some(edge)) = (c["base_texture_id"].as_str(), c["size"].as_u64()) {
+            let largest = baked.entry(id).or_insert(0u64);
+            *largest = (*largest).max(edge);
+        }
+    }
+    let mut paths = std::collections::BTreeMap::new();
     for c in commands {
-        let recipe = &c["recipe"];
-        let mut stack = vec![recipe];
+        let edge = c["size"].as_u64().unwrap_or(4096);
+        let bake = c["id"].as_str().and_then(|id| baked.get(id)).copied().unwrap_or(0);
+        let mut stack = vec![&c["recipe"]];
         while let Some(r) = stack.pop() {
-            if r.is_null() {
-                continue;
-            }
+            if r.is_null() { continue; }
             stack.push(&r["base"]);
+            for layer in r["layers"].as_array().into_iter().flatten() {
+                stack.push(&layer["coat"]["look"]);
+            }
             let marks = r["marks"].as_array().into_iter().flatten().map(|m| &m["image"]);
             for path in std::iter::once(&r["path"]).chain(marks).filter_map(Value::as_str) {
-                paths.insert(path);
+                let largest = paths.entry(path).or_insert(0u64);
+                *largest = (*largest).max(edge).max(bake);
             }
         }
     }
-    paths
-        .into_iter()
-        .filter(|path| picture_width(path).is_some_and(|w| w < 4096))
-        .map(str::to_string)
-        .collect()
+    paths.into_iter().filter_map(|(path, edge)| {
+        picture_width(path).filter(|&w| (w as u64) < edge).map(|_| path.to_string())
+    }).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn master_size_keeps_mesh_gutters_in_sync_and_skips_recipe_inputs() {
+        let mut commands = [
+            json!({"op":"create_texture","id":"~source","size":64}),
+            json!({"op":"create_texture","id":"lamp","size":256,"recipe":{"name":"paint","emissive_strength":2}}),
+            json!({"op":"create_texture","id":"cloth","size":512}),
+            json!({"op":"create_mesh","id":"panel","recipe":{"op":"unwrap_uv","tex_size":512,"padding_px":4}}),
+            json!({"op":"create_mesh","id":"other","recipe":{"op":"unwrap_uv","tex_size":256}}),
+            json!({"op":"bake_mesh_textures","mesh_id":"panel","base_texture_id":"~source","size":512}),
+        ];
+        for edge in [8192, 4096, 1024] {
+            set_texture_size(&mut commands, edge);
+            assert_eq!(commands[0]["size"], 64);
+            assert_eq!(commands[1]["size"], 256);
+            assert_eq!(commands[2]["size"], edge);
+            assert_eq!(commands[3]["recipe"]["tex_size"], edge);
+            assert_eq!(commands[3]["recipe"]["padding_px"], 4);
+            assert_eq!(commands[4]["recipe"]["tex_size"], 256);
+            assert_eq!(commands[5]["size"], edge);
+            assert_eq!(texture_memory(&commands), (2, 32 * edge * edge));
+        }
+    }
+
+    #[test]
+    fn budget_can_reduce_a_selected_eight_k_master_without_growing_other_sets() {
+        let mut commands = [
+            json!({"op":"create_texture","id":"cloth","size":8192}),
+            json!({"op":"create_texture","id":"trim","size":256}),
+        ];
+        assert_eq!(texture_memory(&commands), (2, 1025 << 20));
+        fit_texture_budget(&mut commands, 257 << 20).unwrap();
+        assert_eq!(commands[0]["size"], 4096);
+        assert_eq!(commands[1]["size"], 256);
+    }
 
     #[test]
     fn only_retained_maps_compete_with_sheets() {
@@ -260,6 +313,12 @@ mod tests {
         assert_eq!(small_pictures(&cmds), vec![sp.clone()]);
         assert_eq!(picture_width(&sp), Some(512));
         assert_eq!(picture_width(&bp), Some(4096));
+        let hidden = json!({"op":"create_texture","id":"~wood","size":64,"recipe":{"base":{"path":bp}}});
+        let bake = json!({"op":"bake_mesh_textures","base_texture_id":"~wood","size":8192});
+        let direct = json!({"op":"create_texture","id":"tile","size":8192,"recipe":{"path":bp}});
+        assert_eq!(small_pictures(&[direct.clone()]), vec![bp.clone()]);
+        assert_eq!(small_pictures(&[hidden.clone(), bake.clone()]), vec![bp.clone()]);
+        assert_eq!(small_pictures(&[hidden, bake, direct]), vec![bp]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

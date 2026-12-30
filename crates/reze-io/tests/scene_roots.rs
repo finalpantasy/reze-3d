@@ -104,4 +104,70 @@ fn animated_lod_channels_keep_their_original_mesh_bindings() {
     let m = load(&glb, Options::default()).unwrap();
     let targets: Vec<_> = m.clips[0].channels.iter().map(|c| (c.node, c.path, m.nodes[c.node].mesh)).collect();
     assert_eq!(targets, [(2, "weights", Some(0)), (1, "weights", Some(0))]);
+    assert_eq!(m.triangles(), 2);
+    assert_eq!(m.bounds(), Some(([4., 0., 0.], [9., 1., 0.])));
+}
+
+#[test]
+fn animated_parents_and_skins_do_not_place_dormant_gpu_arrays() {
+    let (dir, mut doc) = fixture("moving");
+    let src = dir.join("input.gltf");
+    // An inactive carrier with two copies, an active mesh, and a joint
+    // root outside its subtree. The two scene graphs share the final node.
+    doc["scenes"][0]["nodes"] = json!([1, 4]);
+    doc["scenes"][1]["nodes"] = json!([0, 4, 5]);
+    doc["nodes"].as_array_mut().unwrap().push(json!({"name":"bone","translation":[4,0,0]}));
+    doc["extensionsUsed"] = json!(["MSFT_lod","EXT_mesh_gpu_instancing"]);
+    doc["nodes"][1]["extensions"] = json!({"EXT_mesh_gpu_instancing":{"attributes":{"TRANSLATION":2}}});
+    let mut bin = fs::read(dir.join("tri.bin")).unwrap();
+    bin.extend([0.0f32, 1.0, 0.,0.,0., 2.,0.,0.].into_iter().flat_map(f32::to_le_bytes));
+    bin.extend([0u8;12]);
+    bin.extend([1.0f32,0.,0.,0.].repeat(3).iter().flat_map(|v| v.to_le_bytes()));
+    fs::write(dir.join("tri.bin"), &bin).unwrap();
+    doc["buffers"][0]["byteLength"] = json!(bin.len());
+    for (offset, len, count, ty, component) in [
+        (36,8,2,"SCALAR",5126), (44,24,2,"VEC3",5126), (68,12,3,"VEC4",5121), (80,48,3,"VEC4",5126)
+    ] {
+        let i = doc["bufferViews"].as_array().unwrap().len();
+        doc["bufferViews"].as_array_mut().unwrap().push(json!({"buffer":0,"byteOffset":offset,"byteLength":len}));
+        doc["accessors"].as_array_mut().unwrap().push(json!({"bufferView":i,"componentType":component,"count":count,"type":ty}));
+    }
+    doc["accessors"][1]["min"] = json!([0]);
+    doc["accessors"][1]["max"] = json!([1]);
+    for mode in ["animation", "skin"] {
+        let mut asset = doc.clone();
+        if mode == "animation" {
+            asset["animations"] = json!([{"name":"move","samplers":[{"input":1,"output":2}],
+                "channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]);
+        } else {
+            let mut mesh = asset["meshes"][0].clone();
+            mesh["primitives"][0]["attributes"] = json!({"POSITION":0,"JOINTS_0":3,"WEIGHTS_0":4});
+            asset["meshes"].as_array_mut().unwrap().push(mesh);
+            asset["skins"] = json!([{"joints":[5],"skeleton":5}]);
+            asset["nodes"][2]["mesh"] = json!(1);
+            asset["nodes"][2]["skin"] = json!(0);
+        }
+        fs::write(&src, asset.to_string()).unwrap();
+        let bounds = Some(([4.,0.,0.],[9.,1.,0.]));
+        let model = load(&src, Options::default()).unwrap();
+        assert_eq!(model.triangles(), 2, "{mode}");
+        assert_eq!(model.bounds(), bounds);
+        assert_eq!(model.info()["parts"].as_array().unwrap().iter()
+            .map(|p| p["triangles"].as_u64().unwrap()).sum::<u64>(), 2);
+        if mode == "skin" {
+            assert_eq!(model.skins[0].joints, [5]);
+        } else {
+            assert_eq!(model.clips[0].channels[0].node, 0);
+        }
+        for ext in ["glb", "stl", "fbx"] {
+            let dst = dir.join(format!("{mode}.{ext}"));
+            let report = convert(&src, &dst, Options::default()).unwrap();
+            assert_eq!(report.triangles(), 2, "{mode} {ext}");
+            assert_eq!(load(&dst, Options::default()).unwrap().triangles(), 2, "{mode} {ext}");
+        }
+        // Both the shared root and the array belong to the other scene.
+        asset["scene"] = json!(0);
+        fs::write(&src, asset.to_string()).unwrap();
+        assert_eq!(load(&src, Options::default()).unwrap().triangles(), 4);
+    }
 }

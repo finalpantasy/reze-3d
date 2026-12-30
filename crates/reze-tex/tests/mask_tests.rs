@@ -198,6 +198,39 @@ fn bends_and_edges_are_found() {
 }
 
 #[test]
+fn half_the_tile_length_matches_twice_the_mesh_size_in_every_map() {
+    let panel = drum(0.03, 0.12, 32, 4);
+    let mut larger = panel.clone();
+    for p in larger.positions.iter_mut().flatten() { *p *= 2.0; }
+    let options = |recipe| MeshBakeOptions {
+        base_recipe: serde_json::from_value(recipe).unwrap(), size: 128, ..Default::default()
+    };
+    let mut recipe = json!({"kind":"finish", "base":{"kind":"woven_fabric"}});
+    let default = options(recipe.clone());
+    recipe["repeat_m"] = json!(0.5);
+    let half = options(recipe.clone());
+    let hash = |o| reze_tex::bake_mesh_content_hash(&panel, o).unwrap();
+    assert_ne!(hash(&half), hash(&default));
+
+    let original = bake_mesh_raw_maps(&panel, &default).unwrap();
+    let expected = bake_mesh_raw_maps(&larger, &default).unwrap();
+    assert!(original.albedo_rgb != expected.albedo_rgb);
+
+    // The same projection is used when the smaller tile is a masked look.
+    let coated = options(json!({"kind":"finish", "base":{"kind":"woven_fabric"},
+        "layers":[{"kind":"coat", "coat":{"look":recipe,
+            "mask":{"ramp":{"dir":[0,1,0],"from":-2,"to":-1}}
+        }}]
+    }));
+    for opts in [half, coated] {
+        let maps = bake_mesh_raw_maps(&panel, &opts).unwrap();
+        assert!(maps.albedo_rgb == expected.albedo_rgb);
+        assert!(maps.normal_rgb == expected.normal_rgb);
+        assert!(maps.orm_rgb == expected.orm_rgb);
+    }
+}
+
+#[test]
 fn a_coat_shows_only_under_its_mask_at_full_size() {
     let paint = |c: [f32; 3]| json!({"kind": "mat", "name": "paint", "repeat": 0.5, "colors": [c], "rough": 0.5, "metal": 0.0});
     let recipe = json!({"kind": "finish", "base": paint([0.1, 0.1, 0.8]), "layers": [{"kind": "coat", "coat": {
@@ -471,4 +504,21 @@ fn fresh_chips_do_not_reuse_the_color_only_bake_in_an_older_snapshot() {
     // Matching digests from the previous generator. Only wear changed.
     assert_eq!(digest("dirt"), "98d0f8c91097951d2a3c287c243ccbf8cf47556b99bd8a3f8ac1845ac22df8d5");
     assert_ne!(digest("wear"), "fa1041de9463232c173d8867fef28fc185f75cac441517daa50f8ac572408e40");
+}
+
+#[test]
+fn runoff_invalidates_previously_baked_rust_and_nested_coats_only_when_enabled() {
+    let base = json!({"kind":"mat","name":"enamel_paint","repeat":0.4});
+    let finish = |layer| json!({"kind":"finish","base":base,"layers":[layer]});
+    let digest = |layer| {
+        let recipe = serde_json::from_value(finish(layer)).unwrap();
+        let opts = MeshBakeOptions { base_recipe: recipe, ..Default::default() };
+        reze_tex::bake_mesh_content_hash(&MeshData::default(), &opts).unwrap()
+    };
+    let rust = json!({"kind":"rust","amount":0.42});
+    let coat = json!({"kind":"coat","coat":{"mask":"all","look":finish(rust.clone())}});
+    assert_ne!(digest(rust), "fdacbdd8eff04b4dbcf5cd79cf2251d07238cc510814feef7608cf895576660a");
+    assert_ne!(digest(coat), "7ca992bb2115a7cfa9873fba853bdcd4b83074667a64af777c45878825960f73");
+    assert_eq!(digest(json!({"kind":"rust","amount":0.0})),
+        "5dc5c042374375a02ac460d53b5f7fb3d30f21862b54e5bc8d1f668aa7844247");
 }

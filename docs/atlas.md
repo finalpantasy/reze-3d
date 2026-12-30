@@ -2,7 +2,7 @@
 
 ## atlas: a few shared texture sheets
 A line of its own: `atlas(size, count, density, "even", "share")`. Or `reze make FILE.rz --atlas 2048`.
-- `size` largest sheet in pixels (power of two, 128..4096, default 2048); `count` most texture sets (default 4).
+- `size` largest sheet in pixels (power of two, 128..8192, default 2048); `count` most texture sets (default 4).
 - `density` pixels per meter for patterned and baked surfaces (default 256). Flat paint gets 1/16 of it,
   since it has no detail, and tiny flat-color pieces share one swatch per color. All shrink together if they do
   not fit; smaller sheets are used when enough (a truck: one 1024 set, 3 images).
@@ -17,8 +17,8 @@ A line of its own: `atlas(size, count, density, "even", "share")`. Or `reze make
 - `scan(..)`: a scan that needs more than its share of the sheet stays its own texture at its own size,
   even past `count` (`over_count` says so). A small one is painted at its own texel density, never less
   without saying so (`resampled`).
-- With `--textures`: 512, 1k and 2k cap the sheet size; 4k allows 4096 sheets, painted at four times the
-  detail per meter (a patterned look stops at its source picture's own detail, so nothing is stretched).
+- The `--textures` choices 512, 1k and 2k cap the sheet size. Use 4k or 8k for a 4096 or 8192 pixel
+  sheet limit at four or eight times the requested density. A patterned look is limited by its source image.
 
     atlas(2048, 4)
     show box(1m,1m,1m) |> paint("#a02020", 0.4) + box(2m,10cm,2m) |> texture("checker", 20cm, "#333333", "#222222")

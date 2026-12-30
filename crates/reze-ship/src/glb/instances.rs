@@ -8,11 +8,15 @@ pub(super) const EXT: &str = "EXT_mesh_gpu_instancing";
 
 impl Doc {
     pub(crate) fn expand_instances(&mut self) -> Result<(), String> {
+        self.expand_with_budget(512 << 20)
+    }
+
+    fn expand_with_budget(&mut self, mut budget: usize) -> Result<(), String> {
         // Append only. Existing child, socket and animation indices stay valid.
         let n = list(&self.json, "nodes").len();
         for i in 0..n {
             if self.json["nodes"][i]["extensions"].get(EXT).is_some() {
-                self.expand_carrier(i).map_err(|why| {
+                self.expand_carrier(i, &mut budget).map_err(|why| {
                     format!("{EXT} on node {i}: {why}. Export with separate nodes instead of --instancing")
                 })?;
             }
@@ -26,7 +30,7 @@ impl Doc {
         Ok(())
     }
 
-    fn expand_carrier(&mut self, i: usize) -> Result<(), String> {
+    fn expand_carrier(&mut self, i: usize, budget: &mut usize) -> Result<(), String> {
         let node = &self.json["nodes"][i];
         let m = node["mesh"].as_u64().ok_or("missing mesh")? as usize;
         let mesh = list(&self.json, "meshes").get(m).ok_or("invalid mesh index")?;
@@ -59,15 +63,31 @@ impl Doc {
             if !valid || acc["type"] != kind {
                 return Err(format!("invalid {key} accessor"));
             }
-            let (data, width) = self.floats(a)?;
-            let n = data.len() / width;
+            let count_value = acc["count"].as_u64().ok_or("invalid instance count")?;
+            let n = usize::try_from(count_value)
+                .map_err(|_| "instance count outside supported range")?;
             if n == 0 || count.replace(n).is_some_and(|prev| prev != n) {
                 return Err("instance counts must be positive and match".into());
             }
-            *out = Some(data);
+            *out = Some(a);
         }
 
+        // The same accessor can create many arrays of independently named
+        // placements. Charge each carrier before decoding its transforms.
+        // Estimate a node, child index, five fields and ten TRS components,
+        // plus keys, the label and suffix, and decoded transform buffers.
         let count = count.ok_or("empty attributes")?;
+        let bytes = std::mem::size_of::<[Value; 17]>()
+            + std::mem::size_of::<[String; 5]>()
+            + node["name"].as_str().map_or(24, str::len)
+            + 48
+            + std::mem::size_of::<[f32; 10]>();
+        *budget = count
+            .checked_mul(bytes)
+            .and_then(|used| budget.checked_sub(used))
+            .ok_or("instance count outside placement budget. Split the model or shorten names")?;
+        let decode = |a: Option<usize>| a.map(|i| self.floats(i).map(|(data, _)| data)).transpose();
+        let (t, r, s) = (decode(t)?, decode(r)?, decode(s)?);
         let name = node["name"].as_str().map_or_else(|| format!("node{i}"), str::to_owned);
         let nodes = self.json["nodes"].as_array_mut().unwrap();
         let first = nodes.len();
@@ -204,5 +224,25 @@ mod tests {
             d.json.pointer_mut(obj).unwrap()[key] = value;
             assert!(d.expand_instances().unwrap_err().contains(expected));
         }
+    }
+
+    #[test]
+    fn repeated_streams_charge_each_carrier_and_generated_name() {
+        let mut d = group();
+        d.json["nodes"][1]["name"] = json!("lamp".repeat(1024));
+        let mut second = d.json["nodes"][1].clone();
+        second.as_object_mut().unwrap().remove("children");
+        let i = d.push("nodes", second);
+        d.json["nodes"][0]["children"] = json!([1, i]);
+        // Two carriers share one accessor. Four generated names alone use
+        // over 16 KiB, although the source stores only two names.
+        let mut enough = d.clone();
+        enough.expand_with_budget(24 << 10).unwrap();
+        assert_eq!(list(&enough.json, "nodes").len(), 8);
+        let err = d.expand_with_budget(14 << 10).unwrap_err();
+        assert!(
+            err.contains("node 3") && err.contains("placement budget"),
+            "{err}"
+        );
     }
 }

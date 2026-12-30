@@ -9,9 +9,11 @@ mod more;
 mod pick;
 mod pick_more;
 mod poly;
+mod projection;
 mod shape;
 mod smooth;
 mod sweep;
+mod tags;
 
 use glam::{DQuat, DVec3};
 use poly::{Edge, Mesh};
@@ -294,6 +296,10 @@ fn check_look(id: u16) -> RezeResult<()> {
     Ok(())
 }
 
+/// Selectors, marks, paint and box projections retain the source triangles
+/// of a skinned mesh or one with authored tangents. UV seams can split a
+/// vertex into two samples with the same binding. All bound sources must
+/// use the same joint palette. Apply geometry edits before binding.
 pub fn apply(of: &[(MeshData, Option<u16>)], steps: &[EditStep], only: Option<&OnlyLook>) -> RezeResult<MeshData> {
     for (i, (m, paint)) in of.iter().enumerate() {
         if let Some(id) = *paint {
@@ -325,8 +331,29 @@ pub fn apply(of: &[(MeshData, Option<u16>)], steps: &[EditStep], only: Option<&O
     if let (Some(o), [], [(m, paint)]) = (only, steps, of) {
         return keep_look(m, o, *paint);
     }
+    // Preserve the triangles on which imported skin and tangents interpolate.
+    let tagging = steps.iter().all(|s| matches!(s.act,
+        Act::Faces(_) | Act::Edges(_) | Act::Points(_) | Act::Mark { .. } | Act::Paint(_) | Act::Texture { .. }
+    ));
+    let bound = of.iter().any(|(m, _)| !m.joints.is_empty() || !m.weights.is_empty() || !m.tangents.is_empty());
+    if bound && steps.is_empty() {
+        // No selector needs polygons. Even a narrow source triangle must
+        // survive an empty edit or a source-wide paint override.
+        let mut slots = Vec::new();
+        for (m, paint) in of {
+            slots.extend((0..m.indices.len()).map(|i| {
+                let s = m.mat_slots.get(i).copied().unwrap_or(0);
+                paint.map_or(s, |id| s & !PAINT_BITS | id)
+            }));
+        }
+        if slots.is_empty() {
+            return Err(bad("the shape to edit is empty"));
+        }
+        return tags::original(of, slots, only);
+    }
+    let mut owners = (tagging && bound).then(Vec::new);
     let mut st = State {
-        mesh: Mesh::from_mesh(of)?,
+        mesh: Mesh::from_mesh(of, owners.as_mut())?,
         kind: Kind::None,
         knifed: false,
         edges: BTreeSet::new(),
@@ -339,6 +366,7 @@ pub fn apply(of: &[(MeshData, Option<u16>)], steps: &[EditStep], only: Option<&O
     if st.mesh.v.iter().any(|p| !p.is_finite()) {
         return Err(bad("the shape to edit has points that are not numbers"));
     }
+    let mut charts = projection::Charts::default();
     let closed = st.mesh.is_closed();
     let opens = |a: &Act| matches!(a, Act::Delete | Act::Only { .. } | Act::RemoveInner);
     for s in steps {
@@ -351,14 +379,37 @@ pub fn apply(of: &[(MeshData, Option<u16>)], steps: &[EditStep], only: Option<&O
             };
             bad(format!("{line}{}: {text}", step_name(&s.act)))
         })?;
+        if owners.is_some() {
+            if let Act::Texture { per_meter, .. } = &s.act {
+                charts.record(&st.mesh, *per_meter);
+            }
+        }
     }
     if st.mesh.f.is_empty() {
         return Err(bad("the edit removed every face"));
+    }
+    if let Some(owners) = owners {
+        let slots = owners.iter().map(|&i| st.mesh.f[i].slot).collect();
+        drop(st);
+        if charts.is_empty() {
+            return tags::original(of, slots, only);
+        }
+        let mut out = tags::original(of, slots, None)?;
+        charts.apply(&mut out, &owners)?;
+        return match only {
+            Some(o) => keep_look(&out, o, None),
+            None => Ok(out),
+        };
     }
     if closed && !steps.iter().any(|s| opens(&s.act)) && !st.mesh.is_closed() {
         return Err(bad("the edit left a gap in a closed shape; add |> weld(0.1mm) before the first choice"));
     }
     let mut m = st.mesh.to_mesh(st.crease)?;
+    // Steps and source overrides can change which faces carry a look.
+    // Filter the finished triangles, after their normals are computed.
+    if let Some(o) = only {
+        return keep_look(&m, o, None);
+    }
     m.closed = st.mesh.is_closed();
     Ok(m)
 }
@@ -451,6 +502,28 @@ fn keep_look(m: &MeshData, o: &OnlyLook, paint: Option<u16>) -> RezeResult<MeshD
     }
     if !m.colors.is_empty() {
         out.colors = source().map(|v| m.colors[v]).collect();
+    }
+    // No face, frame or UV has changed. Keep the corner's tangent and
+    // skin with it, including distinct rows on opposite sides of a seam.
+    let n = m.positions.len();
+    if !m.tangents.is_empty() {
+        if m.tangents.len() != n {
+            return Err(bad(format!("edit: tangents len {} != positions len {n}", m.tangents.len())));
+        }
+        out.tangents = source().map(|v| m.tangents[v]).collect();
+    }
+    if !m.joints.is_empty() || !m.weights.is_empty() {
+        if m.joints.len() != n || m.weights.len() != n {
+            return Err(bad(format!(
+                "edit: joints ({}) / weights ({}) len != positions len {n}",
+                m.joints.len(), m.weights.len()
+            )));
+        }
+        out.joints = source().map(|v| m.joints[v]).collect();
+        out.weights = source().map(|v| m.weights[v]).collect();
+    }
+    if !out.tangents.is_empty() || !out.joints.is_empty() {
+        out.validate()?;
     }
     Ok(out)
 }

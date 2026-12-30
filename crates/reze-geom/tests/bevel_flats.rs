@@ -1,5 +1,6 @@
 //! A bevel on a flat face with holes is as wide as the outline of the face allows, however thin the
 //! triangles inside are. Areas and volumes here are worked out by hand.
+use glam::DVec3;
 use reze_geom::{bevel::bevel_mesh, eval_geom_op};
 use reze_types::MeshData;
 use serde_json::{json, Value};
@@ -97,8 +98,31 @@ fn bevel(m: &MeshData, w: f64, steps: u32) -> MeshData {
     out
 }
 
+/// Count collapsed triangles separately so the matrix reports both step counts.
+fn check_plate(m: &MeshData) -> usize {
+    let mut directed = std::collections::HashSet::new();
+    let mut collapsed = 0;
+    assert_eq!(m.normals.len(), m.positions.len());
+    for t in &m.indices {
+        let [a, b, c] = t.map(|i| DVec3::from_array(m.positions[i as usize].map(f64::from)));
+        let face = (b - a).cross(c - a);
+        assert!(face.is_finite());
+        let corners = t.map(|i| m.positions[i as usize].map(f32::to_bits));
+        for k in 0..3 {
+            assert!(directed.insert((corners[k], corners[(k + 1) % 3])), "duplicate edge at {a:?} {b:?} {c:?}");
+            let normal = DVec3::from_array(m.normals[t[k] as usize].map(f64::from));
+            assert!((normal.length() - 1.0).abs() < 1e-5, "invalid normal {normal:?}");
+            assert!(face == DVec3::ZERO || face.dot(normal) > 0.0, "reversed face at {a:?} {b:?} {c:?}");
+        }
+        collapsed += usize::from(face == DVec3::ZERO);
+    }
+    assert!(directed.iter().all(|&(a, b)| directed.contains(&(b, a))));
+    collapsed
+}
+
 #[test]
 fn drilled_plates_from_one_to_sixty_holes_get_the_full_width() {
+    let mut failures = Vec::new();
     let (h, r, b) = (0.03, 0.01, 0.0015);
     for (nx, nz) in [(1, 1), (2, 1), (3, 1), (2, 2), (5, 1), (3, 2), (7, 1), (4, 2), (3, 3), (5, 2), (4, 3), (5, 3), (5, 4), (6, 5), (10, 6)] {
         let (w, d, holes) = (nx as f64 * 0.04 + 0.06, nz as f64 * 0.04 + 0.04, (nx * nz) as f64);
@@ -106,6 +130,13 @@ fn drilled_plates_from_one_to_sixty_holes_get_the_full_width() {
         let a = apothem(r, SIDES);
         for steps in [1, 3] {
             let out = bevel(&m, b, steps);
+            if (nx, nz) == (10, 6) {
+                assert_eq!(out.indices.len(), if steps == 1 { 11_804 } else { 23_580 });
+            }
+            let collapsed = check_plate(&out);
+            if collapsed != 0 {
+                failures.push((nx, nz, steps, out.indices.len(), collapsed));
+            }
             let face = (w - 2.0 * b) * (d - 2.0 * b) - holes * shape(SIDES) * (a + b).powi(2);
             close(area(&out, [0.0, 1.0, 0.0], top(&out)), face, 1e-4);
             if steps == 1 {
@@ -113,6 +144,7 @@ fn drilled_plates_from_one_to_sixty_holes_get_the_full_width() {
             }
         }
     }
+    assert!(failures.is_empty(), "(nx, nz, steps, triangles, collapsed) = {failures:?}");
 }
 
 #[test]

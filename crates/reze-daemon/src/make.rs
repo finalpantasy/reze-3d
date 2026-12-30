@@ -30,13 +30,14 @@ reze make FILE.rz -o OUT.glb     build a script (the language: reze guide)
   --share-plan                   predict geometry bytes and draw calls as JSON, then stop
   --instancing --quantize --compress --optimize --lods N    smaller or faster files
   --no-cache, --cache DIR        where finished shapes are kept
-  --textures 512|1k|2k|4k        size of the made textures
+  --textures 512|1k|2k|4k|8k     cap drafts or generate 4K / 8K masters
   --texture-budget-mb N          fit generated RGBA8 maps with mipmaps into N MiB
   --share-paint                  share paint across worn parts at baked texel density
   --no-check, --tol, --gap       the check of moving parts (docs/motion.md)
   --sheet PICTURE.png            one round of work: draft textures, the check and a sheet of pictures, then a short
                                  answer: what changed in size, new and cleared findings since the last round (kept in
                                  OUT.glb.round.json). --views 35:20,215:20 and --zoom PART choose what is drawn
+  --card NAME                    for --sheet, part of a GPU's name or software for CPU Vulkan (slow)
   --times                        show how long the steps take
   -h, --help                     this text
 Prints the triangle counts as JSON. Remarks go to stderr as 'FILE.rz: line N: ...'.";
@@ -83,10 +84,74 @@ impl Clock {
     }
 }
 
+fn products_clash(a: &Path, b: &Path) -> bool {
+    // Existing hard links and new names under equivalent folders both matter.
+    if reze_files::file_identity(a).is_some_and(|id| Some(id) == reze_files::file_identity(b)) {
+        return true;
+    }
+    // Exporters may create missing folders. Resolve links before ".." and
+    // continue through new folders even if canonicalize cannot see them yet.
+    // A file cannot also be a folder needed to reach the other output.
+    let route = |p: &Path| {
+        let mut names = Vec::new();
+        let mut full = std::path::PathBuf::new();
+        // Windows drops ".." from an absolute path, and with it a new
+        // folder the exporter would still create. Keep every step.
+        for part in std::env::current_dir().map_or_else(|_| p.to_owned(), |here| here.join(p)).components() {
+            if part == std::path::Component::ParentDir {
+                full.pop();
+            } else {
+                full.push(part);
+                if let Ok(real) = full.canonicalize() {
+                    full = real;
+                }
+            }
+            names.push(full.clone());
+        }
+        (full, names)
+    };
+    let (left, to_left) = route(a);
+    let (right, to_right) = route(b);
+    let same = |a: &Path, b: &Path| a == b || cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    to_left.iter().any(|p| same(p, &right)) || to_right.iter().any(|p| same(p, &left))
+}
+
+/// Keep only the old command file beside the new one. The GLB can be much
+/// larger, so leave it untouched until the last fallible rename.
+fn publish_commands(path: &Path, staged: reze_files::Out, place: reze_files::Out) -> Result<(), String> {
+    let fail = |e| format!("failed writing '{}': {e}", path.display());
+    let backup = match fs::metadata(path) {
+        Ok(m) if m.is_file() => {
+            let old = reze_files::Out::new(path).map_err(fail)?;
+            fs::copy(path, old.path()).map_err(fail)?;
+            Some(old)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(fail(e)),
+        // Devices have no previous file to restore or remove.
+        Ok(_) => {
+            staged.done().map_err(fail)?;
+            return place.done().map_err(|e| e.to_string());
+        }
+    };
+    staged.done().map_err(fail)?;
+    if let Err(e) = place.done() {
+        let restored = match backup {
+            Some(old) => old.done(),
+            None => fs::remove_file(path),
+        };
+        if let Err(why) = restored {
+            return Err(format!("{e}. Could not restore '{}': {why}", path.display()));
+        }
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
     let (mut script, mut out, mut emit, mut settings) = (None, None, None, Vec::new());
     let mut textures = None;
-    let (mut sheet, mut views, mut zoom) = (None, None, None);
+    let (mut sheet, mut views, mut zoom, mut card) = (None, None, None, None);
     let mut apart = false;
     let mut texture_budget = None;
     let (mut times, mut cache, mut folder, mut lods) = (false, true, None, 1usize);
@@ -113,6 +178,7 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
             "--sheet" => sheet = Some(value()?.clone()),
             "--views" => views = Some(value()?.clone()),
             "--zoom" => zoom = Some(value()?.clone()),
+            "--card" => card = Some(value()?.clone()),
             "--times" => times = true,
             "--pieces" => apart = true,
             "--texture-budget-mb" => {
@@ -126,7 +192,8 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
                     "1k" => 1024,
                     "2k" => 2048,
                     "4k" => 4096,
-                    v => return Err(format!("--textures takes 512, 1k, 2k or 4k, not '{v}'")),
+                    "8k" => 8192,
+                    v => return Err(format!("--textures takes 512, 1k, 2k, 4k or 8k, not '{v}'")),
                 })
             }
             "--atlas" => atlas = Some(value()?.parse::<u32>().map_err(|_| "--atlas needs a sheet size such as 2048")?),
@@ -201,7 +268,10 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
     if sheet.is_none() && (views.is_some() || zoom.is_some()) {
         return Err("--views and --zoom say what the picture of --sheet PICTURE.png shows; add it, or use reze shot".into());
     }
-    let round = sheet.map(|file| crate::round::Sheet { file, views, zoom });
+    if sheet.is_none() && card.is_some() {
+        return Err("--card selects a device to draw --sheet PICTURE.png. Add --sheet or use reze shot".into());
+    }
+    let round = sheet.map(|file| crate::round::Sheet { file, views, zoom, card });
     if let Some(r) = &round {
         if !out.is_some_and(|p| p.to_ascii_lowercase().ends_with(".glb")) {
             return Err("--sheet draws the model it wrote: add -o OUT.glb".into());
@@ -211,6 +281,27 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
         }
         if !r.file.to_ascii_lowercase().ends_with(".png") {
             return Err(format!("--sheet writes a .png, not '{}'", r.file));
+        }
+        // The generated history is a product too. A linked history must
+        // never turn a freshly written GLB into JSON.
+        let model = out.unwrap();
+        let history = crate::round::file(model);
+        let products = [model, &r.file, &history];
+        for (i, path) in products.iter().enumerate() {
+            let path = Path::new(path);
+            if let Some(other) = products[..i].iter().find(|other| products_clash(path, Path::new(other))) {
+                return Err(format!("--sheet needs distinct files for '{}' and '{other}'", path.display()));
+            }
+            if emit.is_some_and(|log| products_clash(path, Path::new(log))) {
+                return Err(format!("--emit must be a different file from '{}'", path.display()));
+            }
+            match path.metadata() {
+                Ok(m) if m.is_dir() => return Err(format!("--sheet: '{}' is a directory", path.display())),
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound || path.is_symlink() => {
+                    return Err(format!("--sheet: '{}': {e}", path.display()));
+                }
+                _ => {}
+            }
         }
         // a round is a draft
         if texture_budget.is_none() {
@@ -247,6 +338,11 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
         made.plan["atlas"]["size"] = json!(size);
     }
     if let Some(first) = made.models.first() {
+        // A command log cannot replay placed models. Refuse before creating
+        // or replacing it, including when --emit is the only requested file.
+        if emit.is_some() {
+            return Err(format!("{script}: line {}: model(..) goes into .glb files only, without --emit", first.line));
+        }
         let own = [
             ("--optimize", optimize), ("--compress", pack.compress), ("--quantize", pack.quantize), ("--lods", lods > 1), ("--instancing", pack.instancing),
             ("--atlas", atlas.is_some()), ("--share-paint", share_paint), ("--max-triangles", target.or(made.max_triangles).is_some()),
@@ -281,28 +377,33 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
         }
     }
     if let Some(limit) = texture_budget {
-        if textures == Some(4096) {
-            return Err("choose --texture-budget-mb for automatic sizes or --textures 4k for fixed masters".into());
+        if let Some(edge @ (4096 | 8192)) = textures {
+            return Err(format!("choose --texture-budget-mb for automatic sizes or --textures {}k for fixed masters", edge / 1024));
         }
         speed_budget::fit(&mut made, &mut store, &mut plan, limit).map_err(|e| format!("{script}: {e}"))?;
     }
+    let mut commands = if let Some(p) = emit {
+        let glb = out.cloned().unwrap_or_else(|| {
+            Path::new(script).with_extension("glb").to_string_lossy().replace('\\', "/")
+        });
+        let target = Path::new(p);
+        if round.is_none() && products_clash(target, Path::new(&glb)) {
+            return Err(format!("--emit '{p}' must be a different file from the model and sheet"));
+        }
+        if target.is_dir() {
+            return Err(format!("--emit '{p}' is a directory"));
+        }
+        // Check the script's inputs before spending time on geometry and bakes.
+        let staged = reze_files::Out::new(p).map_err(|e| format!("failed writing '{p}': {e}"))?;
+        Some((p, glb, staged))
+    } else {
+        None
+    };
     // A generated grid can be megabytes of JSON. Defer its wire text until
     // explicitly requested or needed to report a command failure.
     let lines = std::cell::OnceCell::new();
     let text = || lines.get_or_init(|| made.commands.iter().map(Value::to_string).collect::<Vec<_>>());
-    let write_commands = |lines: &[String]| {
-        let Some(p) = emit else { return Ok(()) };
-        // a file that exports nothing would run without leaving a model
-        let glb = out.cloned().unwrap_or_else(|| {
-            Path::new(script).with_extension("glb").to_string_lossy().replace('\\', "/")
-        });
-        let text = format!("{}\n{}\n", lines.join("\n"), json!({"op": "export_glb", "path": glb}));
-        reze_files::write(p, text).map_err(|e| format!("failed writing '{p}': {e}"))
-    };
     let raw = if emit.is_none() { reze_script::RawMeshes::new(&made.commands, &made.known) } else { None };
-    if raw.is_none() {
-        write_commands(text())?;
-    }
     clock.lap("read", &format!(" the script, {} commands", made.commands.len()));
     let mut notes = std::mem::take(&mut made.notes);
     let done = if let Some(raw) = raw {
@@ -358,9 +459,23 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
             None => Err(format!("{script}: {at}{op} {id}: {why}")),
         };
     }
-    if let Ok(Some(ran)) = &done {
-        // the commands as they ran, so that the file runs anywhere
-        write_commands(ran)?;
+    // A failed build must not replace a working replay. Save only the command
+    // list that actually ran, after any empty shapes were taken out.
+    if let Some((p, glb, staged)) = &commands {
+        // Without -o only the replay will export the model. Refuse a
+        // destination that would make that last command fail on this build.
+        if out.is_none() {
+            let target = Path::new(glb);
+            reze_files::check(target).map_err(|e| format!("--emit: {e}"))?;
+            if target.is_dir() || target.is_symlink() && !target.exists() {
+                return Err(format!("--emit cannot export '{glb}'. Give a different model name with -o"));
+            }
+        }
+        let ran = done.as_ref().ok().and_then(Option::as_ref).unwrap_or_else(|| text());
+        let text = format!("{}\n{}\n", ran.join("\n"), json!({"op": "export_glb", "path": glb}));
+        // A bake can discover more inputs. Check before publishing the GLB too.
+        reze_files::check(p).and_then(|_| reze_files::write(staged.path(), text))
+            .map_err(|e| format!("failed writing '{p}': {e}"))?;
     }
     let notes = made.motion.take();
     clock.lap("scene", "");
@@ -479,12 +594,13 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
     }
     let mut clean = true;
     let mut told = String::new();
+    let mut history = None;
     if let Some(p) = out {
         let failed = |e: String| format!("failed on '{p}': {e}");
         let mut check_input = None;
         let mut plain_on_disk = false;
         let usd = reze_export::is_usda_path(Path::new(p));
-        if !made.models.is_empty() && (usd || emit.is_some() || reze_io::is_print(Path::new(p))) {
+        if !made.models.is_empty() && (usd || reze_io::is_print(Path::new(p))) {
             return Err(format!("{script}: line {}: model(..) goes into .glb files only, without --emit", made.models[0].line));
         }
         if usd {
@@ -567,7 +683,17 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
             }
             stats["bytes"] = json!(fs::metadata(place.path()).map(|m| m.len()).unwrap_or(0));
         }
-        place.done().map_err(|e| failed(e.to_string()))?;
+        if let Some(r) = &round {
+            // Geometry and paint may have discovered more input files.
+            for path in [&r.file, &crate::round::file(p)] {
+                reze_files::check(path).map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some((path, _, staged)) = commands.take() {
+            publish_commands(Path::new(path), staged, place).map_err(failed)?;
+        } else {
+            place.done().map_err(|e| failed(e.to_string()))?;
+        }
         clock.lap("output", " costs and finishing");
         }
         let unseen = check && !made.models.is_empty();
@@ -614,7 +740,9 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
             if round.is_some() {
                 let mut r = reze_check::check(&plain, &options).map_err(|e| format!("{script}: {e}"))?;
                 reze_mcp::name_cuts(&source, (&settings, dir, (Share::Off, false, false)), made.detail, &mut r.findings);
-                told += &crate::round::told(p, &store, &r)?;
+                let (summary, pending) = crate::round::told(p, &store, &r)?;
+                told += &summary;
+                history = Some(pending);
                 clean = r.errors() == 0;
                 stats["check"] = json!({"errors": r.errors(), "warnings": r.findings.len() - r.errors(), "ms": r.ms.round()});
                 r.count_not_proven(&mut stats["check"]);
@@ -632,6 +760,9 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
         if unseen {
             stats["check"]["models_not_checked"] = json!(made.models.len());
         }
+    }
+    if let Some((p, _, staged)) = commands {
+        staged.done().map_err(|e| format!("failed writing '{p}': {e}"))?;
     }
     if let Some(h) = dark_glow(&made.commands) {
         eprintln!("{h}");
@@ -671,8 +802,16 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
     stats["texture_sets"] = json!(sets);
     stats["texture_memory_mb"] = stats["render"]["texture_mb_rgba8"].clone();
     if sets > 0 {
-        stats["textures"] = json!(if textures == Some(4096) { "4k masters" } else { "draft textures" });
-        if textures == Some(4096) {
+        let selected = made.commands.iter().any(|c| c["size"] == 8192
+            && matches!(c["op"].as_str(), Some("create_texture" | "bake_mesh_textures")));
+        let detail = match textures {
+            Some(8192) => "8k masters",
+            Some(4096) => "4k masters",
+            _ if selected => "selected 8k",
+            _ => "draft textures",
+        };
+        stats["textures"] = json!(detail);
+        if selected || matches!(textures, Some(4096 | 8192)) {
             let small = reze_tex::small_pictures(&made.commands);
             if !small.is_empty() {
                 stats["stretched_pictures"] = json!(small);
@@ -698,6 +837,9 @@ pub(super) fn make(args: &[String]) -> Result<(String, bool), String> {
     let mut answer = stats.to_string();
     if let (Some(r), Some(p)) = (&round, out) {
         let views = r.draw(p).map_err(|e| format!("'{p}' is written and checked, but not drawn: {e}\n{told}"))?;
+        if let Some(history) = history {
+            history.done().map_err(|e| format!("cannot write '{}': {e}", crate::round::file(p)))?;
+        }
         let (triangles, mb) = (&stats["total_triangles"], stats["glb_bytes"].as_f64().unwrap_or(0.0) / 1e6);
         let maps = match textures.filter(|_| sets > 0) {
             Some(px) if px < 1024 => format!(", {px} textures"),
@@ -1123,7 +1265,8 @@ fn part_of<'a>(commands: &'a [Value], op: &str, id: &str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{dark_glow, heaviest, part_of};
+    use super::{dark_glow, heaviest, part_of, publish_commands};
+    use std::fs;
     use serde_json::json;
 
     #[test]
@@ -1158,5 +1301,36 @@ mod tests {
         ];
         assert_eq!(heaviest(nodes.into_iter()), ["street (rubber): 22000", "bolt (steel): 6000 in 2 pieces", "walls (brick): 5000"]);
         assert!(heaviest(std::iter::empty()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_publish_restores_the_previous_pair() {
+        let d = std::env::temp_dir().join(format!("reze-make-pair-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let model = d.join("panel.glb");
+        let log = d.join("panel.jsonl");
+        for had_log in [false, true] {
+            for lose_model in [true, false] {
+                fs::write(&model, b"prior model").unwrap();
+                if had_log {
+                    fs::write(&log, b"prior commands").unwrap();
+                }
+                let place = reze_files::Out::new(&model).unwrap();
+                let commands = reze_files::Out::new(&log).unwrap();
+                fs::write(place.path(), b"new model").unwrap();
+                fs::write(commands.path(), b"new commands").unwrap();
+                // Either rename can fail independently after staging.
+                fs::remove_file(if lose_model { place.path() } else { commands.path() }).unwrap();
+                assert!(publish_commands(&log, commands, place).is_err());
+                assert_eq!(fs::read(&model).unwrap(), b"prior model");
+                if had_log {
+                    assert_eq!(fs::read(&log).unwrap(), b"prior commands");
+                } else {
+                    assert!(!log.exists());
+                }
+                assert_eq!(fs::read_dir(&d).unwrap().count(), 1 + usize::from(had_log));
+            }
+        }
+        fs::remove_dir_all(&d).unwrap();
     }
 }

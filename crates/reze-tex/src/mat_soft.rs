@@ -1,4 +1,4 @@
-//! Close-up soft materials: leather, knit, skin, fur.
+//! Close-up soft materials: leather, knit, denim, skin, fur.
 
 use crate::mat::{mix, mul, sm, Ctx, Px};
 use crate::mat_metal::{grain, strokes};
@@ -6,6 +6,10 @@ use std::f32::consts::{PI, TAU};
 
 
 pub(crate) fn leather(x: &Ctx, u: f32, v: f32) -> Px {
+    leather_at(x, u, v)(x)
+}
+
+pub(crate) fn leather_at(x: &Ctx, u: f32, v: f32) -> impl Fn(&Ctx) -> Px {
     // two warps so no pebble keeps a straight side
     let (wu, wv) = x.warp(u, v, 0.006, 0.0026, 1);
     let (wu, wv) = x.warp(wu, wv, 0.0022, 0.0009, 3);
@@ -32,13 +36,137 @@ pub(crate) fn leather(x: &Ctx, u: f32, v: f32) -> Px {
     let mottle = x.f(u, v, 0.03, 4, 16) - 0.5;
     let polish = x.f(u, v, 0.045, 4, 17) - 0.5;
     let low = (1.0 - pebble).clamp(0.0, 1.0);
-    let mut c = mix(x.a, x.b, (low * low * 0.3 + fold * 0.35 + pore * 0.25).min(1.0));
-    c = mul(c, 1.0 + mottle * 0.3 + (id - 0.5) * 0.08 + micro * 0.14);
-    Px {
-        c,
+    let tone = (low * low * 0.3 + fold * 0.35 + pore * 0.25).min(1.0);
+    let light = 1.0 + mottle * 0.3 + (id - 0.5) * 0.08 + micro * 0.14;
+    move |dye| Px {
+        c: mul(mix(dye.a, dye.b, tone), light),
         h: (0.36 + 0.34 * pebble - 0.24 * fold - 0.1 * pore + 0.14 * micro).clamp(0.0, 1.0),
         // tops are burnished, valleys stay matte
         r: (0.46 + 0.2 * low + 0.16 * fold + 0.1 * pore + 0.32 * polish + 0.16 * micro).clamp(0.25, 0.85),
+        m: 0.0,
+    }
+}
+
+/// Warp-faced 3/1 twill. A pale weft passes over every fourth indigo thread,
+/// advancing one thread per pick. Multiples of four close the diagonal on both axes.
+pub(crate) fn denim(x: &Ctx, u: f32, v: f32) -> Px {
+    use crate::noise::tile_noise_xy;
+    let count = |pitch| 4 * ((x.n(pitch) + 2) / 4).max(1) as u32;
+    let (ends, picks) = (count(0.0004), count(0.0005));
+    let pixels = x.repeat / (ends as f32 * x.texel_m);
+    let yarn = sm(1.0, 3.0, pixels);
+    let fibers = sm(5.0, 18.0, pixels);
+    let noise = |i, j, k| tile_noise_xy(u, v, i, j, x.seed.wrapping_add(k)) - 0.5;
+
+    // Slightly irregular spacing and long streaks of uneven dye follow the warp.
+    let wash = x.f(u, v, 0.028, 3, 21) - 0.5;
+    let streak = noise(ends / 6, picks / 36, 22);
+    let a = u * ends as f32 + 0.46 * noise(ends / 8, picks / 14, 23);
+    let b = v * picks as f32 + 0.36 * noise(ends / 12, picks / 7, 24);
+    let mut warp = mul(x.a, 1.0 + 0.62 * wash + 0.49 * streak);
+
+    // When a thread is smaller than a pixel, keep only the diagonal and its
+    // average coverage. Filter the diagonal too before it reaches its Nyquist limit.
+    let stripe = if yarn < 1.0 {
+        sm(0.55, 1.4, pixels) * ((a - b) * (TAU / 4.0)).cos()
+    } else {
+        0.0
+    };
+    let mut under = 0.17 + 0.13 * stripe;
+    let mut height = 0.63 - 0.08 * stripe;
+    let mut fuzz = 0.0;
+    if yarn > 0.0 {
+        // Rounded cross sections rise and fall on opposite sides of a crossing.
+        let arch = |across: f32, along: f32| {
+            let t = 2.0 * across.rem_euclid(1.0) - 1.0;
+            let radius = (1.0 - t * t).max(0.0).sqrt();
+            let d = ((along - across.floor() + 1.5).rem_euclid(4.0) - 2.0).abs();
+            (radius, sm(0.02, 0.99, d))
+        };
+        let (rw, over) = arch(a, b);
+        let (rf, below) = arch(b, a);
+        let zw = rw * (0.41 + 0.42 * over);
+        let zf = rf * rf * (0.69 - 0.43 * below);
+        under += yarn * (sm(-0.14, 0.14, zf - zw) - under);
+        height += yarn * (zw.max(zf) - height);
+        let dye = noise(ends, picks / 8, 25);
+        warp = mul(warp, 1.0 + 0.64 * yarn * dye);
+
+        if fibers > 0.0 {
+            // Shear the fine strands along each yarn. Both phase shifts are
+            // whole turns across a tile so the twists meet at the borders.
+            let fine = |s, t, n, m, k| {
+                let v = t / m as f32;
+                let u = 4.0 * s / n as f32 + v;
+                let twist = tile_noise_xy(u, v, n * 5 / 4, m, x.seed.wrapping_add(k));
+                let nap = tile_noise_xy(u, v, n * 11 / 4, m * 6, x.seed.wrapping_add(k + 2));
+                twist + 0.72 * (nap - 0.5) - 0.5
+            };
+            let w = fine(a, b, ends, picks, 26);
+            let f = fine(b, a, picks, ends, 27);
+            fuzz = fibers * (w + (f - w) * under);
+            height += 0.14 * fuzz;
+        }
+    }
+    let mut color = mix(warp, x.b, under * 0.86);
+    if yarn < 1.0 {
+        // Average unresolved light and dark strands in approximate linear light.
+        color = [0, 1, 2].map(|k| {
+            let w = warp[k] * warp[k];
+            let low = (w + under * (x.b[k] * x.b[k] - w)).sqrt();
+            low + yarn * (color[k] - low)
+        });
+    }
+    let shade = 0.61 + 0.44 * height + 0.67 * fuzz;
+    Px {
+        c: mul(color, shade),
+        h: height.clamp(0.0, 1.0),
+        r: (0.89 - 0.16 * height + 0.055 * under - 0.18 * fuzz).clamp(0.50, 0.97),
+        m: 0.0,
+    }
+}
+
+/// Dyed cotton duck. Warp and weft show the same dye, with the undyed
+/// fibres visible in small rubbed patches across several threads at once.
+pub(crate) fn canvas(x: &Ctx, u: f32, v: f32) -> Px {
+    // Keep both endpoints of the alternating weave in phase across a tile.
+    let count = |pitch| (x.n(pitch) / 2).max(1) * 2;
+    let (nx, ny) = (count(0.00115), count(0.00095));
+    let texels = x.repeat / (nx.max(ny) as f32 * x.texel_m.max(1e-9));
+    let detail = sm(1.65, 3.7, texels);
+    let wash = x.f(u, v, 0.041, 3, 1) - 0.5;
+    let patch = x.f(u, v, 0.008, 4, 2) - 0.5;
+    let (thread, fleck) = if detail > 0.0 {
+        // Adjacent yarns meander together. Round the exposed crown and
+        // taper it into the crossing, so a colour step cannot draw a grid.
+        let (du, dv) = x.warp_offset(u, v, 0.014, 0.00074, 3);
+        let (s, t) = ((u + du) * nx as f32, (v + dv) * ny as f32);
+        let (i, j) = (s.floor(), t.floor());
+        let (a, b) = (s - i, t - j);
+        let (across, along) = if (i as i32 + j as i32) & 1 == 0 { (a, b) } else { (b, a) };
+        let arch = |q: f32| 4.0 * q * (1.0 - q);
+        // Dye lifts most readily on exposed crossings. Tie each fleck to
+        // its yarn and fade it out before either edge of the crossing.
+        let rub = crate::noise::hash2_u32(i as i32, j as i32, nx, ny, x.seed.wrapping_add(9));
+        (
+            detail * (arch(across) * (0.64 + 0.36 * arch(along)) - 0.59),
+            arch(a) * arch(b) * (rub - 0.5),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    // Slubs run lengthwise through a cluster of worn threads. When too
+    // small to resolve, fade them out and keep the larger changes of dye.
+    let fibres = sm(0.55, 1.8, texels) * (x.streak(u, v, 0.0011, 0.0058, 7) - 0.5);
+    let rub = 0.52 * wash + patch + 0.78 * fibres;
+    let patch_wear = sm(0.15, 0.33, rub);
+    let worn = sm(0.13, 0.32, 0.31 * rub + 0.55 * fibres + 0.57 * fleck + 0.47 * thread);
+    let wear = patch_wear * (1.0 - detail * 0.88) + detail * 0.88 * worn;
+    let c = mix(x.a, x.b, wear);
+    Px {
+        c: mul(c, 1.0 + 0.41 * wash + 0.22 * patch + 0.32 * fibres + 0.20 * thread),
+        h: (0.52 + 0.53 * thread + 0.24 * fibres + 0.20 * patch - 0.14 * wear).clamp(0.0, 1.0),
+        r: (0.74 + 0.15 * wear + 0.15 * wash - 0.11 * thread).clamp(0.5, 0.98),
         m: 0.0,
     }
 }

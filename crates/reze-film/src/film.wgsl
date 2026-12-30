@@ -15,7 +15,7 @@ struct Mat {
 }
 /// What the film adds to a material: picture numbers, how pictures repeat, and what solid glass swallows on the way.
 struct More { sigma: vec3f, kind: u32, sheen: vec3f, sheen_rough: f32, wrap: u32, p0: u32, p1: u32, p2: u32, pics: array<u32, 8> }
-struct Alias { q: f32, other: u32, pdf: f32 }
+struct SkyCell { end: u32, bounds: u32, pdf: f32 }
 struct Glow { a: vec4f, e1: vec3f, material: u32, e2: vec3f, pad: f32, uv0: vec2f, uv1: vec2f, uv2: vec2f, pad2: vec2f }
 struct Lamp { pos: vec3f, size: f32, dir: vec3f, spot: u32, color: vec3f, range: f32, outer: f32, inner: f32, pad: vec2f }
 struct U {
@@ -50,7 +50,7 @@ struct U {
 
 @group(1) @binding(0) var<uniform> u: U;
 @group(1) @binding(1) var env: texture_2d<f32>;
-@group(1) @binding(2) var<storage, read> alias_table: array<Alias>;
+@group(1) @binding(2) var<storage, read> sky_table: array<SkyCell>;
 @group(1) @binding(3) var s_env: sampler;
 
 @group(2) @binding(0) var<storage, read_write> film_color: array<vec4f>;   // sum rgb, sum lum^2
@@ -67,6 +67,7 @@ const AIM_GLOW = 3u;
 /// Off when there is nothing to aim at: the code costs time even unused.
 override LIGHTS: bool = true;
 override SHEEN: bool = false;
+override OPAQUE_STUDIO: bool = false;
 
 // ---------------------------------------------------------------- random numbers (Owen-scrambled Sobol)
 var<private> g_seed: u32;
@@ -95,6 +96,11 @@ fn rand_layer(id: u32) -> f32 {
 }
 fn lum(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 fn most(c: vec3f) -> f32 { return max(c.x, max(c.y, c.z)); }
+// Give faint reflections more paths. Dividing by the survival probability
+// still preserves their energy, without turning each survivor full white.
+fn path_chance(peak: f32) -> f32 {
+  return min(sqrt(max(peak, 0.0)), 0.95);
+}
 fn power2(a: f32, b: f32) -> f32 { return a * a / max(a * a + b * b, 1e-30); }
 fn held(c: vec3f, top: f32) -> vec3f { let l = lum(c); if l > top { return c * (top / l); } return c; }
 fn basis(n: vec3f) -> mat3x3f {
@@ -260,20 +266,39 @@ fn env_uv(d: vec3f) -> vec2f { return vec2f(atan2(d.z, d.x) / (2.0 * PI) + 0.5, 
 fn sky(d: vec3f) -> vec3f { return textureSampleLevel(env, s_env, env_uv(d), 0.0).rgb; }
 fn sky_pdf(d: vec3f) -> f32 {
   let p = min(vec2u(env_uv(d) * vec2f(u.pdf_size)), u.pdf_size - 1u);
-  return alias_table[p.y * u.pdf_size.x + p.x].pdf / max(sqrt(1.0 - d.y * d.y), 1e-4);
+  return sky_table[p.y * u.pdf_size.x + p.x].pdf;
 }
 struct SkySample { d: vec3f, pdf: f32 }
+// Use the residual inside each selected interval. Keeping the original
+// sample order within a texel matters when a few cells carry most of the light.
+struct SkyPick { index: u32, fraction: f32 }
+fn sky_cell(base: u32, n: u32, r: f32, jitter: f32) -> SkyPick {
+  let ticket = u32(r * 16777216.0);
+  let range = sky_table[base + (ticket >> (24u - firstLeadingBit(n)))].bounds;
+  var lo = range & 65535u; var hi = range >> 16u;
+  while lo < hi {
+    let mid = (lo + hi) >> 1u;
+    if sky_table[base + mid].end <= ticket { lo = mid + 1u; } else { hi = mid; }
+  }
+  var start = 0u;
+  if lo > 0u { start = sky_table[base + lo - 1u].end; }
+  return SkyPick(lo, (f32(ticket - start) + jitter) / f32(sky_table[base + lo].end - start));
+}
 fn sky_sample() -> SkySample {
   let r = rand2(); let j = rand2();
-  let n = u.pdf_size.x * u.pdf_size.y;
-  var i = min(u32(r.x * f32(n)), n - 1u);
-  if r.y >= alias_table[i].q { i = alias_table[i].other; }
-  let c = (vec2f(f32(i % u.pdf_size.x), f32(i / u.pdf_size.x)) + j) / vec2f(u.pdf_size);
-  let th = c.y * PI; let ph = (c.x - 0.5) * 2.0 * PI;
-  return SkySample(vec3f(sin(th) * cos(ph), cos(th), sin(th) * sin(ph)), alias_table[i].pdf / max(sin(th), 1e-4));
+  let base = u.pdf_size.x * u.pdf_size.y;
+  let y = sky_cell(base, u.pdf_size.y, r.y, j.y);
+  let row = y.index * u.pdf_size.x;
+  let x = sky_cell(row, u.pdf_size.x, r.x, j.x);
+  let line = base + y.index;
+  let north = select(sky_table[line - 1u].pdf, 1.0, y.index == 0u);
+  let z = mix(north, sky_table[line].pdf, y.fraction);
+  let radius = sqrt(max(0.0, 1.0 - z * z));
+  let phi = ((f32(x.index) + x.fraction) / f32(u.pdf_size.x) - 0.5) * 2.0 * PI;
+  return SkySample(vec3f(radius * cos(phi), z, radius * sin(phi)), sky_table[row + x.index].pdf);
 }
 fn cone(half: f32) -> f32 { let s = sin(half * 0.5); return 4.0 * PI * s * s; }
-fn has_sun() -> bool { return u.sun_half > 0.0; }
+fn has_sun() -> bool { return !OPAQUE_STUDIO && u.sun_half > 0.0; }
 fn sun_pick() -> vec3f {
   let r = rand2(); let s = sin(u.sun_half * 0.5);
   let z = 1.0 - r.x * 2.0 * s * s; let st = sqrt(max(1.0 - z * z, 0.0)); let ph = 2.0 * PI * r.y;
@@ -284,6 +309,7 @@ fn on_sun(d: vec3f) -> bool { return has_sun() && length(d - u.sun_dir) <= 2.0 *
 // ---------------------------------------------------------------- surfaces
 struct Surface {
   p: vec3f, ng: vec3f, n: vec3f, nc: vec3f, nd: vec3f,
+  base_normal: vec3f, // The smooth normal under a normal map, zero otherwise.
   diffuse: vec3f, a: f32, f0: vec3f, f90: f32, rough: f32,
   coat: f32, ac: f32, trans: f32, at_through: f32, tint: vec3f, ior: f32,
   glow: vec3f, back: bool, kind: u32, sigma: vec3f, unlit: bool,
@@ -353,6 +379,16 @@ fn sheen_lambda(c: f32, rough: f32) -> f32 {
   return exp(2.0 * sheen_l(0.5, p) - sheen_l(1.0 - x, p));
 }
 
+// RGB retains the sampled Z, including after interpolation. Reconstruct
+// it only for two-channel BC5 and the fallback texture (see Model::load).
+fn mapped_normal(encoded: vec3f, scale: f32, flags: u32) -> vec3f {
+  let xyz = encoded * 2.0 - 1.0;
+  let z = select(sqrt(max(1.0 - dot(xyz.xy, xyz.xy), 1e-4)), xyz.z, (flags & 1024u) != 0u);
+  let mapped = vec3f(xyz.xy * scale, z);
+  if dot(mapped, mapped) < 1e-16 { return vec3f(0.0, 0.0, 1.0); }
+  return normalize(mapped);
+}
+
 fn surface(h: ptr<function, Hit>, d: vec3f, width: f32, direct: bool) -> Surface {
   var s: Surface;
   var p = parts[(*h).part];
@@ -401,8 +437,8 @@ fn surface(h: ptr<function, Hit>, d: vec3f, width: f32, direct: bool) -> Surface
     if dot(tan, tan) > 1e-20 {
       tan = normalize(tan);
       // Always the full-size picture: a shrunk one is flatter, which makes rough ground shine from afar.
-      let e = (sample_pic(m, 2u, sharp(uv)).xy * 255.0 - 127.5) / 127.5;
-      let k = normalize(vec3f(e * mats[m].bump, sqrt(max(1.0 - dot(e, e), 1e-4)))) * vec3f(flip, flip, 1.0);
+      s.base_normal = n;
+      let k = mapped_normal(sample_pic(m, 2u, sharp(uv)).rgb, mats[m].bump * flip, mats[m].flags);
       s.n = normalize(tan * k.x + cross(n, tan) * sgn * k.y + n * k.z);
     }
   }
@@ -560,6 +596,15 @@ fn weights(s: ptr<function, Surface>, v: vec3f) -> Weights {
   w.coat *= k; w.spec *= k; w.diff *= k; w.trans *= k;
   return w;
 }
+// Project the lit slope onto the smooth surface under the normal map.
+// Chiang, Li and Burley, Taming the Shadow Terminator (2019).
+fn relief_shadow(base: vec3f, detail: vec3f, light: vec3f) -> f32 {
+  let projected = dot(detail, light) * dot(base, detail);
+  if projected <= 0.0 { return 1.0; }
+  let t = saturate(dot(base, light) / projected);
+  return t * (1.0 + t * (1.0 - t));
+}
+
 /// Light sent toward v from direction l (times cosine), and the chance of picking l.
 fn reflect_eval(s: ptr<function, Surface>, w: Weights, v: vec3f, l: vec3f) -> vec4f {
   if dot((*s).ng, l) <= 0.0 { return vec4f(0.0); }
@@ -567,7 +612,9 @@ fn reflect_eval(s: ptr<function, Surface>, w: Weights, v: vec3f, l: vec3f) -> ve
   let voh = max(dot(v, h), 0.0);
   let nol = dot((*s).n, l); let nov = max(dot((*s).n, v), 1e-3);
   let dull = max(dot((*s).nd, l), 0.0) / PI;
-  var f = (*s).diffuse * dull; var pdf = w.diff * dull;
+  // Visibility changes the diffuse response, not the cosine sampling PDF.
+  var f = (*s).diffuse * (dull * relief_shadow((*s).base_normal, (*s).nd, l));
+  var pdf = w.diff * dull;
   if nol > 0.0 {
     let noh = max(dot((*s).n, h), 0.0);
     let dd = ggx_d((*s).a, noh); let gv = ggx_l((*s).a, nov);
@@ -651,7 +698,7 @@ fn aimed(s: ptr<function, Surface>, w: Weights, v: vec3f, origin: vec3f, tp: vec
     let f = reflect_eval(s, w, v, l);
     if most(f.rgb) > 0.0 { sum += held(tp * f.rgb * u.sun * power2(1.0 / cone(u.sun_half), f.w) * shadow_to(origin, l, 1e6, true), top); }
   }
-  if LIGHTS && u.lamp_count > 0u {
+  if LIGHTS && !OPAQUE_STUDIO && u.lamp_count > 0u {
     let choice = pick_lamp(origin);
     let i = choice.index;
     let r = rand2(); let rr = sqrt(r.x) * lamps[i].size; let ph = 2.0 * PI * r.y;
@@ -714,7 +761,7 @@ fn trace(o0: vec3f, d0: vec3f, spread0: f32) -> Path {
     var h = closest(o, d);
     if !h.found {
       var e: vec3f;
-      if first && u.backdrop == 1u { e = backdrop(d); } else if first && u.ground_kind == 2u { e = sky(domed(o, d)); } else { e = sky(d); }
+      if first && u.backdrop == 1u { e = backdrop(d); } else if !OPAQUE_STUDIO && first && u.ground_kind == 2u { e = sky(domed(o, d)); } else { e = sky(d); }
       if first { r.albedo = min(e, vec3f(1.0)); }   // keeps the noise cleaner off the picture's own detail
       else if last_pdf > 0.0 { e *= power2(last_pdf, sky_pdf(d)); }
       if on_sun(d) && !(solid && bounce > 0u) {
@@ -729,7 +776,7 @@ fn trace(o0: vec3f, d0: vec3f, spread0: f32) -> Path {
     if any(sigma > vec3f(0.0)) { tp *= exp(-sigma * h.t); }
     let v = -d;
     var s: Surface;
-    if h.ground {
+    if !OPAQUE_STUDIO && h.ground {
       let p = o + d * h.t;
       if u.ground_kind == 2u {
         let off = length(p.xz - u.middle.xz) > u.fade;
@@ -832,7 +879,7 @@ fn trace(o0: vec3f, d0: vec3f, spread0: f32) -> Path {
     tp *= f.rgb / f.w;
     last_pdf = f.w; solid = false;
     o = origin; d = l;
-    if bounce >= 2u { let keep = min(most(tp), 0.95); if rand1() >= keep { break; } tp /= keep; }
+    if bounce >= 3u { let keep = path_chance(most(tp)); if rand1() >= keep { break; } tp /= keep; }
   }
   return r;
 }

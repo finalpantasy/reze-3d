@@ -17,6 +17,7 @@ reze view truck.rz
 | `--views 35:25,215:20` | AROUND:UP in degrees. 0 looks at the front (+Z), 90 at the +X side, up 90 is from above. Default `35:25` |
 | `--sheet` | all views in one picture. Without it, several views give `NAME_az35_el25.png` and so on |
 | `--size 1280x720` | 16 to 8192 each way |
+| `--texture-max 512\|1k\|2k\|4k\|8k\|16k` | Longest source texture edge to keep. Defaults to 4k. The card and memory budget can lower this cap. |
 | `--clip NAME --at 0.5` | one moment of an animation, in seconds. NAME can be its number from 0 |
 | `--zoom PART` | close-up of the parts whose names hold these words, or of a ball `x,y,z,radius` in meters |
 | `--ortho METERS` | parallel rays; the picture is this many meters high |
@@ -46,6 +47,12 @@ GPU selection. The interactive viewer still needs a display.
 
 To run the drawing tests on that driver, set `REZE_TEST_SOFTWARE_VULKAN=1`.
 This requires actual Vulkan readback even if `REZE_NO_CARD` is also set.
+
+For a close-up of a high-resolution surface, try
+`reze shot cloth.glb -o weave.png --zoom Seat --texture-max 8k --notes`.
+The same texture option works in `reze view`. Read the source and loaded dimensions in the notes.
+An 8192 × 8192 RGBA8 image with all mip levels uses about 341 MiB before other maps and geometry.
+Raising the cap preserves available source detail. Smaller inputs keep their own resolution.
 
 ## reze view
 

@@ -469,6 +469,9 @@ pub fn bake_mesh_content_hash(mesh: &MeshData, opts: &MeshBakeOptions) -> RezeRe
     if crate::finish::changed_wear(&opts.base_recipe) {
         h.update(b"steel-chips-v1");
     }
+    if crate::finish::rust_runs(&opts.base_recipe) {
+        h.update(b"anchored-rust-v1");
+    }
     h.update(opts.cavity_ao.to_bits().to_le_bytes());
     h.update(opts.height_weathering.to_bits().to_le_bytes());
     match opts.ground_y {
@@ -508,6 +511,7 @@ pub fn bake_mesh_content_hash(mesh: &MeshData, opts: &MeshBakeOptions) -> RezeRe
             h.update(idx.to_le_bytes());
         }
     }
+    crate::hash_woven_relief(&mut h, opts.size, &opts.base_recipe);
     Ok(format!("{:x}", h.finalize()))
 }
 
@@ -517,18 +521,18 @@ pub fn bake_mesh_raw_maps(mesh: &MeshData, opts: &MeshBakeOptions) -> RezeResult
 
 fn raw_maps(mesh: &MeshData, opts: &MeshBakeOptions, cache: Option<&dyn crate::PaintCache>) -> RezeResult<RawMaps> {
     if opts.base_recipe.contains_card_atlas(){return Err(RezeError::texture("card atlas cannot be a mesh bake base: RGB-only bake loses alpha"));}
-    if !opts.size.is_power_of_two() || !(64..=4096).contains(&opts.size) {
+    if !crate::valid_texture_size(opts.size) {
         return Err(RezeError::texture(format!(
-            "bake size {} must be a power of two in [64, 4096]",
-            opts.size
+            "bake size {} must be a power of two in [64, {}]",
+            opts.size, crate::MAX_TEXTURE_SIZE
         )));
     }
     mesh.validate()?;
     if mesh.positions.is_empty() || mesh.indices.is_empty() {
         return Err(RezeError::texture("cannot bake textures for empty mesh"));
     }
-    if let TextureRecipe::Finish { base, layers, marks } = &opts.base_recipe {
-        return crate::finish::bake(mesh, opts.size, base, layers, marks, opts.seed, cache);
+    if matches!(opts.base_recipe, TextureRecipe::Finish { .. }) {
+        return crate::finish::bake(mesh, opts.size, &opts.base_recipe, opts.seed, cache);
     }
 
     let (bmin, bmax) = mesh.bounds();
@@ -1225,11 +1229,12 @@ pub fn bake_with_paint_cache(
         _ => on(Work::Bake, || bake_mesh_raw_maps(mesh, opts))?,
     };
     let content_hash = crate::with_extensions(bake_mesh_content_hash(mesh, opts)?, &opts.base_recipe);
+    let stats = raw.stats.clone();
     let [albedo_png, normal_png, orm_png] = on(Work::Encode, || {
         if crate::scan::is_scan(&opts.base_recipe) {
             crate::scan::encode_baked(opts.size, &opts.base_recipe, &raw)
         } else {
-            crate::encode_maps(opts.size, &raw, false)
+            crate::encode_maps(opts.size, raw, false)
         }
     })?;
     Ok(GeneratedTextureMaps {
@@ -1238,7 +1243,7 @@ pub fn bake_with_paint_cache(
         normal_png,
         orm_png,
         content_hash,
-        stats: raw.stats,
+        stats,
     })
 }
 

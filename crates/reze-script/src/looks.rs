@@ -6,16 +6,17 @@ use crate::eval::{color, cut, extrude, neat, painted, Look, Piece, Shape};
 
 type Res<T> = Result<T, String>;
 
-pub(crate) const NAMED: &str = "wood end_grain planks brick concrete plaster bark leaf grass soil sand gravel asphalt marble granite leather knit cloth carbon scales skin fur feathers cork foam_grip galvanized cast_iron rust chipped_paint glazed_tile corrugated water brushed_steel clear_glass loose_gravel powder_coat enamel_paint orange_peel satin_metal molded_plastic dash_skin tire_rubber cast_aluminum velour felt";
+pub(crate) const NAMED: &str = "wood end_grain planks brick concrete plaster bark leaf grass soil sand gravel asphalt marble granite leather knit cloth canvas denim carbon scales skin fur feathers cork foam_grip galvanized aged_brass cast_iron rust cracked_paint chipped_paint glazed_tile corrugated water brushed_steel clear_glass loose_gravel powder_coat enamel_paint orange_peel satin_metal molded_plastic dash_skin tire_rubber cast_aluminum velour felt";
 
 /// Meters one repeat of a texture covers when the script does not say. None for a picture and for a checker,
 /// which have no size of their own, and for names that are no texture.
 pub(crate) fn usual_repeat(kind: &str) -> Option<f64> {
     Some(match kind {
         "leaf" => 0.1,
-        "leather" | "knit" | "cloth" | "carbon" | "scales" | "skin" | "fur" | "feathers" | "cork" | "foam_grip" | "woven_fabric"
+        "denim" => 0.08,
+        "leather" | "knit" | "cloth" | "canvas" | "carbon" | "scales" | "skin" | "fur" | "feathers" | "cork" | "foam_grip" | "woven_fabric"
         | "interior_upholstery" => 0.2,
-        "galvanized" | "cast_iron" | "rust" | "chipped_paint" | "brushed_steel" | "powder_coat" | "enamel_paint" | "metal" | "tread"
+        "galvanized" | "aged_brass" | "cast_iron" | "rust" | "cracked_paint" | "chipped_paint" | "brushed_steel" | "powder_coat" | "enamel_paint" | "metal" | "tread"
         | "brushed_metal" | "molded_rubber" | "weathered_paint" | "anodized_titanium" | "diamond_plate" | "perforated_heat_shield"
         | "cast_bronze_patina" | "end_grain" | "machined_rim" | "cast_aluminum" | "velour" | "felt" => 0.3,
         "bark" | "orange_peel" | "satin_metal" | "molded_plastic" | "dash_skin" | "tire_rubber" => 0.4,
@@ -68,8 +69,10 @@ fn readable(what: &str, path: &str) -> Res<()> {
 }
 
 fn image_look(t: &[String]) -> Res<Look> {
-    let [_, path] = t else {
-        return Err("texture: write texture(\"image\", width, \"file.png\")".into());
+    let (path, blend) = match t {
+        [_, path] => (path, false),
+        [_, path, mode] if mode == "blend" => (path, true),
+        _ => return Err("texture: write texture(\"image\", width, \"file.png\") or add \"blend\" after the filename".into()),
     };
     readable("texture", path)?;
     let stem: String = path
@@ -80,7 +83,12 @@ fn image_look(t: &[String]) -> Res<Look> {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
     let recipe = json!({"kind": "mat", "name": "image", "repeat": 1.0, "path": path});
-    Ok(textured(format!("image_{stem}"), recipe, 1024))
+    let mut look = textured(format!("image_{stem}"), recipe, 1024);
+    if blend {
+        look.id += "_blend";
+        look.material["alpha_mode"] = json!({"mode": "blend"});
+    }
+    Ok(look)
 }
 
 /// The longest side of the box round a shape.
@@ -114,6 +122,28 @@ pub(crate) fn fit_faces(look: &mut Look, repeat: f64, shape: &[Piece]) -> f64 {
     fit_to(look, repeat, extent(shape).min(repeat))
 }
 
+/// A mesh's authored UVs already span the right number of tiles. One UV
+/// unit always reads one image. Fitting to a longer tile in emit::one_set
+/// would change the physical size of the pattern on a stretched strip.
+pub(crate) fn fit_uv(look: &mut Look, repeat: f64) {
+    fit_to(look, repeat, repeat);
+    if let Some(t) = look.texture.as_mut().and_then(Value::as_object_mut) {
+        t.remove("fit");
+        // fit_to leaves projected surfaces at their original scale when a
+        // tile doesn't grow. On authored UVs the recipe must carry the scale.
+        if t["recipe"]["kind"] == "surface" && t["recipe"]["pattern"] != "checker" {
+            t["recipe"]["scale"] = json!(repeat);
+        }
+        // Keep the ordinary image identity while resolving paths and names.
+        // Only an unbaked UV tile needs the one-picture sampler at export.
+        if t["recipe"]["name"] == "image" {
+            t.insert("image_uv".into(), json!(true));
+        }
+    }
+    let metres = repeat.to_string().replace('.', "p");
+    look.id = format!("uv_{}_{metres}m", look.id);
+}
+
 fn fit_to(look: &mut Look, repeat: f64, ext: f64) -> f64 {
     let Some(t) = &mut look.texture else {
         return repeat;
@@ -139,6 +169,11 @@ fn fit_to(look: &mut Look, repeat: f64, ext: f64) -> f64 {
     t["fit"] = json!([repeat, tile]);
     // the older texture words keep their size unless the tile had to grow
     if kind != "mat" && (tile - repeat).abs() <= 1e-9 {
+        // These recipes have no scale of their own. A later mesh bake
+        // replaces the projected UVs and needs the tile length again.
+        if tile != 1.0 {
+            t["repeat_m"] = json!(tile);
+        }
         return repeat;
     }
     // no finer than about 4000 pixels a metre
@@ -203,7 +238,16 @@ pub(crate) fn add_finish(
         let mut look = old.clone();
         let recipe = match (&old.texture, &old.base) {
             (Some(t), _) if t["recipe"]["kind"] == "finish" => t["recipe"].clone(),
-            (Some(t), _) => json!({"kind": "finish", "base": dyed(&t["recipe"], &old.material)}),
+            (Some(t), _) => {
+                let mut finish = json!({"kind": "finish", "base": dyed(&t["recipe"], &old.material)});
+                if let Some(tile) = t.get("repeat_m") {
+                    let base = &finish["base"];
+                    if base["scale"].is_null() && base["repeat"].is_null() {
+                        finish["repeat_m"] = tile.clone();
+                    }
+                }
+                finish
+            }
             (None, Some(b)) => json!({"kind": "finish", "base": b}),
             (None, None) => return Err(format!("{what}: works on paint, lacquer and texture, not glass or glow")),
         };
@@ -212,8 +256,11 @@ pub(crate) fn add_finish(
         if !old.material["clearcoat"].is_null() && recipe["base"]["name"] == "paint" {
             recipe["base"]["name"] = json!("lacquer");
         }
-        // a scan keeps its own size under the layers (4096 unless res() said otherwise)
-        let own = old.texture.as_ref().and_then(|t| t["size"].as_u64()).filter(|_| recipe["base"]["name"] == "scan");
+        // A scan keeps its own size. An explicit res() keeps its size on
+        // any material, including when another layer follows the first.
+        let fixed = old.texture.as_ref().is_some_and(|t| t["keep_size"] == true);
+        let own = old.texture.as_ref().and_then(|t| t["size"].as_u64())
+            .filter(|_| fixed || recipe["base"]["name"] == "scan");
         let size = own.map_or(picked, |px| px as u32);
         for (key, item) in [("layers", &layer), ("marks", &mark)] {
             if let Some(item) = item {
@@ -228,7 +275,14 @@ pub(crate) fn add_finish(
         });
         let stem = old.id.split("_f_").next().unwrap_or("look");
         look.id = format!("{stem}_f_{:08x}_{size}", tag as u32);
-        look.texture = Some(json!({"size": size, "recipe": recipe}));
+        let mut texture = json!({"size": size, "recipe": recipe});
+        if fixed {
+            // Keep this distinct from a size picked for the shape. They may
+            // be the same now, then differ after a later layer or transform.
+            look.id += &format!("_r{size}");
+            texture["keep_size"] = json!(true);
+        }
+        look.texture = Some(texture);
         look.material["base_color"] = json!([1.0, 1.0, 1.0, 1.0]);
         look.material["metallic"] = json!(1.0);
         look.material["roughness"] = json!(1.0);
@@ -423,8 +477,8 @@ pub(crate) fn weathered(looks: &mut Vec<Look>, shape: &[Piece], amount: f64) -> 
 /// `shape |> res(4096)`: the size of the shape's texture, for close-ups.
 pub(crate) fn res(looks: &mut Vec<Look>, shape: &[Piece], px: f64) -> Res<Shape> {
     let size = px as u32;
-    if px != size as f64 || !(256..=4096).contains(&size) || !size.is_power_of_two() {
-        return Err("res: use 256, 512, 1024, 2048 or 4096".into());
+    if px != size as f64 || size < 256 || !reze_tex::valid_texture_size(size) {
+        return Err("res: use 256, 512, 1024, 2048, 4096 or 8192".into());
     }
     let mut out = Vec::with_capacity(shape.len());
     for piece in shape {
@@ -434,7 +488,13 @@ pub(crate) fn res(looks: &mut Vec<Look>, shape: &[Piece], px: f64) -> Res<Shape>
         let Some(texture) = &mut look.texture else {
             return Err("res: works on texture() and on shapes with layers, not plain paint".into());
         };
+        // A fitted tile can share the longest automatically chosen set.
+        // A chosen resolution must stay attached to its own tile.
         texture["size"] = json!(size);
+        texture["keep_size"] = json!(true);
+        if let Some(t) = texture.as_object_mut() {
+            t.remove("fit");
+        }
         look.id += &format!("_r{size}");
         let index = looks.iter().position(|l| *l == look).unwrap_or_else(|| {
             looks.push(look);

@@ -295,7 +295,15 @@ pub(crate) fn write_fbx(model: &Model, path: &Path) -> Result<Vec<String>, Strin
     let nodes: Vec<Node> = if model.nodes.is_empty() {
         model.meshes.iter().enumerate().map(|(i, m)| Node { name: m.name.clone(), mesh: Some(i), ..Default::default() }).collect()
     } else {
-        model.nodes.clone()
+        // FBX has no scene switch. Keep transforms and indices for joints
+        // and channels, but only emit geometry from the selected scene.
+        let mut nodes = model.nodes.clone();
+        for (i, n) in nodes.iter_mut().enumerate() {
+            if !model.in_scene(i) {
+                n.mesh = None;
+            }
+        }
+        nodes
     };
     let world: Vec<DMat4> = if model.nodes.is_empty() { vec![DMat4::IDENTITY; nodes.len()] } else { model.world() };
     let mat = |m: DMat4| m.to_cols_array().to_vec();

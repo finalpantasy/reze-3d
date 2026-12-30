@@ -224,10 +224,14 @@ fn value(v: &Val) -> Res<Value> {
     }
 }
 
+fn shape_step(n: &str) -> bool {
+    crate::diag::SIGNATURES.iter().any(|s| s.0 == n && s.1.starts_with("shape |>"))
+}
+
 /// `paint(..) |> wear(..)` starts from the shape the coat lies on.
 fn feed(x: &Expr, funcs: &dyn Fn(&str) -> bool) -> Expr {
     let Kind::Call(name, args) = &x.kind else { return x.clone() };
-    let step = |n: &str| funcs(n) || crate::diag::SIGNATURES.iter().any(|s| s.0 == n && s.1.starts_with("shape |>"));
+    let step = |n: &str| funcs(n) || shape_step(n);
     let mut args = args.clone();
     match args.first_mut().map(|a| (&a.kind, a.line)) {
         Some((Kind::Call(inner, _), _)) if step(inner) => args[0] = feed(&args[0], funcs),
@@ -521,7 +525,14 @@ impl Run {
         let Val::Shape(s) = self.eval(shape, env)? else {
             return Err(format!("coat goes on a shape. {USE}"));
         };
-        let place = self.eval(place, env)?;
+        let place = self.eval(place, env).map_err(|e| match &place.kind {
+            // An unbound look in the mask position would otherwise report
+            // that paint itself is missing an argument.
+            Kind::Call(name, _) if !steps.is_empty() && shape_step(name) && !self.files[self.here].fns.contains_key(name) => {
+                format!("coat takes the mask first, then the look. {USE}")
+            }
+            _ => e,
+        })?;
         let place = value(&place).map_err(|e| format!("coat: {e}. {USE}"))?;
         if steps.is_empty() {
             return Err(format!("coat needs a look after the mask. {USE}"));
@@ -589,7 +600,8 @@ impl Run {
         let (a, b) = (open(old)?, open(new)?);
         let list = |v: &Value, k: &str| v[k].as_array().cloned().unwrap_or_default();
         let (la, lb, ma, mb) = (list(&a, "layers"), list(&b, "layers"), list(&a, "marks"), list(&b, "marks"));
-        let same = a["base"] == b["base"] && lb.starts_with(&la) && mb.starts_with(&ma);
+        let same = a["base"] == b["base"] && a["repeat_m"] == b["repeat_m"]
+            && lb.starts_with(&la) && mb.starts_with(&ma);
         let layers: Vec<Value> = if same {
             if mb.len() > ma.len() {
                 return Err("coat: text() and decal() have no mask; use letters(..) as the mask: coat(letters(\"204\", 20cm, on(door, \"-x\")), paint(\"#ffffff\"))".into());
@@ -637,7 +649,7 @@ impl Run {
                 }
                 _ => {}
             }
-            let look = if lb.is_empty() && mb.is_empty() { b["base"].clone() } else { b };
+            let look = if lb.is_empty() && mb.is_empty() && b["repeat_m"].is_null() { b["base"].clone() } else { b };
             vec![json!({"kind": "coat", "coat": {"mask": place, "look": look, "depth_m": depth, "marks": ma.len()}})]
         };
         if layers.is_empty() {

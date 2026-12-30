@@ -598,6 +598,8 @@ struct Run {
     ask: ask::Asked,
     imports: files::Imports,
     assets: HashMap<(usize, usize), LastImport>,
+    /// One unplaced model recipe per source line, for this evaluation only.
+    placed: HashMap<(usize, usize), (String, Shape)>,
     looks: Vec<Look>,
     depth: usize,
     /// The line of the function that runs now.
@@ -628,12 +630,28 @@ pub fn run(
     detail: Option<f64>,
     mask: Option<&str>,
 ) -> Res<Scene> {
+    run_with_models(program, settings, dir, detail, mask, None)
+}
+
+pub(super) fn inspect(program: &Program, settings: &[(String, String)], dir: &Path) -> Res<Scene> {
+    run_with_models(program, settings, dir, None, None, Some(Default::default()))
+}
+
+fn run_with_models(
+    program: &Program,
+    settings: &[(String, String)],
+    dir: &Path,
+    detail: Option<f64>,
+    mask: Option<&str>,
+    models: Option<models::Sources>,
+) -> Res<Scene> {
     let mut r = Run {
         files: vec![files::File::new(program, 0, "the script".into(), Some(dir.into()))?],
         here: 0,
         ask: Default::default(),
         imports: Default::default(),
         assets: Default::default(),
+        placed: Default::default(),
         looks: Vec::new(),
         depth: 0,
         line: 0,
@@ -649,6 +667,7 @@ pub fn run(
         atlas: None,
         missed: Default::default(),
     };
+    r.ask.sources = models;
     let mut set: HashMap<&str, Val> = HashMap::new();
     let mut sources = HashMap::new();
     for (name, value) in settings {
@@ -1354,7 +1373,22 @@ impl Run {
         out.into()
     }
 
-    fn look(&mut self, look: Look) -> usize {
+    fn look(&mut self, mut look: Look) -> usize {
+        // The readable image ID uses only the filename. Separate folders
+        // can have their own label.png, even when the files start identical.
+        if look.texture.as_ref().is_some_and(|t| t["recipe"]["name"] == "image")
+            && self.looks.iter().any(|l| l.id == look.id && *l != look)
+        {
+            let stem = look.id.clone();
+            let used: HashMap<_, _> = self.looks.iter().filter(|l| l.id.starts_with(&stem))
+                .map(|l| (l.id.as_str(), l)).collect();
+            for n in 2.. {
+                look.id = format!("{stem}_{n}");
+                if used.get(look.id.as_str()).is_none_or(|l| **l == look) {
+                    break;
+                }
+            }
+        }
         if let Some(i) = self.looks.iter().position(|l| *l == look) {
             return i;
         }
@@ -1465,7 +1499,7 @@ impl Run {
             "worm_thread" => "LLLN",
             "cut" | "common" => "SS",
             "bevel" => "SLn",
-            "texture" => "STLtt",
+            "texture" | "texture_uv" => "STLtt",
             "tint_region" => "STLLLLLLl",
             "tint_height" => "STTLL",
             "tint_hollow" => "STnl",
@@ -1557,7 +1591,7 @@ impl Run {
         // a picture that is not where reze runs may lie beside the script
         let at = match name {
             "decal" => 0,
-            "texture" if texts[0] == "image" => 1,
+            "texture" | "texture_uv" if texts[0] == "image" => 1,
             _ => usize::MAX,
         };
         if let (Some(dir), Some(t)) = (self.files[self.here].dir(), texts.get_mut(at)) {
@@ -1878,10 +1912,14 @@ impl Run {
                     .collect::<Res<_>>()?;
                 Ok(Val::Shape(painted(&mapped, look)))
             }
-            "texture" => {
+            "texture" | "texture_uv" => {
                 positive(1)?;
-                let look = textured_look(&texts)?;
-                let mut look = look;
+                let mut look = textured_look(&texts)?;
+                if name == "texture_uv" {
+                    crate::looks::fit_uv(&mut look, n[0]);
+                    let look = self.look(look);
+                    return Ok(Val::Shape(painted(&shapes[0], look)));
+                }
                 let tile = crate::looks::fit(&mut look, n[0], &shapes[0]);
                 let look = self.look(look);
                 let per_meter = neat(1.0 / tile);

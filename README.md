@@ -134,7 +134,7 @@ show import("chair.blend") - (cylinder(30cm, 3m, 48) |> move(0m, -1.5m, 0m))
 - **What does not:** modifiers, bones, shape keys, animation, lights, cameras and curves. Reze names what it found and left out.
 - **Reze cannot write `.blend`.** Blender opens the GLB files Reze writes.
 - **Cutting needs a closed mesh.** A single solid with several materials cannot be cut.
-- **Compressed GLB files** (Draco or meshopt) are refused with a message.
+- **Compressed GLB files** using meshopt open in `reze info` and `reze convert`. Draco is still unsupported.
 
 <details>
 <summary><b>All file formats</b></summary>
@@ -190,7 +190,7 @@ reze view toolbox.glb --play
 reze film toolbox.glb --out open.png --env studio --draft --clip open --at 2
 ```
 
-It worked if you see a line that starts with `check: clean`. The long line of JSON after it is for the AI. "Draft textures" in it means small ones: add `--textures 4k` for full size.
+It worked if you see a line that starts with `check: clean`. The long line of JSON after it is for the AI. For close-ups, use `|> res(8192)` on a selected texture or [choose a master size](docs/materials.md#texture-detail-for-close-ups) for the whole build.
 
 <img src="docs/brand/toolbox.jpg" alt="Red steel toolbox made by the script above, closed and open" width="100%">
 
@@ -619,7 +619,7 @@ We have not run any of these exact jobs in Reze, so there is no Reze number besi
 
 **Looks**
 - **Wear looks artificial.** Chips and rust spread too evenly, or barely show. AI reviewers named this in several of the blind tests. Rust runs can also repeat as a row of even dashes.
-- **No word for cracked paint yet.** You have to build the cracks from masks, and they look like rust.
+- **Cracked paint repeats.** [`cracked_paint`](docs/materials.md#named-materials) uses a tile. Its cracks do not follow the stresses in the shape.
 - **A clean check does not mean it looks right.** It means no faults were found. Always look at the pictures.
 
 **Speed and hardware**

@@ -86,18 +86,13 @@ impl At<'_> {
         self.batch.is_some()
     }
 
-    /// Ten positions immediately above this point for the rust run.
-    /// All share x and z. Leave the short-circuit scalar loop to machines
-    /// without the packet kernel, including the last few hits in a strip.
-    pub fn column(self, height: f32, seed: u64) -> Option<[f32; 10]> {
+    /// Sample the potential rust sources in one packet. Without the
+    /// vector kernel the caller evaluates only as many as can contribute.
+    pub fn column(self, source: impl Fn(usize) -> f32, seed: u64) -> Option<F> {
         let (group, _) = self.batch?;
-        let [x, y, z] = self.p;
-        let mut up = [y; LANES];
-        for (i, v) in up[..10].iter_mut().enumerate() {
-            *v += height * ((i + 1) as f32 / 10.5);
-        }
-        let cloud = (group.kernel)(&[[x; LANES], up, [z; LANES]], 0.035, 3, seed);
-        Some(std::array::from_fn(|i| cloud[i]))
+        let [x, _, z] = self.p;
+        let up = std::array::from_fn(source);
+        Some((group.kernel)(&[[x; LANES], up, [z; LANES]], 0.11, 3, seed))
     }
 
     #[inline]
@@ -288,21 +283,22 @@ mod tests {
     }
 
     #[test]
-    fn rust_runs_match_ten_independent_samples_and_scalar_tails() {
+    fn rust_runs_match_independent_samples_and_scalar_tails() {
         let points = (0..1051).map(|i| (i, 0,
             [(i as f32 * 0.021).cos(), i as f32 * -0.00037, (i as f32 * 0.01).sin()], [0., 0., 1.]));
         let mut count = 0;
         let out = super::super::Edges::new(vec![([-1., 0., 1.], [1., 0., 1.])], 0.03);
         visit(Some(kernel().unwrap_or(fbm_any)), points, |_, _, at, n| {
-            let a = super::super::effects::run_down(&out, at, n, 0.6, seed(2) + 2);
-            let b = super::super::effects::run_down(&out, At::single(at.p), n, 0.6, seed(2) + 2);
+            let a = super::super::effects::run_down(&out, at, n, 0.6, seed(2), 0.0);
+            let b = super::super::effects::run_down(&out, At::single(at.p), n, 0.6, seed(2), 0.0);
             assert_eq!(a.to_bits(), b.to_bits());
-            if let Some(samples) = at.column(0.517, seed(2)) {
+            let source = |i: usize| ((i as f32 - 7.53) * 0.035).min(0.04);
+            if let Some(samples) = at.column(source, seed(2)) {
                 count += 1;
                 for (i, sample) in samples.into_iter().enumerate() {
                     let mut p = at.p;
-                    p[1] += 0.517 * ((i + 1) as f32 / 10.5);
-                    assert_eq!(sample.to_bits(), fbm3(p, 0.035, 3, seed(2)).to_bits());
+                    p[1] = source(i);
+                    assert_eq!(sample.to_bits(), fbm3(p, 0.11, 3, seed(2)).to_bits());
                 }
             }
         });

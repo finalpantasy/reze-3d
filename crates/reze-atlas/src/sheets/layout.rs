@@ -19,8 +19,8 @@ pub(super) struct Layout {
 }
 
 pub(super) fn layout(model: &Model, high_meshes: &BTreeMap<String, Mesh>, plan: &Plan, o: &AtlasOptions, lap: impl Fn(&str)) -> Result<Layout, String> {
-    if !o.size.is_power_of_two() || !(128..=4096).contains(&o.size) {
-        return Err(format!("atlas: size {} must be a power of two from 128 to 4096", o.size));
+    if !o.size.is_power_of_two() || !(128..=reze_tex::MAX_TEXTURE_SIZE).contains(&o.size) {
+        return Err(format!("atlas: size {} must be a power of two from 128 to {}", o.size, reze_tex::MAX_TEXTURE_SIZE));
     }
     if !(1..=16).contains(&o.count) {
         return Err("atlas: count must be 1 to 16".into());

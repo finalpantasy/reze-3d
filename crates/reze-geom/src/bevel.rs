@@ -6,27 +6,6 @@ use std::collections::{BTreeMap, HashMap};
 
 mod refill;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct QuantPos([i64; 3]);
-
-fn quant_pos(p: [f32; 3], per_meter: f64) -> QuantPos {
-    QuantPos(p.map(|v| (v as f64 * per_meter).round() as i64))
-}
-
-/// For each vertex, the first one in the same cell of a grid with `per_meter` cells to the meter.
-fn weld(base: &MeshData, per_meter: f64) -> Vec<u32> {
-    let mut keyed: Vec<(QuantPos, u32)> =
-        base.positions.par_iter().enumerate().map(|(i, &p)| (quant_pos(p, per_meter), i as u32)).collect();
-    keyed.par_sort_unstable();
-    let mut first = vec![0u32; keyed.len()];
-    for same in keyed.chunk_by(|a, b| a.0 == b.0) {
-        for &(_, i) in same {
-            first[i as usize] = same[0].1;
-        }
-    }
-    first
-}
-
 #[inline]
 fn edge_key_u32(a: u32, b: u32) -> u64 {
     if a < b {
@@ -408,17 +387,14 @@ fn bevel_at(
         }
     }
 
-    // 1. Weld positions into unique topological vertices: 0.01 mm on a shape of 1 m or more, finer on
-    // a smaller one. Where that joins points that are really apart, only equal points are joined.
+    // 1. Weld positions into unique topological vertices. For a rounded seam, use a grid
+    // of 0.01 mm on a shape of 1 m or more, finer on a smaller one.
     let (lo, hi) = base.bounds();
     let size = DVec3::from_array([0, 1, 2].map(|k| (hi[k] - lo[k]) as f64)).length();
     let reach = lo.iter().chain(&hi).fold(size, |r, x| r.max(x.abs() as f64));
-    let mut corner = weld(base, 1e5 / size.clamp(1e-4, 1.0));
+    let mut corner = csg::equal_points(base);
     if !csg::each_edge_has_two_sides(base, &corner) {
-        let exact = csg::equal_points(base);
-        if csg::each_edge_has_two_sides(base, &exact) {
-            corner = exact;
-        }
+        csg::weld_rounded_seams(base, &mut corner, 1e5 / size.clamp(1e-4, 1.0));
     }
     let mut v_pos: Vec<DVec3> = Vec::with_capacity(n_pos);
     let mut orig_to_v: Vec<u32> = Vec::with_capacity(n_pos);

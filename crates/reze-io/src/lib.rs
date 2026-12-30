@@ -7,6 +7,7 @@ mod blend;
 mod gltf;
 mod mesh;
 mod obj;
+mod obj_out;
 mod ply;
 mod print_out;
 mod stl;
@@ -22,12 +23,12 @@ use serde_json::{json, Value};
 
 pub use memmap2::Mmap;
 pub use mesh::{load_part, part_materials, stamp, PartMaterial, CapturedPart, ScriptImportParts};
-pub use gltf::{capture_script_parts, full_materials};
+pub use gltf::{capture_script_parts, capture_script_parts_with_instance_check, full_materials};
 pub use texture::{texture_id, textured_material};
-pub use write::write_glb;
+pub use write::{texture_transform_json, write_glb, ImageTextures};
 
 /// Kinds of file [`convert`] writes.
-pub const WRITES: &[&str] = &["glb", "fbx", "stl", "3mf"];
+pub const WRITES: &[&str] = &["glb", "fbx", "obj", "stl", "3mf"];
 
 /// True for the files of 3D printers.
 pub fn is_print(path: &Path) -> bool {
@@ -43,6 +44,10 @@ pub struct Model {
     pub units: String,
     pub meshes: Vec<Mesh>,
     pub nodes: Vec<Node>,
+    /// Membership of source nodes in the selected glTF scene. New nodes
+    /// (expanded instances and the units transform) are always placed.
+    /// Empty for a model without a selection or with all nodes selected.
+    pub scene_nodes: Vec<bool>,
     pub materials: Vec<Material>,
     pub images: Vec<Image>,
     pub skins: Vec<Skin>,
@@ -109,28 +114,55 @@ impl Node {
         }
     }
 }
+/// Non-default sampling for one material input. Two inputs may reuse the
+/// same encoded image with different filters, wrapping or UV placement.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextureSettings {
+    pub role: reze_types::ImportedTextureRole,
+    /// Base UV set. KHR_texture_transform can override this selection.
+    pub tex_coord: u32,
+    pub sampler: Option<reze_types::ImportedSampler>,
+    pub transform: Option<reze_types::ImportedTextureTransform>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Material {
     pub name: String,
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// A fixed colorless coat. Its roughness is independent of the underlying paint.
+    pub clearcoat: Option<reze_types::ClearcoatDef>,
     pub emissive: [f32; 3],
     /// "OPAQUE", "MASK" or "BLEND"
     pub alpha: &'static str,
+    /// MASK keeps fragments whose final alpha is at least this value.
+    pub alpha_cutoff: f32,
     pub double_sided: bool,
     pub base_texture: Option<usize>,
     pub normal_texture: Option<usize>,
+    /// Tangent-space normal texture scale. Zero disables the detail.
+    pub normal_scale: f32,
     pub metal_rough_texture: Option<usize>,
     pub emissive_texture: Option<usize>,
     pub occlusion_texture: Option<usize>,
+    /// glTF mixes white and the occlusion texture's red channel by this amount.
+    pub occlusion_strength: f32,
+    /// At most one entry per active input; an empty slice allocates nothing.
+    pub texture_settings: Box<[TextureSettings]>,
+}
+impl Material {
+    pub fn sampling(&self, role: reze_types::ImportedTextureRole) -> Option<&TextureSettings> {
+        self.texture_settings.iter().find(|s| s.role == role)
+    }
 }
 impl Default for Material {
     fn default() -> Self {
         Material {
-            name: "material".into(), base_color: [0.8, 0.8, 0.8, 1.0], metallic: 0.0, roughness: 0.5, emissive: [0.0; 3],
-            alpha: "OPAQUE", double_sided: false, base_texture: None, normal_texture: None, metal_rough_texture: None,
-            emissive_texture: None, occlusion_texture: None,
+            name: "material".into(), base_color: [0.8, 0.8, 0.8, 1.0], metallic: 0.0, roughness: 0.5, clearcoat: None, emissive: [0.0; 3],
+            alpha: "OPAQUE", alpha_cutoff: 0.5, double_sided: false, base_texture: None, normal_texture: None, normal_scale: 1.0, metal_rough_texture: None,
+            emissive_texture: None, occlusion_texture: None, occlusion_strength: 1.0,
+            texture_settings: Default::default(),
         }
     }
 }
@@ -236,11 +268,14 @@ fn load_for(path: &Path, options: Options, usage: gltf::Use) -> Result<Model, St
     Ok(model)
 }
 
-/// `IN -> OUT.glb`, `.fbx`, `.stl` or `.3mf`. GLB and glTF inputs are repacked for GLB output, including changes of units and up axis.
+/// `IN -> OUT.glb`, `.fbx`, `.obj`, `.stl` or `.3mf`. GLB and glTF inputs are repacked for GLB output, including changes of units and up axis.
 pub fn convert(input: &Path, output: &Path, options: Options) -> Result<Model, String> {
     let to = extension(output);
     if !WRITES.contains(&to.as_str()) {
-        return Err(format!("output must end in .glb, .fbx, .stl or .3mf, not '{}'", output.display()));
+        return Err(format!("output must end in .glb, .fbx, .obj, .stl or .3mf, not '{}'", output.display()));
+    }
+    if to == "obj" {
+        return obj_out::convert(input, output, options);
     }
     if to == "glb" && matches!(extension(input).as_str(), "glb" | "gltf") {
         // The same document supplies the validated summary and original morph data.
@@ -281,61 +316,112 @@ impl Model {
                 }
             }
         }
-        let count = self.nodes.len();
         for n in &self.nodes {
             if n.mesh.is_some_and(|m| m >= self.meshes.len()) || n.skin.is_some_and(|s| s >= self.skins.len()) {
                 return Err(format!("node '{}' points at something missing", n.name));
             }
-            let (mut at, mut steps) = (n.parent, 0);
-            while let Some(p) = at {
-                steps += 1;
-                if p >= count || steps > count {
-                    return Err(format!("node '{}' has a broken parent chain", n.name));
+        }
+        self.visit_nodes(|_, _| {})
+    }
+
+    /// Visit each node once after its parent, including disconnected roots.
+    /// Walk only the unresolved prefix of each chain and unwind it iteratively.
+    fn visit_nodes(&self, mut visit: impl FnMut(usize, &Node)) -> Result<(), String> {
+        // Most exporters already write parents before children. A strictly
+        // decreasing parent index also proves every chain ends at a root.
+        if self.nodes.iter().enumerate().all(|(i, n)| n.parent.is_none_or(|p| p < i)) {
+            for (i, node) in self.nodes.iter().enumerate() {
+                visit(i, node);
+            }
+            return Ok(());
+        }
+        let mut state = vec![0u8; self.nodes.len()];
+        let mut path = Vec::new();
+        for start in 0..self.nodes.len() {
+            let mut at = Some(start);
+            while let Some(i) = at {
+                match state.get(i) {
+                    Some(2) => break, // already visited
+                    Some(0) => {
+                        state[i] = 1;
+                        path.push(i);
+                        at = self.nodes[i].parent;
+                    }
+                    // A node still on this path is a cycle.
+                    _ => return Err(format!("node '{}' has a broken parent chain", self.nodes[start].name)),
                 }
-                at = self.nodes[p].parent;
+            }
+            while let Some(i) = path.pop() {
+                visit(i, &self.nodes[i]);
+                state[i] = 2;
             }
         }
         Ok(())
     }
 
-    /// World matrix of every node.
-    pub fn world(&self) -> Vec<DMat4> {
-        (0..self.nodes.len())
-            .map(|i| {
-                let mut m = self.nodes[i].matrix();
-                let mut at = self.nodes[i].parent;
-                while let Some(p) = at {
-                    m = self.nodes[p].matrix() * m;
-                    at = self.nodes[p].parent;
-                }
-                m
-            })
-            .collect()
+    /// A mesh binding may be needed by an animation even outside this scene.
+    pub fn in_scene(&self, i: usize) -> bool {
+        i < self.nodes.len() && self.scene_nodes.get(i).copied().unwrap_or(true)
     }
 
-    /// Every placed mesh with the matrix its vertices need. Skinned meshes stand in bind pose.
-    pub(crate) fn placed(&self) -> Vec<(usize, DMat4)> {
-        if self.nodes.is_empty() {
-            return (0..self.meshes.len()).map(|m| (m, DMat4::IDENTITY)).collect();
+    /// World matrices in source node order. Loaded models have a checked hierarchy.
+    pub fn world(&self) -> Vec<DMat4> {
+        let mut nested = false;
+        let mut world: Vec<_> = self.nodes.iter().map(|node| {
+            nested |= node.parent.is_some();
+            node.matrix()
+        }).collect();
+        if nested {
+            self.visit_nodes(|i, node| {
+                if let Some(parent) = node.parent {
+                    world[i] = world[parent] * world[i];
+                }
+            }).expect("world matrices require valid parent chains");
         }
-        let world = self.world();
-        let rest = |skin: usize| {
-            // the bind pose of a skin is what its first joint does to its bind matrix
-            let s = &self.skins[skin];
-            match (s.joints.first(), s.inverse_bind.first()) {
-                (Some(&j), Some(ib)) if j < world.len() => world[j] * DMat4::from_cols_array(&ib.map(f64::from)),
-                _ => DMat4::IDENTITY,
-            }
-        };
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| n.mesh.map(|m| (m, n.skin.map_or(world[i], rest))))
-            .collect()
+        world
+    }
+
+    fn mesh_nodes(&self) -> impl Iterator<Item = (usize, &Node, usize)> {
+        self.nodes.iter().enumerate()
+            .filter(|(i, _)| self.in_scene(*i))
+            .filter_map(|(i, n)| n.mesh.map(|m| (i, n, m)))
+    }
+
+    /// The bounds pass consumes transforms immediately. Flat scenes need no
+    /// transform cache, and only callers that revisit placements collect them.
+    fn placements(&self) -> impl Iterator<Item = (usize, DMat4)> + '_ {
+        let bare = if self.nodes.is_empty() { self.meshes.len() } else { 0 };
+        let nested = self.nodes.iter().any(|n| n.parent.is_some() || n.skin.is_some());
+        let world = if nested { self.world() } else { Vec::new() };
+        let placed = self.mesh_nodes().map(move |(i, n, m)| {
+            let matrix = if let Some(skin) = n.skin {
+                // A skinned mesh stands where its first joint puts the bind matrix.
+                let s = &self.skins[skin];
+                match (s.joints.first(), s.inverse_bind.first()) {
+                    (Some(&j), Some(ib)) if j < world.len() => world[j] * DMat4::from_cols_array(&ib.map(f64::from)),
+                    _ => DMat4::IDENTITY,
+                }
+            } else if nested {
+                world[i]
+            } else {
+                n.matrix()
+            };
+            (m, matrix)
+        });
+        (0..bare).map(|m| (m, DMat4::IDENTITY)).chain(placed)
+    }
+
+    pub(crate) fn placed(&self) -> Vec<(usize, DMat4)> {
+        self.placements().collect()
     }
 
     pub fn triangles(&self) -> usize {
-        self.placed().iter().map(|(m, _)| self.meshes[*m].prims.iter().map(|p| p.indices.len() / 3).sum::<usize>()).sum()
+        let count = |mesh: &Mesh| mesh.prims.iter().map(|p| p.indices.len() / 3).sum::<usize>();
+        if self.nodes.is_empty() {
+            self.meshes.iter().map(count).sum()
+        } else {
+            self.mesh_nodes().map(|(_, _, m)| count(&self.meshes[m])).sum()
+        }
     }
 
     /// Lowest and highest corner in meters, or None when there is nothing.
@@ -343,17 +429,17 @@ impl Model {
         let empty = (DVec3::INFINITY, DVec3::NEG_INFINITY);
         let join = |a: (DVec3, DVec3), b: (DVec3, DVec3)| (a.0.min(b.0), a.1.max(b.1));
         let mut all = empty;
-        for (m, matrix) in self.placed() {
+        for (m, matrix) in self.placements() {
             for p in &self.meshes[m].prims {
-                let found = p
-                    .positions
-                    .par_iter()
-                    .with_min_len(1 << 14)
-                    .fold(|| empty, |a, v| {
-                        let v = matrix.transform_point3(DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64));
-                        join(a, (v, v))
-                    })
-                    .reduce(|| empty, join);
+                let add = |a, v: &[f32; 3]| {
+                    let v = matrix.transform_point3(DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64));
+                    join(a, (v, v))
+                };
+                let found = if p.positions.len() < 1 << 14 {
+                    p.positions.iter().fold(empty, add)
+                } else {
+                    p.positions.par_iter().with_min_len(1 << 14).fold(|| empty, add).reduce(|| empty, join)
+                };
                 all = join(all, found);
             }
         }
@@ -384,7 +470,9 @@ impl Model {
         let parts: Vec<Value> = self
             .nodes
             .iter()
-            .map(|n| {
+            .enumerate()
+            .filter(|(i, _)| self.in_scene(*i))
+            .map(|(_, n)| {
                 let tris = n.mesh.map_or(0, |m| self.meshes[m].prims.iter().map(|p| p.indices.len() / 3).sum::<usize>());
                 json!({"name": n.name, "parent": n.parent.map(|p| self.nodes[p].name.clone()), "triangles": tris, "skinned": n.skin.is_some()})
             })

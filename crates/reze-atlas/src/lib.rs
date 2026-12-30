@@ -125,11 +125,13 @@ impl Plan {
 }
 
 impl AtlasOptions {
-    /// `--textures`: 512, 1k and 2k cap the sheet size; 4k allows 4096 sheets, painted natively with four times
-    /// the detail per meter. A look with a smaller source picture still stops at its own detail.
+    /// Drafts cap the sheet size. Masters increase the sampling density
+    /// per meter, limited by the source picture's own detail.
     pub fn cap(&mut self, px: u32) {
         if px >= 4096 {
-            (self.size, self.density) = (4096, self.density * 4.0);
+            let edge = if px >= 8192 { 8192 } else { 4096 };
+            self.size = edge;
+            self.density *= f64::from(edge) / 1024.0;
         } else {
             self.size = self.size.min(px);
         }

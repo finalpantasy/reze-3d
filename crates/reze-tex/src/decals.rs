@@ -221,7 +221,7 @@ pub fn generate_decal_maps(
     colors: &[[f32; 3]],
     seed: u64,
 ) -> RawMaps {
-    let s = size.clamp(128, 4096) as usize;
+    let s = size.clamp(128, crate::MAX_TEXTURE_SIZE) as usize;
     match name {
         "decal_gauge" => render_gauge_dial(s, params, colors, seed),
         "decal_warning" => render_warning_placard(s, params, colors, seed),

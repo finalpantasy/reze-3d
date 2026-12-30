@@ -44,6 +44,7 @@ impl SceneStore {
             wal_pending:self.wal_pending.clone(),
             wal_captured_glbs:self.wal_captured_glbs.clone(),
             texture_cache:self.texture_cache.clone(),
+            texture_inputs: self.texture_inputs,
             ahead:self.ahead.clone(),
             param_graph:self.param_graph.clone(),
             kernel_host:SendKernelHost(None),

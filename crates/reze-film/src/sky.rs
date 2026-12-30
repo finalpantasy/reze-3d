@@ -654,7 +654,7 @@ impl Sky {
         self.sun = Some(Sun { dir, half: wide.clamp(0.00465, 0.03), light });
     }
 
-    /// Alias table that picks bright directions more often: (keep, other, chance per angle).
+    /// Choose a latitude, then a longitude within it, preserving the sample stratification.
     pub fn table(&self, floor: bool) -> (u32, u32, Vec<[u32; 3]>) {
         let (pw, ph) = (self.w.min(1024), self.h.min(512));
         let mut weight: Vec<f64> = (0..pw * ph).into_par_iter().map(|k| {
@@ -671,20 +671,63 @@ impl Sky {
             let k = if floor && y >= ph / 2 { 0.01 } else { 1.0 };
             *v = (*v + mean * 0.05 + 1e-9) * k * ((y as f64 + 0.5) / ph as f64 * std::f64::consts::PI).sin();
         }
-        let (sum, n) = (weight.iter().sum::<f64>(), weight.len());
-        let mut q: Vec<f64> = weight.iter().map(|w| w / sum * n as f64).collect();
-        let mut table: Vec<[u32; 3]> = q.iter().enumerate().map(|(i, q)| [1f32.to_bits(), i as u32, ((q / (2.0 * std::f64::consts::PI.powi(2))) as f32).to_bits()]).collect();
-        let (mut small, mut big): (Vec<usize>, Vec<usize>) = (0..n).partition(|i| q[*i] < 1.0);
-        while !small.is_empty() && !big.is_empty() {
-            let (s, b) = (small.pop().unwrap(), *big.last().unwrap());
-            table[s][0] = (q[s] as f32).to_bits();
-            table[s][1] = b as u32;
-            q[b] -= 1.0 - q[s];
-            if q[b] < 1.0 { big.pop(); small.push(b); }
+        let cells = pw * ph;
+        let mut table = vec![[0; 3]; cells + ph];
+        let (rows, marginal) = table.split_at_mut(cells);
+        let totals: Vec<f64> = weight.chunks_exact(pw).map(|row| row.iter().sum()).collect();
+        distribution(&totals, 0.0, marginal);
+        // Sample the cosine of the polar angle, so a cell has constant
+        // probability per steradian even in the first and last rows. The
+        // marginal stores each southern boundary in its otherwise unused slot.
+        let step = std::f64::consts::PI / ph as f64;
+        for (y, cell) in marginal.iter_mut().enumerate() {
+            cell[2] = (((y + 1) as f64 * step).cos() as f32).to_bits();
         }
+        let width = std::f64::consts::TAU / pw as f64;
+        rows.par_chunks_mut(pw).enumerate().for_each(|(y, out)| {
+            let start = if y == 0 { 0 } else { marginal[y - 1][0] };
+            let share = marginal[y][0] - start;
+            let area = width * ((y as f64 * step).cos() - ((y + 1) as f64 * step).cos());
+            let scale = share as f64 / (f64::from(TICKETS).powi(2) * area);
+            distribution(&weight[y * pw..(y + 1) * pw], scale, out);
+        });
         (pw as u32, ph as u32, table)
     }
 }
+
+// The sampler supplies exactly 24 random bits per dimension. Use that
+// same integer domain to assign each direction a positive interval.
+// An inverse lookup at coarse boundaries keeps searches local even when
+// most of a panorama's energy comes from a single bright window.
+const TICKETS: u32 = 1 << 24;
+
+fn distribution(weights: &[f64], per_ticket: f64, entries: &mut [[u32; 3]]) {
+    let n = weights.len();
+    let total = weights.iter().sum::<f64>();
+    let scale = f64::from(TICKETS - n as u32) / total;
+    let (mut sum, mut left) = (0.0, 0);
+    for (i, (out, &weight)) in entries.iter_mut().zip(weights).enumerate() {
+        sum += weight;
+        let right = if i + 1 == n { TICKETS } else { (sum * scale).round() as u32 + i as u32 + 1 };
+        *out = [right, 0, (((right - left) as f64 * per_ticket) as f32).to_bits()];
+        left = right;
+    }
+    // One search range per power-of-two bucket. Both inclusive bounds fit
+    // in 16 bits because each axis has at most 1024 cells.
+    let count = 1 << n.ilog2();
+    let stride = TICKETS / count;
+    let mut lo = 0;
+    for bucket in 0..count {
+        let end = (bucket + 1) * stride;
+        let mut hi = lo;
+        while entries[hi][0] < end { hi += 1; }
+        entries[bucket as usize][1] = lo as u32 | (hi as u32) << 16;
+        lo = hi + usize::from(entries[hi][0] == end);
+    }
+}
+
+#[cfg(test)]
+mod sampling;
 
 #[cfg(test)]
 mod tests {
@@ -736,6 +779,107 @@ mod tests {
     #[test]
     fn the_layers_need_no_logarithm() {
         for i in 1..400_000 { let t = i as f32 * 2e-4; assert_eq!(layers(t), (6.3 - (t * 0.5).log2()).clamp(2.0, 5.0) as i32, "{t}"); }
+    }
+
+    // Match the shader integer lookup, including the inclusive bucket limits.
+    fn pick(table: &[[u32; 3]], ticket: u32) -> usize {
+        let cell = ticket >> (24 - table.len().ilog2());
+        let bounds = table[cell as usize][1];
+        let (mut lo, mut hi) = ((bounds & 65535) as usize, (bounds >> 16) as usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if table[mid][0] <= ticket { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
+    #[test]
+    fn sky_intervals_cover_every_ticket_even_beside_one_bright_pixel() {
+        for n in [1usize, 2, 3, 7, 64, 101, 507, 512, 999, 1024] {
+            let mut weights = vec![1e-20; n];
+            weights[n / 3] = 65000.0;
+            let mut table = vec![[0; 3]; n];
+            distribution(&weights, 1.0, &mut table);
+            let mut left = 0;
+            for (i, &[end, _, width]) in table.iter().enumerate() {
+                assert!(end > left);
+                assert_eq!(f32::from_bits(width), (end - left) as f32);
+                assert_eq!(pick(&table, left), i);
+                assert_eq!(pick(&table, end - 1), i);
+                left = end;
+            }
+            assert_eq!(left, TICKETS);
+            let stride = TICKETS >> n.ilog2();
+            for ticket in (0..TICKETS).step_by(stride as usize) {
+                for t in [ticket, ticket + stride - 1] {
+                    assert_eq!(pick(&table, t), table.partition_point(|v| v[0] <= t));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sky_pdf_recovers_the_sampled_probability_on_odd_maps_and_with_a_floor() {
+        for (w, h) in [(1, 1), (31, 7), (2, 8), (128, 65)] {
+            let mut sky = Sky { w, h, px: vec![Vec3::ZERO; w*h], sun: None, up: Vec3::ZERO, notes: vec![] };
+            for bright in [false,true] {
+                if bright { sky.px[w*h/2] = Vec3::splat(65000.); }
+                for floor in [false,true] {
+                    let (_, _, table) = sky.table(floor);
+                    let (rows, latitudes) = table.split_at(w * h);
+                    let mut sum = 0.0;
+                    let mut bottom = 0;
+                    let mut north = 1.0f64;
+                    for (y, (row, lat)) in rows.chunks_exact(w).zip(latitudes).enumerate() {
+                        let south = ((y+1) as f64 * std::f64::consts::PI / h as f64).cos();
+                        assert_eq!(south as f32, f32::from_bits(lat[2]));
+                        let area = (north - south) * std::f64::consts::TAU / w as f64;
+                        north = south;
+                        let p_y = (lat[0] - bottom) as f64 / TICKETS as f64;
+                        let mut start = 0;
+                        for &[end, _, bits] in row {
+                            let p_x = (end - start) as f64 / TICKETS as f64;
+                            let mass = f32::from_bits(bits) as f64 * area;
+                            assert!(mass > 0. && (mass - p_x*p_y).abs() < mass * 1e-6);
+                            sum += mass;
+                            start = end;
+                        }
+                        bottom = lat[0];
+                    }
+                    assert!((sum - 1.).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn constant_sky_has_uniform_density_across_every_solid_angle() {
+        for (w, h) in [(1, 1), (15, 8), (63, 31), (1024, 512)] {
+            let sky = Sky { w, h, px: vec![Vec3::ONE; w * h], sun: None, up: Vec3::ONE, notes: vec![] };
+            let (_, _, table) = sky.table(false);
+            for cell in &table[..w * h] {
+                let relative = f32::from_bits(cell[2]) * (4.0 * PI);
+                // The least probable polar row still receives about 158 integer slots at 512 rows.
+                assert!((relative - 1.0).abs() < 0.01, "{w}×{h} density relative to uniform was {relative}");
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_sky_strata_reach_every_longitude_and_both_hemispheres() {
+        let sky = Sky { w:64, h:32, px:vec![Vec3::ONE; 64*32], sun: None, up:Vec3::ONE, notes:vec![] };
+        let (_, _, table) = sky.table(false);
+        let (rows, latitudes) = table.split_at(64*32);
+        // Each stratum has its own angular sector. A 1D alias lookup
+        // on a row-major image can send all of them to one longitude.
+        for band in 0..8 {
+            let y = pick(latitudes, (2*band+1)*TICKETS/16);
+            assert_eq!(y < 16, band < 4);
+            for sector in 0..32 {
+                let x = pick(&rows[y*64..(y+1)*64], (2*sector+1)*TICKETS/64);
+                assert_eq!(x/2, sector as usize);
+            }
+        }
     }
 
     #[test]

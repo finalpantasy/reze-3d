@@ -174,7 +174,7 @@ impl Server {
         Ok((out, self.undo_live(target)))
     }
 
-    fn undo(&mut self, steps: usize, picture: bool) -> Result<Answer, String> {
+    fn undo(&mut self, steps: usize, picture: bool, reply: crate::Reply) -> Result<Answer, String> {
         let (back, target) = self.undo_target(steps)?;
         let live = self.undo_live(target);
         if let (None, Some(path), Some(latest)) = (&self.history.live, live, &self.history.now) {
@@ -206,7 +206,7 @@ impl Server {
         let saved_live = std::mem::replace(&mut self.history.live, live);
         let saved_inputs = std::mem::take(&mut self.history.draft_inputs);
         let textures = self.textures.take();
-        match self.build(picture) {
+        match self.build_with_small(picture, None, reply) {
             Ok(mut a) => {
                 a.text = format!("went back {steps}\n{}", a.text);
                 Ok(a)
@@ -223,10 +223,15 @@ impl Server {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn edit(&mut self, args: &Value) -> Result<Answer, String> {
-        let picture = args["picture"].as_bool().unwrap_or(true);
+        self.edit_with(args, crate::Reply::Full)
+    }
+
+    pub(crate) fn edit_with(&mut self, args: &Value, reply: crate::Reply) -> Result<Answer, String> {
+        let picture = args["picture"].as_bool().unwrap_or(!reply.short());
         if let Some(n) = args["undo"].as_u64() {
-            return self.undo(n as usize, picture);
+            return self.undo(n as usize, picture, reply);
         }
         let list = changes(args)?;
         let old = self.source.clone().ok_or("nothing to edit yet; call make with a script")?;
@@ -247,7 +252,7 @@ impl Server {
         self.source = Some(new);
         let old_inputs = std::mem::take(&mut self.history.draft_inputs);
         let textures = self.textures.take();
-        self.build(picture).map_err(|e| {
+        self.build_with_small(picture, None, reply).map_err(|e| {
             let e = String::from(e);
             if was_good {
                 self.history.draft_inputs = old_inputs;

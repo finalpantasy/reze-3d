@@ -18,6 +18,50 @@ pub struct Shape {
 }
 
 impl Shape {
+    const EMPTY: Self = Self { lo: [f64::INFINITY; 3], hi: [f64::NEG_INFINITY; 3], triangles: 0, points: 0 };
+
+    fn point(&mut self, vertex: glam::DVec3) -> u64 {
+        let mut h = DefaultHasher::new();
+        for (i, x) in vertex.to_array().into_iter().enumerate() {
+            self.lo[i] = self.lo[i].min(x);
+            self.hi[i] = self.hi[i].max(x);
+            ((x * 1e4).round() as i64).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    fn add(&mut self, triangles: impl Iterator<Item = [glam::DVec3; 3]>) {
+        for triangle in triangles {
+            self.triangles += 1;
+            for vertex in triangle {
+                self.points = self.points.wrapping_add(self.point(vertex));
+            }
+        }
+    }
+
+    fn mesh(&mut self, mesh: &reze_types::MeshData, world: glam::DMat4, seen: &mut Vec<u64>) {
+        // On small shapes and triangle soups, buffering hashes costs more
+        // than revisiting a few points.
+        if mesh.indices.len() < 64 || mesh.positions.len() > 2 * mesh.indices.len() {
+            self.add(measure::placed(mesh, world));
+            return;
+        }
+        seen.clear();
+        seen.resize(mesh.positions.len(), 0);
+        self.triangles += mesh.indices.len();
+        for &i in mesh.indices.iter().flatten() {
+            let i = i as usize;
+            if seen[i] == 0 {
+                // A genuine zero hash is safe to recompute. Only indexed
+                // points affect the box, even if extra positions are present.
+                let v = glam::DVec3::from(mesh.positions[i].map(f64::from));
+                seen[i] = self.point(world.transform_point3(v));
+            }
+            // Every occurrence still contributes, in any triangle order.
+            self.points = self.points.wrapping_add(seen[i]);
+        }
+    }
+
     pub(crate) fn bounds(&self) -> ([f64; 3], [f64; 3], usize) {
         (self.lo, self.hi, self.triangles)
     }
@@ -26,29 +70,23 @@ impl Shape {
 pub type Shapes = BTreeMap<String, Shape>;
 
 pub fn shapes(store: &SceneStore) -> Shapes {
-    shapes_from_parts(&measure::parts(store))
+    let mut out = Shapes::new();
+    let mut seen = Vec::new();
+    // A loaded mesh may have many placements. Do not keep a world-space
+    // copy of every triangle just to calculate the change report.
+    for (name, mesh, world) in measure::world_meshes(store) {
+        out.entry(name.to_owned()).or_insert(Shape::EMPTY).mesh(mesh, world, &mut seen);
+    }
+    out
 }
 
-/// Summarizes parts already transformed to world space.
+/// Reuse the triangles already gathered for measured expectations.
 pub(crate) fn shapes_from_parts(parts: &[measure::Part]) -> Shapes {
-    parts
-        .iter()
-        .map(|p| {
-            let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
-            let mut points = 0u64;
-            for v in p.tris.iter().flatten() {
-                let mut h = DefaultHasher::new();
-                for (i, x) in v.to_array().into_iter().enumerate() {
-                    lo[i] = lo[i].min(x);
-                    hi[i] = hi[i].max(x);
-                    ((x * 1e4).round() as i64).hash(&mut h);
-                }
-                // a sum, so the order of the triangles does not count
-                points = points.wrapping_add(h.finish());
-            }
-            (p.name.clone(), Shape { lo, hi, triangles: p.tris.len(), points })
-        })
-        .collect()
+    parts.iter().map(|p| {
+        let mut shape = Shape::EMPTY;
+        shape.add(p.tris.iter().copied());
+        (p.name.clone(), shape)
+    }).collect()
 }
 
 /// The shapes as JSON, for a later run to compare with. Numbers are kept bit by bit, so equal stays equal.
@@ -68,7 +106,7 @@ pub fn kept(v: &Value) -> Option<Shapes> {
 
 /// `size y +20, moved z -5` in millimeters, or what else differs.
 fn one(a: &Shape, b: &Shape) -> String {
-    let mm = |v: f64| (v * 1e4).round() / 10.0;
+    use measure::mm;
     let mut said = Vec::new();
     for (what, size) in [("size", true), ("moved", false)] {
         let by: Vec<String> = (0..3)

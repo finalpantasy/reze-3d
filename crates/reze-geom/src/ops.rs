@@ -300,19 +300,50 @@ fn resolve_range(
     }
 }
 
-/// A warp can turn the UV frame inside a face even if the normal stays fixed.
-fn finish_deformation(base: &MeshData, out: &mut MeshData) {
+/// Carry each corner normal through the local deformation. Welding by
+/// position here would average hard edges and undo custom shading.
+fn deform(
+    base: &MeshData,
+    out: &mut MeshData,
+    map: impl Fn(usize, DVec3, DVec3) -> (DVec3, DVec3),
+) {
+    let complete = out.normals.len() == out.positions.len();
+    let mut repair = !complete;
+    let vec = |[x, y, z]: [f32; 3]| DVec3::new(x as f64, y as f64, z as f64);
+    for (i, p) in out.positions.iter_mut().enumerate() {
+        let n = if complete { vec(out.normals[i]) } else { DVec3::ZERO };
+        let (moved, normal) = map(i, vec(*p), n);
+        *p = pos3(moved);
+        if complete {
+            let normal = normal.normalize_or_zero();
+            repair |= normal == DVec3::ZERO;
+            out.normals[i] = pos3(normal);
+        }
+    }
     let n = base.positions.len();
     let same_corners = || {
         out.positions.len() == n && base.indices == out.indices && base.uvs == out.uvs
     };
     if base.normals.len() == n && base.positions == out.positions && same_corners() {
-        // Smoothing an unchanged mesh would round off existing hard edges.
+        out.normals.clone_from(&base.normals);
         return;
     }
     let transport = base.tangents.len() == n && base.normals.len() == n && same_corners();
     out.tangents = Vec::new();
-    recompute_smooth_normals(out);
+    if repair {
+        // Missing or singular normals get a geometric fallback. Other
+        // corners of the same model retain their own shading.
+        let carried = std::mem::take(&mut out.normals);
+        recompute_smooth_normals(out);
+        if complete {
+            for (normal, old) in out.normals.iter_mut().zip(carried) {
+                if old != [0.; 3] {
+                    *normal = old;
+                }
+            }
+        }
+    }
+    // Even a deformation within a flat face can turn its UV axes.
     if base.tangents.is_empty() {
         return;
     }
@@ -350,6 +381,61 @@ fn finish_deformation(base: &MeshData, out: &mut MeshData) {
     }
 }
 
+// At an explicit range endpoint the slope depends on which side of
+// the clamp this corner belongs to. A separate rigid part can touch
+// the range without entering it.
+fn clamp_corners(m: &MeshData, axis: Axis, min: f64, max: f64, custom: bool) -> Vec<bool> {
+    let touches = |&p: &[f32; 3]| {
+        let c = axis_coord(p, axis);
+        c == min || c == max
+    };
+    if !custom || !m.positions.iter().any(touches) {
+        return Vec::new();
+    }
+    let mut changing = vec![false; m.positions.len()];
+    for tri in &m.indices {
+        if tri.iter().any(|&i| i as usize >= m.positions.len()) {
+            continue;
+        }
+        let at = tri.map(|i| axis_coord(m.positions[i as usize], axis));
+        if at.iter().any(|&c| c > min) && at.iter().any(|&c| c < max) {
+            for &i in tri {
+                changing[i as usize] = true;
+            }
+        }
+    }
+    changing
+}
+
+// A twist rotates the surface and shears it along the rotation axis.
+// Subtract that shear from the normal before applying the rotation.
+fn spin(p: DVec3, mut n: DVec3, axis: Axis, angle: f64, rate: f64) -> (DVec3, DVec3) {
+    let (s, c) = angle.sin_cos();
+    let rotate = |DVec3 { x, y, z }| match axis {
+        Axis::X => DVec3::new(x, y * c - z * s, y * s + z * c),
+        Axis::Y => DVec3::new(x * c + z * s, y, -x * s + z * c),
+        Axis::Z => DVec3::new(x * c - y * s, x * s + y * c, z),
+    };
+    let k = axis as usize;
+    n[k] -= rate * p.cross(n)[k];
+    (rotate(p), rotate(n))
+}
+
+mod twist;
+
+/// The script prelude measures rotation from y=0, in radians per meter.
+/// Only add samples here. The formula still determines the final positions.
+pub(crate) fn sample_script_twist(m: &mut MeshData, rate: f64) -> RezeResult<()> {
+    let (lo, hi) = axis_bounds(m, Axis::Y);
+    let angle = rate * (hi - lo);
+    // Heights are stored as f32. Leave ordinary two-turn scripts on their
+    // original sampling path even when a length like 0.2 m rounds up.
+    if lo < hi && angle.abs() > 2.0 * std::f64::consts::TAU * (1.0 + f64::from(f32::EPSILON)) {
+        twist::sample(m, Axis::Y, lo, hi, angle, false)?;
+    }
+    Ok(())
+}
+
 pub fn twist_mesh(
     base: &MeshData,
     axis: Axis,
@@ -359,26 +445,35 @@ pub fn twist_mesh(
     let (mn, mx) = resolve_range(base, axis, range)?;
     let span = (mx - mn).max(1e-9);
     let mut out = base.clone();
-    let turned = |[x, y, z]: [f64; 3]| {
-        let c = match axis {
-            Axis::X => x,
-            Axis::Y => y,
-            Axis::Z => z,
-        };
-        let t = ((c - mn) / span).clamp(0.0, 1.0);
-        let th = t * total_angle_rad;
-        let (s, cs) = th.sin_cos();
-        match axis {
-            Axis::X => (x, y * cs - z * s, y * s + z * cs),
-            Axis::Y => (x * cs + z * s, y, -x * s + z * cs),
-            Axis::Z => (x * cs - y * s, x * s + y * cs, z),
+    twist::sample(&mut out, axis, mn, mx, total_angle_rad, range.is_some())?;
+    let k = axis as usize;
+    let angle = |c: f64| ((c - mn) / span).clamp(0.0, 1.0) * total_angle_rad;
+    if range.is_some() {
+        let (lo, hi) = axis_bounds(base, axis);
+        if (hi <= mn || lo >= mx || hi == lo) && base.normals.len() == base.positions.len() {
+            // All points turn alike. Rotate the complete authored frame,
+            // even when the UVs do not define a usable tangent direction.
+            let radians = angle(lo);
+            if radians != 0.0 {
+                let direction = [DVec3::X, DVec3::Y, DVec3::Z][k];
+                let rotation = DQuat::from_axis_angle(direction, radians);
+                crate::bulk::Xf::new(DVec3::ZERO, rotation, DVec3::ONE).apply(&mut out);
+            }
+            return Ok(out);
         }
-    };
-    crate::bend_split::split_geometry(&mut out, |p| turned(p).into(), 0.0, None)?;
-    for p in &mut out.positions {
-        *p = pos3(turned(p.map(f64::from)).into());
     }
-    finish_deformation(base, &mut out);
+    crate::bend_split::split_geometry(
+        &mut out,
+        |p| spin(DVec3::from_array(p), DVec3::ZERO, axis, angle(p[k]), 0.0).0.to_array(),
+        0.0,
+        None,
+    )?;
+    let changing = clamp_corners(&out, axis, mn, mx, range.is_some());
+    deform(base, &mut out, |i, p, n| {
+        let active = (mn..=mx).contains(&p[k]) && changing.get(i).copied().unwrap_or(true);
+        let rate = if active { total_angle_rad / span } else { 0.0 };
+        spin(p, n, axis, angle(p[k]), rate)
+    });
     Ok(out)
 }
 
@@ -394,19 +489,20 @@ pub fn taper_mesh(
     let (mn, mx) = resolve_range(base, axis, range)?;
     let span = (mx - mn).max(1e-9);
     let mut out = base.clone();
-    for p in &mut out.positions {
-        let c = axis_coord(*p, axis);
-        let t = ((c - mn) / span).clamp(0.0, 1.0);
-        let s = (1.0 + factor * t).max(0.01);
-        let (x, y, z) = (p[0] as f64, p[1] as f64, p[2] as f64);
-        let v = match axis {
-            Axis::X => DVec3::new(x, y * s, z * s),
-            Axis::Y => DVec3::new(x * s, y, z * s),
-            Axis::Z => DVec3::new(x * s, y * s, z),
-        };
-        *p = pos3(v);
-    }
-    finish_deformation(base, &mut out);
+    let k = axis as usize;
+    let changing = clamp_corners(&out, axis, mn, mx, range.is_some());
+    deform(base, &mut out, |i, p, mut n| {
+        let t = ((p[k] - mn) / span).clamp(0.0, 1.0);
+        let scale = (1.0 + factor * t).max(0.01);
+        let active = (mn..=mx).contains(&p[k]) && changing.get(i).copied().unwrap_or(true);
+        let slope = if scale > 0.01 && active { factor / span } else { 0.0 };
+        let mut radial = p;
+        radial[k] = 0.;
+        let mut moved = p * scale;
+        moved[k] = p[k];
+        n[k] = scale * n[k] - slope * radial.dot(n);
+        (moved, n)
+    });
     Ok(out)
 }
 
@@ -426,23 +522,33 @@ pub fn bend_mesh(
         return Ok(base.clone());
     }
     let (mn, mx) = axis_bounds(base, axis);
-    let len = (mx - mn).max(1e-9);
+    let len = mx - mn;
+    if len <= 0. {
+        return Ok(base.clone());
+    }
     let r_curve = len / angle_rad;
 
     let mut out = base.clone();
-    for p in &mut out.positions {
-        let mut coords = [p[0] as f64, p[1] as f64, p[2] as f64];
-        let ai = axis as usize;
-        let bi = bend_axis as usize;
-        let s = coords[ai] - mn;
-        let theta = s / r_curve;
-        let d_off = coords[bi];
-        let eff_r = r_curve - d_off;
-        coords[ai] = mn + eff_r * theta.sin();
-        coords[bi] = r_curve - eff_r * theta.cos();
-        *p = pos3(DVec3::from_array(coords));
+    let (a, b) = (axis as usize, bend_axis as usize);
+    // Open editing patches keep their original corner correspondence.
+    let ring = base.closed && crate::arc_split::split(&mut out, a, b, mn, mx, angle_rad)?;
+    deform(base, &mut out, |_, mut p, n| {
+        let theta = if ring && p[a] == mx { 0. } else { (p[a] - mn) / r_curve };
+        let (s, c) = theta.sin_cos();
+        let radius = r_curve - p[b];
+        p[a] = mn + radius * s;
+        // Avoid subtracting nearly equal radii at a shallow bend.
+        p[b] += radius * if c > 0.5 { s * s / (1. + c) } else { 1. - c };
+        // Scale across the bend varies with the distance to the center.
+        let mut turned = n * (radius / r_curve);
+        let nb = turned[b];
+        turned[a] = n[a] * c - nb * s;
+        turned[b] = n[a] * s + nb * c;
+        (p, turned)
+    });
+    if base.closed {
+        crate::arc_split::check_volume(base, &out, b, 1. / r_curve)?;
     }
-    finish_deformation(base, &mut out);
     Ok(out)
 }
 
@@ -455,29 +561,55 @@ pub fn warp_mesh(
     if !amplitude.is_finite() || !frequency.is_finite() {
         return Err(RezeError::invalid("warp parameters must be finite"));
     }
-    let mut out = base.clone();
-    for p in &mut out.positions {
-        let x = p[0] as f64;
-        let y = p[1] as f64;
-        let z = p[2] as f64;
-        let v = match mode {
-            WarpMode::Wave => {
-                let dy = amplitude * (x * frequency).sin() * (z * frequency).cos();
-                DVec3::new(x, y + dy, z)
-            }
-            WarpMode::Bulge => {
-                let r2 = x * x + y * y + z * z;
-                let s = 1.0 + amplitude * (-frequency * r2).exp();
-                DVec3::new(x * s, y * s, z * s)
-            }
-            WarpMode::TwistWave => {
-                let ang = amplitude * (y * frequency).sin();
-                let (s, c) = ang.sin_cos();
-                DVec3::new(x * c + z * s, y, -x * s + z * c)
-            }
-        };
-        *p = pos3(v);
+    if mode == WarpMode::Wave && (amplitude == 0. || frequency == 0.) {
+        return Ok(base.clone());
     }
-    finish_deformation(base, &mut out);
+    let apply = |_: usize, mut p: DVec3, mut n: DVec3| match mode {
+        WarpMode::Wave => {
+            let (sx, cx) = (p.x * frequency).sin_cos();
+            let (sz, cz) = (p.z * frequency).sin_cos();
+            p.y += amplitude * sx * cz;
+            n.x -= n.y * amplitude * frequency * cx * cz;
+            n.z += n.y * amplitude * frequency * sx * sz;
+            (p, n)
+        }
+        WarpMode::Bulge => {
+            let r2 = p.length_squared();
+            let offset = amplitude * (-frequency * r2).exp();
+            let scale = 1.0 + offset;
+            // Cofactor of the radial scale's derivative, including any fold.
+            let slope = -2.0 * frequency * offset;
+            let normal = (n * (scale + slope * r2) - p * (slope * p.dot(n))) * scale;
+            (p * scale, normal)
+        }
+        WarpMode::TwistWave => {
+            let (s, c) = (p.y * frequency).sin_cos();
+            spin(p, n, Axis::Y, amplitude * s, amplitude * frequency * c)
+        }
+    };
+    let mut out = base.clone();
+    if mode == WarpMode::Wave && base.closed && !base.indices.is_empty() {
+        let sample = |mesh: &mut MeshData, retry: bool| -> RezeResult<()> {
+            crate::arc_split::wave(mesh, amplitude, frequency, retry, |p| {
+                apply(0, DVec3::from_array(p), DVec3::ZERO).0.to_array()
+            })?;
+            deform(base, mesh, apply);
+            Ok(())
+        };
+        sample(&mut out, false)?;
+        // A vertical shear preserves volume. On thin sheets the two
+        // sides can use different diagonals, so verify both together.
+        if crate::arc_split::check_volume(base, &out, 1, 0.).is_err() {
+            drop(out);
+            out = base.clone();
+            sample(&mut out, true)?;
+            crate::arc_split::check_volume(base, &out, 1, 0.)?;
+        }
+        if out.positions.len() != base.positions.len() {
+            crate::arc_split::orient_samples(base, &mut out)?;
+        }
+    } else {
+        deform(base, &mut out, apply);
+    }
     Ok(out)
 }

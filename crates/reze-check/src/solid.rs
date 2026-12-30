@@ -25,6 +25,8 @@ pub struct Solid {
     pub tris: Vec<[DVec3; 3]>,
     pub corner: Vec<[u32; 3]>,
     pub part: Vec<u32>,
+    /// Diagnostic fallback for a fixed group, before the BVH reorders its triangles.
+    pub source_first_part: Option<u32>,
     pub piece: Vec<u32>,
     pub points: Vec<DVec3>,
     pub nodes: Vec<Node>,
@@ -125,16 +127,24 @@ fn weld_by<K: Ord + Send>(
 }
 
 impl Solid {
-    pub fn new(soup: &Soup) -> Solid {
+    /// Pass an owned soup when later checks do not need its source order.
+    pub fn new(source: impl std::borrow::Borrow<Soup>) -> Solid {
+        let soup = source.borrow();
         let n = soup.tris.len();
         if n == 0 {
             return Solid::default();
         }
-        let (order, mut nodes) = grow_tree(&soup.tris);
+        let (order, nodes) = grow_tree(&soup.tris);
         let tris: Vec<[DVec3; 3]> = order.iter().map(|&i| soup.tris[i as usize]).collect();
         let part = order.iter().map(|&i| soup.part[i as usize]).collect();
+        let source_first_part = soup.part.first().copied();
         drop(order);
+        drop(source);
+        Self::finish(tris, part, nodes, source_first_part)
+    }
 
+    fn finish(tris: Vec<[DVec3; 3]>, part: Vec<u32>, mut nodes: Vec<Node>, source_first_part: Option<u32>) -> Solid {
+        let n = tris.len();
         let (points, corner) = welded(&tris, &nodes[0]);
 
         // edges: who is connected, and which pieces have an open rim.
@@ -271,7 +281,7 @@ impl Solid {
                 if a == b { a } else { MIXED }
             };
         }
-        Solid { tris, corner, part, piece, points, nodes, closed, any_closed, all_closed, first, piece_bounds, all_watertight, near_from: from, near }
+        Solid { tris, corner, part, source_first_part, piece, points, nodes, closed, any_closed, all_closed, first, piece_bounds, all_watertight, near_from: from, near }
     }
 
     pub fn is_empty(&self) -> bool {

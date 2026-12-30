@@ -5,7 +5,7 @@ use std::path::Path;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use rayon::prelude::*;
-use reze_view::gltf::{arr, float, floats};
+use reze_view::gltf::{arr, float, floats, Doc};
 use reze_view::model::{Bounds, Kind, Limits, Look, MipFilter, Model, Pose, SampleFilter, SamplerKey, WrapMode, SKIN, TANGENT, UV0, UV1};
 use reze_view::texture::{Form, Texture};
 use serde_json::Value;
@@ -86,6 +86,7 @@ pub struct Stage {
     pub lamp_count: u32,
     pub sheen: bool,
     pub flat: bool,
+    pub opaque: bool,
     pub triangles: u64,
     /// Bytes on the card.
     pub bytes: u64,
@@ -100,7 +101,7 @@ impl Stage {
 struct Held { pos: wgpu::Buffer, idx: wgpu::Buffer, words: wgpu::Buffer, parts: wgpu::Buffer, mats: wgpu::Buffer, mores: wgpu::Buffer, blas: Vec<Option<wgpu::Blas>>, /** the part of each placed shape */ part_of: Vec<u32>, own: Option<Own> }
 
 /// What a card without ray tracing cores follows rays by.
-struct Own { trees: Trees, knots: wgpu::Texture, leaves: wgpu::Texture, /** where each part lies in the lists of places and corners, and whether it is solid */ bodies: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, bool)> }
+struct Own { opaque: bool, trees: Trees, knots: wgpu::Texture, leaves: wgpu::Texture, /** where each part lies in the lists of places and corners, and whether it is solid */ bodies: Vec<(std::ops::Range<usize>, std::ops::Range<usize>, bool)> }
 
 impl Own {
     fn bytes(&self) -> u64 { [&self.knots, &self.leaves].iter().map(|t| t.width() as u64 * t.height() as u64 * 16).sum() }
@@ -111,15 +112,6 @@ enum Ways { Cores(wgpu::Tlas), Own([wgpu::TextureView; 2], wgpu::Buffer) }
 
 fn shapes_of<'a>(bodies: &[(std::ops::Range<usize>, std::ops::Range<usize>, bool)], pos: &'a [Vec3], idx: &'a [u32]) -> Vec<tree::Shape<'a>> {
     bodies.iter().map(|(p, i, solid)| tree::Shape { pos: bytemuck::cast_slice(&pos[p.clone()]), idx: &idx[i.clone()], solid: *solid }).collect()
-}
-
-/// The JSON of a .glb or .gltf, for what reze-view's model does not keep.
-fn json(file: &[u8]) -> Value {
-    let text = if file.starts_with(b"glTF") && file.len() > 20 {
-        let n = u32::from_le_bytes([file[12], file[13], file[14], file[15]]) as usize;
-        file.get(20..20 + n).unwrap_or(&[])
-    } else { file };
-    serde_json::from_slice(text).unwrap_or(Value::Null)
 }
 
 /// Light definitions stay local to their nodes. Only the posed list is sent to the card.
@@ -246,9 +238,19 @@ fn unlike(look: &Look, name: &str, out: &mut Vec<String>) {
 }
 
 impl Scene {
-    pub fn read(file: Vec<u8>, dir: &Path, limits: Limits, glass: Glass) -> Res<Scene> {
-        let j = json(&file);
-        let mut model = Model::load(file, dir, limits)?;
+    /// Ray traversal can skip per-hit opacity tests only for solid materials.
+    fn opaque_material(&self, id: u32) -> bool {
+        let i = id as usize;
+        self.model.looks[i].kind == Kind::Solid && self.mores[i].kind == 0
+    }
+
+    #[cfg(test)]
+    fn read(file: Vec<u8>, dir: &Path, limits: Limits, glass: Glass) -> Res<Scene> {
+        Self::from_doc(Doc::parse(file, dir)?, dir, limits, glass)
+    }
+
+    pub fn from_doc(doc: Doc, dir: &Path, limits: Limits, glass: Glass) -> Res<Scene> {
+        let (mut model, j) = Model::from_doc(doc, dir, limits)?;
         let mut notes: Vec<String> = model.notes.iter().filter(|n| !["KHR_lights_punctual", "KHR_materials_sheen", "KHR_materials_volume"].iter().any(|e| n.contains(e))).cloned().collect();
         let mut lost = Vec::new();
         let mut filters = Vec::new();
@@ -434,7 +436,7 @@ impl Scene {
         let mut used = vec![false; parts.len()];
         held.part_of.iter().for_each(|p| used[*p as usize] = true);
         let todo: Vec<usize> = (0..parts.len()).filter(|p| used[*p]).collect();
-        let solid = |p: usize| self.model.looks[parts[p].material as usize].kind == Kind::Solid && self.mores[parts[p].material as usize].kind == 0;
+        let solid = |p: usize| self.opaque_material(parts[p].material);
         if card.rays != Rays::Cores {
             let bodies: Vec<_> = (0..parts.len()).map(|p| {
                 let (x, pos, idx) = (&self.shapes[shape_of[p]], parts[p].pos as usize, parts[p].index as usize);
@@ -446,7 +448,9 @@ impl Scene {
             self.flat = match card.rays { Rays::Flat => true, Rays::Tree => false, _ => self.still && placed <= held_once.max(3_000_000) * 2 };
             // It is made where the shapes are placed.
             let trees = if self.flat { Trees::default() } else { Trees::of_shapes(&shapes_of(&bodies, &self.pos, &self.idx), self.pose.placed.len(), self.bends)? };
-            let own = Own { knots: card.list(bytemuck::cast_slice(&trees.knots))?, leaves: card.list(bytemuck::cast_slice(&trees.leaves))?, trees: trees.roots_only(), bodies };
+            // Use the very same solid flags as traversal, including alpha masks and glass.
+            let opaque = bodies.iter().all(|(_, indices, solid)| indices.is_empty() || *solid);
+            let own = Own { opaque, knots: card.list(bytemuck::cast_slice(&trees.knots))?, leaves: card.list(bytemuck::cast_slice(&trees.leaves))?, trees: trees.roots_only(), bodies };
             self.bytes = held.pos.size() + held.idx.size() + held.words.size() + own.bytes();
             return Ok(Held { own: Some(own), ..held });
         }
@@ -530,7 +534,8 @@ impl Scene {
         let group = card.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &card.model, entries: &entries });
         drop(entries);
         card.check()?;
-        Ok(Stage { group, glow_count: glows.len() as u32, glow_total: total, lamp_count: self.lamps.placed.len() as u32, sheen: self.sheen, flat: self.flat, triangles: self.triangles, bytes: self.bytes + self.picture_bytes, notes: self.notes.clone() })
+        let opaque = held.own.as_ref().is_some_and(|own| own.opaque);
+        Ok(Stage { group, opaque, glow_count: glows.len() as u32, glow_total: total, lamp_count: self.lamps.placed.len() as u32, sheen: self.sheen, flat: self.flat, triangles: self.triangles, bytes: self.bytes + self.picture_bytes, notes: self.notes.clone() })
     }
 
     /// Triangles that give light, in the world, with their share of it all.
@@ -579,6 +584,10 @@ mod tests {
 
     /// A stationary white panel. A point and a spot share a moving, meshless parent.
     fn lamp_rig() -> Vec<u8> {
+        lit_panel(serde_json::json!({"doubleSided":true,"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1}}))
+    }
+
+    fn lit_panel(material: Value) -> Vec<u8> {
         let data: [f32; 46] = [
             -2., -1., 0., 2., -1., 0., 2., 1., 0., -2., -1., 0., 2., 1., 0., -2., 1., 0.,
             0., 1.,
@@ -619,7 +628,7 @@ mod tests {
                 {"bufferView":5,"componentType":5126,"count":3,"type":"VEC3"}
             ],
             "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
-            "materials":[{"doubleSided":true,"pbrMetallicRoughness":{"metallicFactor":0,"roughnessFactor":1}}],
+            "materials":[material],
             "animations":[
                 {"name":"move","channels":[{"sampler":0,"target":{"node":1,"path":"translation"}},{"sampler":1,"target":{"node":3,"path":"rotation"}}],
                  "samplers":[{"input":1,"output":2},{"input":1,"output":3}]},
@@ -634,6 +643,22 @@ mod tests {
         for w in [bin.len() as u32, 0x004e_4942] { out.extend(w.to_le_bytes()); }
         out.extend(bin);
         out
+    }
+
+    #[test]
+    fn alpha_tests_blending_and_glass_keep_the_general_ray_program() {
+        use serde_json::json;
+        for (material, opaque) in [
+            (json!({}), true),
+            (json!({"emissiveFactor":[1,1,1]}), true),
+            (json!({"alphaMode":"MASK","alphaCutoff":0.5}), false),
+            (json!({"alphaMode":"BLEND"}), false),
+            (json!({"extensions":{"KHR_materials_transmission":{"transmissionFactor":0.75}}}), false),
+        ] {
+            let limits = Limits { texture_pixels: 1024, texture_bytes: 64 << 20, model_bytes: u64::MAX };
+            let scene = Scene::read(lit_panel(material), Path::new(""), limits, Glass::File).unwrap();
+            assert_eq!(scene.opaque_material(scene.model.prims[0].shape.material), opaque);
+        }
     }
 
     #[test]

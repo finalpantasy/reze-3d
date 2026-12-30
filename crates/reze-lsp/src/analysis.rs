@@ -102,9 +102,9 @@ pub const MATERIALS: &[&str] = &[
     "metal", "brushed_metal", "tread", "molded_rubber", "weathered_paint", "diamond_plate",
     "woven_fabric", "anodized_titanium", "perforated_heat_shield", "interior_upholstery",
     "cast_bronze_patina", "machined_rim", "bark", "leaf", "grass", "soil", "sand",
-    "gravel", "asphalt", "marble", "granite", "leather", "knit", "cloth", "carbon",
-    "scales", "skin", "fur", "feathers", "cork", "foam_grip", "galvanized", "cast_iron",
-    "rust", "chipped_paint", "glazed_tile", "corrugated", "water", "brushed_steel",
+    "gravel", "asphalt", "marble", "granite", "leather", "knit", "cloth", "denim", "canvas", "carbon",
+    "scales", "skin", "fur", "feathers", "cork", "foam_grip", "galvanized", "aged_brass", "cast_iron",
+    "rust", "cracked_paint", "chipped_paint", "glazed_tile", "corrugated", "water", "brushed_steel",
     "clear_glass", "loose_gravel", "powder_coat", "enamel_paint", "image",
 ];
 
@@ -119,7 +119,7 @@ pub const PRIMITIVES: &[&str] = &[
 ];
 
 pub const MATERIAL_FNS: &[&str] = &[
-    "paint", "lacquer", "glow", "glass", "dark_glass", "neon", "texture", "scan",
+    "paint", "lacquer", "glow", "glass", "dark_glass", "neon", "texture", "texture_uv", "scan",
     "grain", "weathered", "wear", "worn", "dirt", "grime", "rust", "wet", "dust", "shade", "coat", "res",
     "seamless", "text", "decal", "bake_from", "dye", "tint", "tint_region", "tint_height",
     "tint_hollow", "powder_coat", "enamel_paint", "paint_sel", "lacquer_sel", "glow_sel",
@@ -951,7 +951,7 @@ fn completion_context(text: &str, offset: usize) -> (CompletionContext, &str) {
     if quote_count % 2 == 1 {
         let last_quote = before.rfind('"').unwrap_or(0);
         let head = before[..last_quote].trim_end();
-        if head.ends_with("texture(") || head.ends_with("scan(") || head.ends_with("grain(") {
+        if head.ends_with("texture(") || head.ends_with("texture_uv(") || head.ends_with("scan(") || head.ends_with("grain(") {
             return (CompletionContext::MaterialString, &before[last_quote + 1..]);
         }
         return (CompletionContext::String, "");

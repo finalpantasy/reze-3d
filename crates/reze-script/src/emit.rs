@@ -37,16 +37,71 @@ fn scanned(recipe: &Value) -> bool {
     recipe["name"] == "scan" || recipe.get("base").is_some_and(scanned)
 }
 
+// json! serializes expressions by reference, including a Value that is
+// already complete. A raw mesh can have millions of nested array entries.
+// Move an owned subtree straight into its parent instead.
+fn with(mut parent: Value, key: &str, child: Value) -> Value {
+    parent[key] = child;
+    parent
+}
+
+fn unwrapped(recipe: Value, size: u64) -> Value {
+    with(json!({"op": "unwrap_uv", "tex_size": size, "padding_px": 4}), "inner", recipe)
+}
+
 fn merged(mut ops: Vec<Value>, pivot: &[f64; 3]) -> Value {
     let mut recipe = if ops.len() == 1 {
         ops.remove(0)
     } else {
-        json!({"op": "merge", "ops": ops})
+        with(json!({"op": "merge"}), "ops", Value::Array(ops))
     };
     if pivot.iter().any(|x| *x != 0.0) {
-        recipe = json!({"op": "transform", "translation": pivot.map(|x| neat(-x)), "inner": recipe});
+        recipe = with(json!({"op": "transform", "translation": pivot.map(|x| neat(-x))}), "inner", recipe);
     }
     recipe
+}
+
+/// Keep fine faces near the origin of a plain mesh. At 8 m neighboring
+/// f32 positions are already about a micron apart. Carry whole metres
+/// on the node so fractional offsets remain in the local positions.
+fn localize(ops: &mut [Value], pivot: &[f64; 3]) -> Option<[f64; 3]> {
+    let xyz = |op: &Value| {
+        if op["op"] != "transform" { return None; }
+        let t = &op["translation"];
+        Some([t[0].as_f64()?, t[1].as_f64()?, t[2].as_f64()?])
+    };
+    let first = xyz(ops.first()?)?;
+    let mut nearest = first;
+    if nearest.iter().all(|v| v.abs() < 8.0) { return None; }
+    // A merged group shares one node. Never pull a nearer member away
+    // from the origin on an axis to help a more distant one.
+    for op in &ops[1..] {
+        let t = xyz(op)?;
+        for i in 0..3 {
+            if t[i].signum() != nearest[i].signum() {
+                nearest[i] = 0.0;
+            } else if t[i].abs() < nearest[i].abs() {
+                nearest[i] = t[i];
+            }
+        }
+    }
+    if nearest.iter().all(|v| v.abs() < 8.0) { return None; }
+    // Preserve the part's own frame on the other axes. When the pivot
+    // already sits at the placement it is the exact local origin.
+    let origin = [0, 1, 2].map(|i| {
+        let p = neat(pivot[i]);
+        if nearest[i].abs() < 8.0 || nearest[i] == p { p } else { nearest[i].round() }
+    });
+    for op in ops {
+        let t = xyz(op)?;
+        let offset = [0, 1, 2].map(|i| neat(t[i] - origin[i]));
+        if offset == [0.0; 3] && op.get("rotation").is_none() && op.get("scale").is_none() {
+            *op = op["inner"].take();
+        } else {
+            op["translation"] = json!(offset);
+        }
+    }
+    Some(origin)
 }
 
 fn joined(pieces: &[&Piece], pivot: &[f64; 3]) -> Value {
@@ -82,6 +137,25 @@ fn one_set(scene: &Scene, used: &[bool], by_hand: &str) -> HashMap<usize, (usize
 // Every pose is relative to the first piece. Use the same precision as
 // exported transforms so a small authored offset is not lost when sharing.
 type ShapeKey = (String, bool, Vec<([u64; 12], Geometry)>);
+
+#[derive(Clone)]
+struct Written {
+    id: String,
+    pivot: [f64; 3],
+    base: Mat,
+}
+
+impl Written {
+    fn node(&self, id: &str, parent: &str, pivot: &[f64; 3], place: &Mat) -> Option<Value> {
+        let (turn, t) = rigid(&self.base, place)?;
+        let at = [0, 1, 2].map(|i| neat((0..3).map(|k| t[4 * i + k] * self.pivot[k]).sum::<f64>() + t[4 * i + 3] - pivot[i]));
+        let mut node = json!({"op": "create_node", "id": id, "parent": parent, "mesh_id": self.id, "translation": at});
+        if turn.iter().any(|a| neat(*a) != 0.0) {
+            node["rotation"] = turn.map(|a| format!("{} deg", neat(a))).to_vec().into();
+        }
+        Some(node)
+    }
+}
 
 fn shape_key(material: &str, open: bool, pieces: &[&Piece]) -> Option<ShapeKey> {
     let base = pieces.first()?.place();
@@ -139,6 +213,7 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
             None => plain = true,
         }
     }
+    // A command written by hand may name the materials, meshes or nodes of a part.
     let by_hand: String =
         scene.out.iter().filter_map(|o| if let Out::Raw(v, _) = o { Some(v.to_string()) } else { None }).collect();
     let swap = if share == Share::Off { HashMap::new() } else { one_set(scene, &used, &by_hand) };
@@ -175,10 +250,22 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
             if !out.iter().any(|c| c["op"] == "create_texture" && c["id"] == id.as_str()) {
                 let mut t = t.clone();
                 if let Some(t) = t.as_object_mut() {
+                    if t.remove("image_uv").is_some() {
+                        t["recipe"]["name"] = json!("image_uv");
+                    }
                     t.remove("fit");
+                    t.remove("keep_size");
+                    t.remove("repeat_m");
                 }
                 t["op"] = json!("create_texture");
                 t["id"] = json!(id);
+                // Fit and identify the image first. Opacity needs its own RGBA
+                // maps even when an opaque material uses the same source file.
+                if material["alpha_mode"]["mode"] == "blend" {
+                    if let Some(name @ ("image" | "image_uv")) = t["recipe"]["name"].as_str() {
+                        t["recipe"]["name"] = json!(format!("{name}_blend"));
+                    }
+                }
                 out.push(t);
             }
             material["texture_id"] = json!(id);
@@ -199,15 +286,12 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
     // create_node translation is relative to its parent. Keep the authored
     // positions to derive local offsets without changing mesh rebasing.
     let mut world_pivots = HashMap::<&str, [f64; 3]>::new();
-    // a command written by hand may name the meshes and nodes of a part, so that part keeps them
-    let by_hand: String =
-        scene.out.iter().filter_map(|o| if let Out::Raw(v, _) = o { Some(v.to_string()) } else { None }).collect();
-    // meshes already written, by shape: (id, the part's pivot, where its first solid stands)
     let bent = bent(scene);
     // A lone part already groups all its plain solids by material. There
     // cannot be a second group with the same finish unless pieces are split.
     let can_repeat = apart || scene.out.iter().filter(|o| matches!(o, Out::Part { .. })).nth(1).is_some();
-    let mut written: HashMap<ShapeKey, (String, [f64; 3], Mat)> = HashMap::new();
+    let mut written: HashMap<ShapeKey, Written> = HashMap::new();
+    let mut last_raw: Option<(ShapeKey, Written, u64)> = None;
     // skeletons and clips the script makes keep their names
     let reserved: HashSet<String> = scene
         .out
@@ -340,8 +424,29 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
             }
             // an atlas and finished meshes are worked on mesh by mesh, so those keep one each
             let keep = named || bent.contains(name.as_str()) || scene.atlas.is_some() || !plain_finish || look.is_some() || by_hand.contains(&format!("\"{name}"));
-            let plan = share::plan(&mine, if keep { Share::Off } else { share }, crowds, &mut sharing);
             let open = mine.iter().any(|p| p.open || p.thin);
+            let alone = scene.atlas.is_none() && !bent.contains(name.as_str())
+                && plain_finish && look.is_none() && !by_hand.contains(&format!("\"{id}"));
+            let repeat = can_repeat && share != Share::Off && alone;
+            // For a lone raw mesh the plan always joins just one recipe. Reusing the
+            // same allocation lets us skip both copying and hashing all its vertices.
+            let raw = repeat && mine.len() == 1 && mine[0].core()["op"] == "raw_mesh";
+            let key = raw.then(|| shape_key(material, open, &mine)).flatten();
+            if let (Some(k), Some((old, first, bytes))) = (&key, &last_raw) {
+                let (_, Geometry(source)) = &old.2[0];
+                if std::rc::Rc::ptr_eq(mine[0].core(), source) && k == old {
+                    if let Some(node) = first.node(&id, &above, pivot, mine[0].place()) {
+                        sharing.joined_draws += 1;
+                        sharing.draws += 1;
+                        sharing.joined_geometry_bytes = sharing.joined_geometry_bytes.saturating_add(*bytes);
+                        sharing.geometry_bytes = sharing.geometry_bytes.saturating_add(*bytes);
+                        out.push(node);
+                        continue;
+                    }
+                }
+            }
+            let before = sharing.geometry_bytes;
+            let plan = share::plan(&mine, if keep { Share::Off } else { share }, crowds, &mut sharing);
             for (k, (recipe, places)) in plan.shared.into_iter().enumerate() {
                 let id = format!("{id}_s{k}");
                 out.push(mesh(&id, material, recipe, open));
@@ -352,20 +457,18 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
             }
             // the same shape on another part (track pads, wheels) is one mesh, stood where it goes
             // (a part that moves is named by hand written commands; only its mesh id matters here)
-            let alone = scene.atlas.is_none() && !bent.contains(name.as_str()) && plain_finish && look.is_none() && !by_hand.contains(&format!("\"{id}"));
-            let same = (can_repeat && alone && share != Share::Off && plan.joined.len() == mine.len()).then(|| shape_key(material, open, &mine)).flatten();
-            if let Some((first, from, base)) = same.as_ref().and_then(|k| written.get(k)) {
-                if let Some((turn, t)) = rigid(base, mine[0].place()) {
-                    let at = [0, 1, 2].map(|i| neat((0..3).map(|k| t[4 * i + k] * from[k]).sum::<f64>() + t[4 * i + 3] - pivot[i]));
-                    let mut n = json!({"op": "create_node", "id": id.clone(), "parent": above, "mesh_id": first, "translation": at});
-                    if turn.iter().any(|a| neat(*a) != 0.0) {
-                        n["rotation"] = turn.map(|a| format!("{} deg", neat(a))).to_vec().into();
-                    }
-                    out.push(n);
+            let same = if raw { key } else if repeat && plan.joined.len() == mine.len() {
+                shape_key(material, open, &mine)
+            } else { None };
+            if let Some(first) = same.as_ref().and_then(|k| written.get(k)) {
+                if let Some(node) = first.node(&id, &above, pivot, mine[0].place()) {
+                    out.push(node);
                     continue;
                 }
             }
-            let recipe = merged(plan.joined, pivot);
+            let mut ops = plan.joined;
+            let anchor = if alone { localize(&mut ops, pivot) } else { None };
+            let recipe = merged(ops, if anchor.is_some() { &[0.0; 3] } else { pivot });
             if let Some(look) = look {
                 let size = look.texture.as_ref().and_then(|t| t["size"].as_u64()).unwrap_or(1024);
                 let skin = format!("{id}_skin");
@@ -375,14 +478,14 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
                     && look.material["base_color"][3].as_f64().is_none_or(|a| a >= 1.0)
                     && finish.weight_ops.is_empty() && finish.face_ops.is_empty();
                 let marked = recipe.to_string().contains(UNSEEN_MARK);
-                let mut recipe = json!({"op": "unwrap_uv", "inner": recipe, "tex_size": size, "padding_px": 4});
+                let mut recipe = unwrapped( recipe, size);
                 for (word, on) in [("hidden", shut), ("marked", marked)] {
                     if on {
                         recipe[word] = json!(true);
                     }
                 }
                 let closed = !(open || edited(&recipe));
-                out.push(json!({"op": "create_mesh", "id": id, "recipe": recipe, "closed": closed}));
+                out.push(with(json!({"op": "create_mesh", "id": id, "closed": closed}), "recipe", recipe));
                 out.push(json!({"op": "bake_mesh_textures", "mesh_id": id, "out_texture_id": format!("tex_{id}"), "base_texture_id": format!("~{}", look.id), "size": size}));
                 let mut mat = look.material.clone();
                 mat["op"] = json!("create_material");
@@ -396,9 +499,19 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
                 continue;
             }
             out.push(mesh(&id, material, recipe, open));
-            out.push(json!({"op": "create_node", "id": id.clone(), "parent": above, "mesh_id": id}));
+            let mut node = json!({"op": "create_node", "id": id.clone(), "parent": above, "mesh_id": id});
+            if let Some(origin) = anchor {
+                node["translation"] = json!([0, 1, 2].map(|i| neat(origin[i] - pivot[i])));
+            }
+            out.push(node);
             if let Some(k) = same {
-                written.entry(k).or_insert_with(|| (id.clone(), *pivot, *mine[0].place()));
+                if let std::collections::hash_map::Entry::Vacant(slot) = written.entry(k) {
+                    let first = Written { id, pivot: anchor.unwrap_or(*pivot), base: *mine[0].place() };
+                    if raw && sharing.geometry_bytes != u64::MAX {
+                        last_raw = Some((slot.key().clone(), first.clone(), sharing.geometry_bytes - before));
+                    }
+                    slot.insert(first);
+                }
             }
         }
         for ((b, after), low) in lows {
@@ -424,7 +537,7 @@ pub fn commands(scene: &Scene, (share, crowds, apart): (Share, bool, bool)) -> R
                     mat["op"] = json!("create_material");
                     mat["id"] = json!(skin);
                     out.push(mat);
-                    out.push(mesh(&id, &skin, json!({"op": "unwrap_uv", "inner": joined(&mine, pivot), "tex_size": size, "padding_px": 4}), open));
+                    out.push(mesh(&id, &skin, unwrapped(joined(&mine, pivot), size), open));
                     out.push(json!({"op": "bake_mesh_textures", "mesh_id": id, "out_texture_id": maps, "base_texture_id": format!("~{}", look.id), "size": size}));
                     out.push(json!({"op": "update_material", "id": skin, "patch": {"texture_id": maps}}));
                 } else {
@@ -648,7 +761,8 @@ fn carried(mark: &Value, carriers: &[Carrier], deformed: &mut usize) -> Vec<Valu
                 let id = format!("__blendshape_{deformed}");
                 *deformed += 1;
                 let nodes: Vec<&String> = nodes.iter().filter(|n| n.1 == pivot).map(|n| &n.0).collect();
-                out.push(json!({"op": "create_mesh", "id": id, "closed": false, "recipe": merged(vec![op["deformed"].clone()], &pivot)}));
+                let recipe = merged(vec![op["deformed"].clone()], &pivot);
+                out.push(with(json!({"op": "create_mesh", "id": id, "closed": false}), "recipe", recipe));
                 out.push(json!({"op": "rig", "cmd": {"blendshape": {"name": op["name"], "nodes": nodes, "deformed_mesh": id}}}));
             }
         }
@@ -658,7 +772,7 @@ fn carried(mark: &Value, carriers: &[Carrier], deformed: &mut usize) -> Vec<Valu
 
 fn mesh(id: &str, material: &str, recipe: Value, open: bool) -> Value {
     let open = open || edited(&recipe);
-    let mut mesh = json!({"op": "create_mesh", "id": id, "material_id": material, "recipe": recipe});
+    let mut mesh = with(json!({"op": "create_mesh", "id": id, "material_id": material}), "recipe", recipe);
     if open {
         mesh["closed"] = json!(false);
     }
@@ -742,4 +856,73 @@ fn touching<'a>(pieces: &[&'a Piece]) -> Vec<Vec<&'a Piece>> {
         }
     }
     seen.iter().map(|s| pieces.iter().zip(&body).filter(|(_, b)| *b == s).map(|(p, _)| *p).collect()).collect()
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_raw_parts_keep_their_pivots_materials_and_draw_estimates() {
+        let src = r##"let hill = terrain(4m,1m,3m,seed:17,cells:8)
+show hill
+part turned at (1m,0m,0m) on body = hill |> rotate_y(90deg) |> move(3m,0m,0m)
+part large at (2m,0m,0m) on body = hill |> scale(2)
+part again at (4m,0m,0m) on body = hill |> move(7m,0m,0m)
+part paintone at (0m,0m,0m) on body = hill |> paint("#f07010")"##;
+        let make = |mode, crowds| crate::compile_shared_in(src, &[], ".".as_ref(), mode, crowds).unwrap();
+        let separate = make(Share::Off, false);
+        let meshes = |cmds: &[Value]| cmds.iter().filter(|c| c["op"] == "create_mesh").count();
+        assert_eq!(meshes(&separate.commands), 5);
+        assert!(separate.sharing.geometry_bytes > 0);
+        for (mode, crowds) in [(Share::All, true), (Share::Auto, false)] {
+            let made = make(mode, crowds);
+            assert_eq!(made.sharing.report(), separate.sharing.report());
+            assert_eq!(meshes(&made.commands), 3);
+            let node = |name: &str| made.commands.iter().find(|c| c["parent"] == name && c["mesh_id"].is_string()).unwrap();
+            let original = &node("body")["mesh_id"];
+            assert_eq!(&node("turned")["mesh_id"], original);
+            assert_eq!(node("turned")["rotation"][1], "90 deg");
+            assert_eq!(node("turned")["translation"][0], 2.0);
+            assert_ne!(&node("large")["mesh_id"], original);
+            assert_eq!(&node("again")["mesh_id"], original);
+            assert_eq!(node("again")["translation"][0], 3.0);
+            assert_ne!(&node("paintone")["mesh_id"], original);
+        }
+    }
+
+    #[test]
+    fn a_reflected_copy_cannot_reuse_an_unmirrored_mesh() {
+        let mesh = Written { id: "tile".into(), pivot: [0.; 3], base: crate::eval::IDENTITY };
+        let mut mirrored = mesh.base;
+        mirrored[0] = -1.;
+        assert!(mesh.node("left", "body", &[0.; 3], &mirrored).is_none());
+    }
+
+    #[test]
+    fn mesh_wrappers_keep_the_original_owned_arrays_and_edit_marks() {
+        let vertices = vec![json!([0, 0, 0]), json!([1, 2, 3])];
+        let first = vertices.as_ptr();
+        let mut raw = json!({"op":"raw_mesh", "mesh":{}});
+        raw["mesh"]["positions"] = Value::Array(vertices);
+        let ops = vec![raw, json!({"op":"edit", "~line":4})];
+        let before = ops.as_ptr();
+        let recipe = unwrapped(merged(ops, &[1., 0., 0.]), 512);
+        let cmd = mesh("panel", "oak", recipe, false);
+        assert_eq!(cmd["closed"], false);
+        assert_eq!(cmd["recipe"]["op"], "unwrap_uv");
+        let transform = &cmd["recipe"]["inner"];
+        assert_eq!(transform["translation"][0], -1.0);
+        let ops = transform["inner"]["ops"].as_array().unwrap();
+        assert_eq!(ops.as_ptr(), before);
+        assert_eq!(ops[0]["mesh"]["positions"].as_array().unwrap().as_ptr(), first);
+        assert_eq!(ops[1]["~line"], 4);
+    }
+
+    #[test]
+    fn a_single_unmoved_mesh_needs_no_extra_wrapper() {
+        let v = json!({"op":"cylinder","r":1.0,"n":12});
+        let cmd = mesh("handle", "metal", merged(vec![v.clone()], &[0.; 3]), false);
+        assert_eq!(cmd, json!({"op":"create_mesh","id":"handle","material_id":"metal","recipe":v}));
+    }
 }

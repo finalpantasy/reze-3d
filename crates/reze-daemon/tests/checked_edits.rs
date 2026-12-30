@@ -44,6 +44,54 @@ impl Drop for Case {
 }
 
 #[test]
+fn copied_label_images_keep_independent_materials_across_an_edit() {
+    let c = Case::new("labels");
+    let label = |folder: &str, blue: u8| {
+        let dir = c.0.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        let rgb: Vec<_> = (0u8..=255)
+            .cycle()
+            .take(64 * 64)
+            .flat_map(|x| [x, 255 - x, blue])
+            .collect();
+        fs::write(
+            dir.join("label.png"),
+            reze_tex::png_enc::encode_rgb8_png(64, &rgb).unwrap(),
+        )
+        .unwrap();
+    };
+    label("left", 20);
+    label("right", 20);
+    let script = r#"show box(40cm, 60cm, 2cm) |> texture("image", 40cm, "left/label.png") |> res(256)
+show box(40cm, 60cm, 2cm) |> move(42cm, 0m, 0m) |> texture("image", 40cm, "right/label.png") |> res(256)
+show box(40cm, 60cm, 2cm) |> move(84cm, 0m, 0m) |> texture("image", 40cm, "right/label.png") |> res(256)"#;
+    let (cold, before, _) = c.make(script, &[]);
+    let made = |stats: &Value| {
+        stats["made"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["kind"] == "map")
+            .count()
+    };
+    assert_eq!(made(&cold), 1);
+    assert_eq!(cold["render"]["materials"], 2);
+    assert_eq!(cold["render"]["texture_sets"], 1);
+    assert_eq!(c.make(script, &[]).1, before);
+
+    label("right", 210);
+    let (edit, after, _) = c.make(script, &[]);
+    assert_eq!(made(&edit), 1);
+    assert_eq!(edit["cache"]["map"]["found"], 1);
+    assert_eq!(edit["render"]["materials"], 2);
+    assert_eq!(edit["render"]["texture_sets"], 2);
+    // Two color images, one unchanged normal and one unchanged packed map.
+    assert_eq!(edit["render"]["referenced_images"], 4);
+    assert_ne!(before, after);
+    assert_eq!(after, c.make(script, &["--no-cache"]).1);
+}
+
+#[test]
 fn paint_reuses_checks_but_placement_and_tolerances_invalidate_them() {
     let c = Case::new("repaint");
     let a = r##"show box(1m, 1m, 1m) |> paint("#a44830", 0.5)"##;

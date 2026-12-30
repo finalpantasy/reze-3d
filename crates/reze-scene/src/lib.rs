@@ -200,7 +200,7 @@ impl SceneData {
     // Reject damaged/mismatched embedded maps rather than substituting procedural content.
     fn validate_saved_texture_maps(def: &TextureDef, maps: &GeneratedTextureMaps) -> RezeResult<()> {
         let invalid = |detail: &str| RezeError::texture(format!("saved texture '{}': {detail}", def.id));
-        if maps.size != def.size || !maps.size.is_power_of_two() || !(64..=4096).contains(&maps.size) {
+        if maps.size != def.size || !reze_tex::valid_texture_size(maps.size) {
             return Err(invalid("map size does not match a supported texture size"));
         }
         let digest = maps.content_hash.split(';').next().unwrap_or_default();
@@ -449,6 +449,7 @@ pub struct SceneStore {
     wal_pending: Option<wal_stage::PendingWal>,
     wal_captured_glbs: BTreeMap<String, Arc<[u8]>>,
     pub texture_cache: reze_tex::TextureCache,
+    texture_inputs: tex_handler::TextureInputs,
     ahead: ahead::Shapes,
     pub param_graph: reze_expr::ParamGraph,
     kernel_host: SendKernelHost,
@@ -487,6 +488,7 @@ impl SceneStore {
             wal_pending: None,
             wal_captured_glbs: BTreeMap::new(),
             texture_cache: reze_tex::TextureCache::new(),
+            texture_inputs: Default::default(),
             ahead: ahead::Shapes::default(),
             param_graph: reze_expr::ParamGraph::new(),
             kernel_host: SendKernelHost(win32_loader::KernelHost::new().ok()),
@@ -797,6 +799,7 @@ impl SceneStore {
     ) -> Response {
         let t0 = Instant::now();
         self.last_committed_wal_frame = None;
+        self.texture_inputs.next_request();
         match self.apply_inner(req, raw_val, t0) {
             Ok(mut resp) => {
                 resp.dirty_eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -930,6 +933,7 @@ impl SceneStore {
                         wal_pending: self.wal_pending.clone(),
                         wal_captured_glbs: self.wal_captured_glbs.clone(),
                         texture_cache: reze_tex::TextureCache::new(),
+                        texture_inputs: Default::default(),
                         ahead: ahead::Shapes::default(),
                         param_graph: self.param_graph.clone(),
                         kernel_host: SendKernelHost(None),
@@ -1611,6 +1615,7 @@ impl SceneStore {
                 wal_pending: self.wal_pending.clone(),
                         wal_captured_glbs: self.wal_captured_glbs.clone(),
                 texture_cache: reze_tex::TextureCache::new(),
+                texture_inputs: Default::default(),
                 ahead: ahead::Shapes::default(),
                 param_graph: self.param_graph.clone(),
                 kernel_host: SendKernelHost(None),
@@ -1637,6 +1642,8 @@ impl SceneStore {
         let mut agg_nodes = BTreeSet::new();
         let mut agg_warnings = Vec::new();
 
+        // Expression batches bypass apply_with_raw.
+        self.texture_inputs.next_request();
         for (idx, sub_raw) in ops_arr.iter().enumerate() {
             let resolved_val = reze_expr::eval_expr_json(sub_raw, &self.state.params)
                 .map_err(|e| {

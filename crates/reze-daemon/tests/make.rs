@@ -74,6 +74,38 @@ fn automatic_sizes_and_packing_respect_the_limits() {
 }
 
 #[test]
+fn selected_eight_k_maps_can_be_budgeted_but_fixed_masters_cannot() {
+    let dir = folder("eight_k_budget");
+    std::fs::write(dir.join("a.rz"),
+        r#"show box(1m,1m,1m) |> finish("seat_cloth") |> res(8192)"#).unwrap();
+    let capped = reze(&dir, &["make", "a.rz", "-o", "a.glb", "--texture-budget-mb", "1"]);
+    assert!(capped.ok, "{}", capped.err);
+    let stats: serde_json::Value = serde_json::from_str(&capped.out).unwrap();
+    assert_eq!(stats["render"]["texture_sizes"]["256"], 1);
+    assert_eq!(stats["textures"], "draft textures");
+    let before = std::fs::read(dir.join("a.glb")).unwrap();
+    for size in ["4k", "8k"] {
+        let d = reze(&dir, &["make", "a.rz", "-o", "a.glb", "--textures", size, "--texture-budget-mb", "1"]);
+        assert!(!d.ok && d.err.contains("--texture-budget-mb") && d.err.contains(size), "{}", d.err);
+        assert_eq!(std::fs::read(dir.join("a.glb")).unwrap(), before);
+    }
+}
+
+#[test]
+#[ignore = "generates full-size 8K color, normal and ORM maps"]
+fn eight_k_master_has_three_native_maps_and_the_actual_memory_cost() {
+    let d = make("eight_k_cloth", r#"show box(1m,1m,1m) |> finish("seat_cloth")"#,
+        &["--textures", "8k", "--no-cache", "--no-check"]);
+    assert!(d.ok, "{}", d.err);
+    let stats: serde_json::Value = serde_json::from_str(&d.out).unwrap();
+    assert_eq!(stats["textures"], "8k masters");
+    assert_eq!(stats["render"]["texture_sizes"]["8192"], 1);
+    assert_eq!(stats["render"]["referenced_images"], 3);
+    assert_eq!(stats["render"]["texture_mip_bytes_rgba8"], (1_u64 << 30) - 4);
+    assert_eq!(stats["render"]["texture_bytes_rgba8"], 1_u64 << 30);
+}
+
+#[test]
 fn texture_budget_rejects_invalid_values_before_writing() {
     let dir = folder("bad_texture_budget");
     std::fs::write(dir.join("a.rz"), "show box(1m,1m,1m)").unwrap();

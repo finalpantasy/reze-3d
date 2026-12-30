@@ -113,6 +113,7 @@ pub fn run_beside(
     let mut gone = Gone::default();
     let mut first = None;
     let mut done = Done::default();
+    let mut inputs = crate::tex_handler::TextureInputs::script();
     let nothing_left = |store: &SceneStore, first: Option<usize>| match first {
         Some(i) if !more && store.state.nodes.values().all(|n| n.mesh_id.is_none()) => {
             Err((i, "nothing is left of the whole model: its cuts take every shape away, so no file is written".to_string()))
@@ -131,7 +132,9 @@ pub fn run_beside(
             nothing_left(store, first)?;
         }
         let line = changed.as_ref().unwrap_or(line);
+        std::mem::swap(&mut store.texture_inputs, &mut inputs);
         let r = apply(store, line);
+        std::mem::swap(&mut store.texture_inputs, &mut inputs);
         if !r.ok {
             let why = r.message.unwrap_or_else(|| "unknown error".into());
             match command["id"].as_str() {

@@ -135,3 +135,40 @@ fn unwrap_then_reproject_invalidates_the_generated_frame() {
     assert_eq!(out.positions, first.positions);
     assert!(out.tangents.is_empty());
 }
+
+#[test]
+fn whole_tiles_keep_authored_frames_uv1_and_assignments() {
+    let src = panel();
+    let with = reze_ops::Modifier::TileUv { count: [6, 3], offset: [0.375, -0.25] };
+    let op = GeomOp::Modify {
+        inner: Box::new(GeomOp::RawMesh { mesh: src.clone() }),
+        with: with.clone(),
+    };
+    let (out, _) = eval_geom_op(&op, false).unwrap();
+    let direct = reze_geom::modify::apply(&src, None, &with, &mut vec![]).unwrap();
+    let mut expected = src;
+    expected.uvs = vec![[0.375, -0.25], [6.375, -0.25], [0.375, 2.75]];
+    assert_eq!(out, expected);
+    assert_eq!(direct, expected);
+}
+
+#[test]
+fn missing_uvs_and_invalid_tile_parameters_do_not_overwrite_the_source() {
+    let good = panel();
+    let mut missing = good.clone();
+    missing.uvs.clear();
+    let mut overflow = good.clone();
+    overflow.uvs[2][0] = f32::MAX;
+    for (base, count, offset) in [
+        (&good, [0, 1], [0.; 2]),
+        (&good, [u32::MAX, 1], [0.; 2]),
+        (&good, [2, 1], [0., f64::INFINITY]),
+        (&missing, [2, 1], [0.; 2]),
+        (&overflow, [2, 1], [0.; 2]),
+    ] {
+        let with = reze_ops::Modifier::TileUv { count, offset };
+        let err = reze_geom::modify::apply(base, None, &with, &mut vec![]).unwrap_err();
+        assert!(err.message.contains("tile_uv"));
+    }
+    assert_eq!(good, panel());
+}

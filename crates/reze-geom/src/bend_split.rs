@@ -174,6 +174,34 @@ fn guard_chords(
     Ok(marks.iter().flatten().any(|&bit| bit))
 }
 
+/// A regularly sampled wave already satisfies its distance bound.
+/// Return only the extra cuts needed to keep narrow faces oriented.
+pub(crate) fn chord_cuts(
+    m: &MeshData,
+    bend: &(impl Fn([f64; 3]) -> [f64; 3] + Sync),
+    at: &(impl Fn(usize) -> [f64; 3] + Sync),
+    checked: usize,
+    limit: f64,
+) -> RezeResult<Option<Vec<[bool; 3]>>> {
+    let mut marks = vec![[false; 3]; m.indices.len()];
+    if !guard_chords(m, bend, at, checked, 0., limit, &mut marks)
+        .map_err(|()| RezeError::geom("wave: a sample collapses at this precision"))?
+    {
+        return Ok(None);
+    }
+    let mut cuts = HashSet::new();
+    for (mask, t) in marks.iter().zip(&m.indices) {
+        for (e, &cut) in mask.iter().enumerate() {
+            if cut {
+                cuts.insert(edge(m, &[], t, e));
+            }
+        }
+    }
+    mark_shared(m, &[], &mut marks, &cuts);
+    needles(m, &[], &mut marks);
+    Ok(Some(marks))
+}
+
 /// Marks the longest edge of every needle that is split. Cutting only a shorter edge of three points
 /// in a line leaves a new edge as long as the one that went, and that could go on for ever.
 fn needles(m: &MeshData, labels: &[[f32; 4]], marks: &mut [[bool; 3]]) {

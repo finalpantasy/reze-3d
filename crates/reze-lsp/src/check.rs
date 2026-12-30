@@ -136,9 +136,8 @@ pub fn check_script(uri: &str, text: &str) -> Vec<CheckDiagnostic> {
 /// Same as [`check_script`], resolving `use` relative to `base`.
 pub fn check_script_in(base: &Path, text: &str) -> Vec<CheckDiagnostic> {
     let given = (&[][..], base, (reze_script::Share::Off, false, false));
-    match reze_script::diag::check(text, given) {
-        Ok(compiled) => compiled
-            .notes
+    match reze_script::diag::inspect(text, given) {
+        Ok(notes) => notes
             .into_iter()
             .filter_map(|note| {
                 let rest = note.strip_prefix("line ")?;
@@ -273,15 +272,11 @@ fn make_line_edit(
 /// (moving strictly to a later line or a different non-pingpong error).
 fn verifies_progress(base: &Path, line: usize, patched: &str, orig_problem: &str) -> bool {
     let given = (&[][..], base, (reze_script::Share::Off, false, false));
-    match reze_script::compile_given(patched, given) {
+    match reze_script::diag::inspect_edit(patched, given, line) {
         Ok(_) => true,
-        Err(err) => {
-            let Some(first) = err.lines().next() else {
-                return false;
-            };
-            let Some((new_line, new_msg)) = parse_error_line(first) else {
-                return false;
-            };
+        Err(diags) => {
+            let Some(first) = diags.first() else { return false };
+            let (new_line, new_msg) = (first.line, first.problem.as_str());
             if new_line > line {
                 return true;
             }
@@ -311,20 +306,10 @@ fn verifies_progress(base: &Path, line: usize, patched: &str, orig_problem: &str
 
 fn verifies_clean_or_later(base: &Path, line: usize, patched: &str) -> bool {
     let given = (&[][..], base, (reze_script::Share::Off, false, false));
-    match reze_script::compile_given(patched, given) {
+    match reze_script::diag::inspect_edit(patched, given, line) {
         Ok(_) => true,
-        Err(err) => err
-            .lines()
-            .next()
-            .and_then(parse_error_line)
-            .is_some_and(|(nl, _)| nl > line),
+        Err(diags) => diags.first().is_some_and(|error| error.line > line),
     }
-}
-
-fn parse_error_line(s: &str) -> Option<(usize, &str)> {
-    let rest = s.strip_prefix("line ")?;
-    let (n, msg) = rest.split_once(": ")?;
-    Some((n.parse().ok()?, msg))
 }
 
 /// Detects `reze-script::diag`'s known relocation bug: e.g. error says

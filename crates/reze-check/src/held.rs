@@ -19,6 +19,8 @@ const SHOWN: usize = 12;
 
 pub struct Floating {
     pub findings: Vec<Finding>,
+    /// Further clusters represented by the last finding, beyond that row itself.
+    pub extra: usize,
     /// The boxes of the parts and clusters reported, so the same thing is not told twice.
     pub boxes: Vec<(DVec3, DVec3)>,
 }
@@ -59,7 +61,7 @@ fn collision(name: &str) -> bool {
 }
 
 pub fn check(model: &Model, groups: &[Solid], parts: &[Part], skins: &[Solid], o: &Options) -> Floating {
-    let mut out = Floating { findings: Vec::new(), boxes: Vec::new() };
+    let mut out = Floating { findings: Vec::new(), extra: 0, boxes: Vec::new() };
     let count = model.part_names.len();
     let root = count as u32;
     let id = |name: &str| model.part_names.iter().position(|n| n == name);
@@ -241,6 +243,7 @@ pub fn check(model: &Model, groups: &[Solid], parts: &[Part], skins: &[Solid], o
         });
     }
     if clusters.len() > SHOWN {
+        out.extra = clusters.len() - SHOWN - 1;
         out.findings.push(Finding {
             kind: "floating",
             warning: true,

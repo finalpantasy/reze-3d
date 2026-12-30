@@ -25,7 +25,7 @@ With more than one frame, the clip repeats unless the animation sets `extras.loo
 - **Glass.** `--glass auto` makes smooth see-through materials without a texture into thin panes that mirror; `solid` makes them
   bend light like a block (closed shapes only); `file` keeps plain see-through. Real transmission materials are always followed.
 - **Samples** are the most a pixel gets; calm pixels stop early (`--noise`). 128 is plenty for most pictures, dark rooms want more.
-- **Maps are 4096x4096** in a finished model. Anything less is refused unless `--draft` is given; the JSON line then says `draft`.
+- **Each side of a finished map must be at least 4096 pixels.** A 4096 × 8192 map and an 8192 × 8192 map both qualify. Use `--draft` for smaller maps or unknown dimensions. The JSON result then says `draft`. This check uses the source file. Film can still reduce a texture to fit its 8192 pixel edge limit or memory budget.
 - `--exr` also saves the light itself; `--job FILE.json` writes camera, sun, ground and sky for another program.
 
 The noise cleaner is Intel Open Image Denoise 2, looked for in `REZE_OIDN`, an `oidn` folder beside the program, and an

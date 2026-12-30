@@ -115,6 +115,7 @@ pub const SIGNATURES: &[(&str, &str)] = &[
     ("lacquer", "shape |> lacquer(\"#rrggbb\", roughness?)"),
     ("glow", "shape |> glow(\"#rrggbb\", strength?)"),
     ("glass", "shape |> glass(\"#rrggbb\", see_through?, roughness?)"),
+    ("texture_uv", "shape |> texture_uv(\"wood\", tile_length, \"#rrggbb\"?, \"#rrggbb\"?)"),
     ("texture", "shape |> texture(\"wood\", repeat_length?, \"#rrggbb\"?, \"#rrggbb\"?)"),
     ("scan", "shape |> scan(\"red_brick_04\", \"#rrggbb\"?, relief?)"),
     ("sin", "sin(angle)"),
@@ -157,6 +158,7 @@ pub const SIGNATURES: &[(&str, &str)] = &[
     ("remesh", "shape |> remesh(triangle_size)"),
     ("slice", "shape |> slice(\"+y\", at?) or slice(px,py,pz, nx,ny,nz)"),
     ("wireframe", "shape |> wireframe(thickness)"),
+    ("tile_uv", "shape |> tile_uv(u, v, offset_u?, offset_v?)"),
     // creatures (docs/creatures.md)
     ("skeleton", "skeleton name on part { chain spine 4 = [x,y,z] [x,y,z] }"),
     ("chain", "chain(wire_diameter, length, over, x,y,z, ...)  or in a skeleton: chain name count? on parent? = points"),
@@ -960,8 +962,8 @@ fn shown_form(problem: &str, text: &str) -> Option<String> {
 }
 
 /// The line number and message of the first error of `source` alone.
-fn first_error(source: &str, settings: Given) -> Option<(usize, String)> {
-    let error = crate::compile_first(source, settings).err()?;
+fn first_error(source: &str, settings: Given, compile: Compiler) -> Option<(usize, String)> {
+    let error = compile(source, settings).err()?;
     // "--set x: no 'let x'" only means the let is further down
     located(&error).map(|(l, m)| (l, m.to_string()))
 }
@@ -979,6 +981,7 @@ fn build(
     line: usize,
     problem: &str,
     settings: Given,
+    compile: Compiler,
 ) -> (Diagnostic, bool) {
     let text = source.lines().nth(line.saturating_sub(1)).unwrap_or("").to_string();
     let start = line_start(source, line);
@@ -992,13 +995,13 @@ fn build(
         changed[..line_start(&changed, last + 1)].to_string()
     };
     let clean = |new: &String| {
-        first_error(&cut(new), settings).is_none_or(|(l, _)| l < first && !is_syntax(problem))
+        first_error(&cut(new), settings, compile).is_none_or(|(l, _)| l < first && !is_syntax(problem))
     };
     let (sound, other) = candidates(&text, problem, &names);
     // a change that makes a length times a length has only moved the fault, and so has a unit where none belongs.
     // The further along the next complaint, the better
     let onward = |new: &String| {
-        let (l, m) = first_error(&cut(new), settings)?;
+        let (l, m) = first_error(&cut(new), settings, compile)?;
         let moved = m == problem
             || l == line && problem.starts_with("I don't know") && m.starts_with("I don't know")
             || !problem.contains('^') && m.contains('^');
@@ -1089,7 +1092,7 @@ fn unbraced_for_let(source: &str, line: usize, text: &str) -> bool {
 
 /// A fault in a used file gets that file's own report, with its suggestion.
 /// Only for files that use nothing themselves, so files using each other can't loop.
-fn inside_file(d: &mut Diagnostic, dir: &std::path::Path) {
+fn inside_file(d: &mut Diagnostic, dir: &std::path::Path, compile: Compiler) {
     let Some(name) = d.problem.strip_prefix("in \"").and_then(|r| r.split('"').next()) else { return };
     let path = dir.join(name);
     let Ok(source) = std::fs::read_to_string(&path).or_else(|_| std::fs::read_to_string(dir.join(format!("{name}.rz")))) else {
@@ -1099,7 +1102,7 @@ fn inside_file(d: &mut Diagnostic, dir: &std::path::Path) {
         return;
     }
     let home = path.parent().unwrap_or(dir);
-    if let Err(found) = check(&source, (&[], home, (crate::Share::Off, false, false))) {
+    if let Err(found) = check_with(&source, (&[], home, (crate::Share::Off, false, false)), compile, 0) {
         let first = found[0].to_string().replace('\n', "\n  ");
         d.problem = format!("{}\n  in {name}, {first}", d.problem);
     }
@@ -1107,6 +1110,39 @@ fn inside_file(d: &mut Diagnostic, dir: &std::path::Path) {
 
 /// Compiles, and on failure carries on past each broken statement to find the rest.
 pub fn check(source: &str, settings: Given) -> Result<crate::Compiled, Vec<Diagnostic>> {
+    check_with(source, settings, crate::compile_first, 0)
+}
+
+/// Editor diagnostics without building or caching placed files. Never expose
+/// this pass as an exportable scene. It only holds the sources in memory.
+pub fn inspect(source: &str, settings: Given) -> Result<Vec<String>, Vec<Diagnostic>> {
+    inspect_until(source, settings, 0)
+}
+
+/// Check one proposed edit. An error above the edit already rules it out,
+/// so the remaining diagnostics may be omitted. Use [`inspect`] for display.
+pub fn inspect_edit(source: &str, settings: Given, line: usize) -> Result<(), Vec<Diagnostic>> {
+    inspect_until(source, settings, line).map(|_| ())
+}
+
+fn inspect_until(source: &str, settings: Given, stop_before: usize) -> Result<Vec<String>, Vec<Diagnostic>> {
+    // Recovery and each of its candidate edits run sequentially on the same
+    // script stack. Only notes or diagnostics cross the thread boundary.
+    crate::on_script_stack(|| {
+        let result = check_with(source, settings, |source, given| {
+            let program = crate::parse::program(source)?;
+            let scene = crate::eval::inspect(&program, given.0, given.1)?;
+            crate::finish_scene(scene, given.2, None)
+        }, stop_before);
+        Ok(result.map(|scene| scene.notes))
+    }).unwrap_or_else(|problem| Err(vec![Diagnostic {
+        line: 0, problem, text: String::new(), fixed: None, form: None,
+    }]))
+}
+
+type Compiler = fn(&str, Given) -> Result<crate::Compiled, String>;
+
+fn check_with(source: &str, settings: Given, compile: Compiler, stop_before: usize) -> Result<crate::Compiled, Vec<Diagnostic>> {
     let mut left = source.to_string();
     let mut found: Vec<Diagnostic> = Vec::new();
     let mut dropped: HashSet<String> = HashSet::new();
@@ -1118,7 +1154,7 @@ pub fn check(source: &str, settings: Given) -> Result<crate::Compiled, Vec<Diagn
     // the line of a `use` that had to be left out, and how many errors after it were held back
     let (mut lost_use, mut held) = (None, 0);
     for _ in 0..80 {
-        let error = match crate::compile_first(&left, settings) {
+        let error = match compile(&left, settings) {
             Ok(made) if found.is_empty() => return Ok(made),
             Ok(_) => break,
             Err(e) => e,
@@ -1173,7 +1209,7 @@ pub fn check(source: &str, settings: Given) -> Result<crate::Compiled, Vec<Diagn
                 && quoted(problem).is_some_and(|n| dropped.contains(n)));
         let mut mended = None;
         if !follows {
-            let (mut d, proven) = build(&left, stmt.as_ref(), line, problem, settings);
+            let (mut d, proven) = build(&left, stmt.as_ref(), line, problem, settings, compile);
             let of = stmt.as_ref().map_or(line, |s| s.line);
             // when what is left is the fault of another line, this one is right as suggested
             builds.insert(of, proven || d.problem.contains("give it a unit on line"));
@@ -1190,7 +1226,7 @@ pub fn check(source: &str, settings: Given) -> Result<crate::Compiled, Vec<Diagn
                 mended = None;
             }
         }
-        if found.len() >= 20 {
+        if found.len() >= 20 || found.last().is_some_and(|d| d.line < stop_before) {
             break;
         }
         // with a fix, apply it, twice a line at most, and look for more; else drop the statement
@@ -1245,7 +1281,7 @@ pub fn check(source: &str, settings: Given) -> Result<crate::Compiled, Vec<Diagn
     }
     found.sort_by_key(|d| d.line);
     for d in &mut found {
-        inside_file(d, settings.1);
+        inside_file(d, settings.1, compile);
     }
     if let Some(d) = found.iter_mut().find(|d| Some(d.line) == lost_use).filter(|_| held > 0) {
         let s = if held == 1 { "" } else { "s" };

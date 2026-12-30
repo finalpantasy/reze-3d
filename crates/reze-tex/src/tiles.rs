@@ -36,8 +36,68 @@ impl<T> Slot<T> {
     }
 }
 
+/// A mesh bake samples the image but never reads the standalone map statistics.
+pub(crate) struct Tile {
+    pub albedo_rgb: Vec<u8>,
+    pub surface: Surface,
+}
+
+pub(crate) enum Surface {
+    Maps { normal: Vec<u8>, orm: Vec<u8> },
+    Coating { normal: Normals, ao: u8, metal: u8, rough: Vec<u8> },
+}
+
+pub(crate) enum Normals {
+    Flat([u8; 3]),
+    Indexed { rgb: Box<[[u8; 3]; 256]>, indices: Vec<u8> },
+}
+
+impl Normals {
+    fn compact(map: &[u8]) -> Option<Self> {
+        let first: [u8; 3] = map.get(..3)?.try_into().ok()?;
+        if map.chunks_exact(3).all(|p| p == first) {
+            return Some(Self::Flat(first));
+        }
+        // Typical enamel normals span only a few adjacent bytes in X and Y.
+        // Use their low bits as a table address, never as the normal itself.
+        // Any collision, including a different Z, keeps the original RGB map.
+        let mut rgb = Box::new([[0; 3]; 256]);
+        let mut used = [false; 256];
+        let mut indices = Vec::new();
+        indices.try_reserve_exact(map.len() / 3).ok()?;
+        for p in map.chunks_exact(3) {
+            let index = (p[0] << 4) | (p[1] & 15);
+            let i = index as usize;
+            if used[i] && p != rgb[i] { return None; }
+            used[i] = true;
+            rgb[i].copy_from_slice(p);
+            indices.push(index);
+        }
+        Some(Self::Indexed { rgb, indices })
+    }
+}
+
+impl From<RawMaps> for Tile {
+    fn from(raw: RawMaps) -> Self {
+        let RawMaps { albedo_rgb, normal_rgb, orm_rgb, .. } = raw;
+        // Keep texture in the paint and roughness at full resolution. A
+        // single change in occlusion or metal preserves the full maps.
+        let coating = orm_rgb.chunks_exact(3).next().and_then(|first| {
+            let (ao, metal) = (first[0], first[2]);
+            if !orm_rgb.chunks_exact(3).all(|p| p[0] == ao && p[2] == metal) {
+                return None;
+            }
+            let normal = Normals::compact(&normal_rgb)?;
+            let rough = orm_rgb.chunks_exact(3).map(|p| p[1]).collect();
+            Some(Surface::Coating { normal, ao, metal, rough })
+        });
+        let surface = coating.unwrap_or(Surface::Maps { normal: normal_rgb, orm: orm_rgb });
+        Self { albedo_rgb, surface }
+    }
+}
+
 enum Picture {
-    Maps(Arc<Slot<RawMaps>>),
+    Maps(Arc<Slot<Tile>>),
     Pigment(Arc<Slot<Vec<u8>>>),
 }
 
@@ -66,7 +126,7 @@ struct Tiles {
 }
 
 impl Tiles {
-    fn request(&mut self, key: [u8; 32], size: u32, limit: usize) -> Option<Arc<Slot<RawMaps>>> {
+    fn request(&mut self, key: [u8; 32], size: u32, limit: usize) -> Option<Arc<Slot<Tile>>> {
         match self.reserve(key, size, limit, false)? {
             Picture::Maps(slot) => Some(slot.clone()),
             Picture::Pigment(_) => None,
@@ -90,6 +150,7 @@ impl Tiles {
             self.made.push_back(e);
             return Some(&self.made.back()?.picture);
         }
+        // Count the full allocation even if the finished tile compresses.
         let bytes = (size as usize).checked_pow(2)?.checked_mul(if pigment { 3 } else { 9 })?;
         let room = limit.checked_sub(bytes)?;
         while self.bytes > room {
@@ -159,12 +220,12 @@ pub(crate) fn prime_scan(size: u32, base: &TextureRecipe, fits: &crate::scan::Fi
     let Some(key) = key(size, base) else { return };
     let slot = tiles().as_mut().and_then(|t| t.request(key, size, LIMIT));
     if let Some(slot) = slot {
-        slot.get(|| Arc::new(crate::scan::maps_with(size, base, Some(fits))));
+        slot.get(|| Arc::new(crate::scan::maps_with(size, base, Some(fits)).into()));
     }
 }
 
-pub(crate) fn tile(size: u32, recipe: &TextureRecipe) -> Arc<RawMaps> {
-    let make = || Arc::new(generate_raw_maps(size, recipe));
+pub(crate) fn tile(size: u32, recipe: &TextureRecipe) -> Arc<Tile> {
+    let make = || Arc::new(generate_raw_maps(size, recipe).into());
     let Some(key) = key(size, recipe) else { return make() };
     let slot = tiles().as_mut().and_then(|t| t.request(key, size, LIMIT));
     slot.map_or_else(make, |slot| slot.get(make))
@@ -189,7 +250,7 @@ mod tests {
         let look: TextureRecipe = serde_json::from_value(serde_json::json!({
             "kind":"mat", "name":"paint", "repeat":1.0, "colors":[[0.5, 0.2, 0.1]]
         })).unwrap();
-        let make = || Arc::new(generate_raw_maps(64, &look));
+        let make = || Arc::new(generate_raw_maps(64, &look).into());
         let mut t = Tiles::default();
         let limit = 2 * 64 * 64 * 9;
         let a = t.request([1; 32], 64, limit).unwrap();
@@ -275,7 +336,16 @@ mod tests {
         let shared = Shared::new();
         let (a, b) = (tile(64, &look(0.5)), tile(64, &look(0.5)));
         assert!(Arc::ptr_eq(&a, &b));
-        assert!(a.albedo_rgb == alone.albedo_rgb && a.normal_rgb == alone.normal_rgb && a.orm_rgb == alone.orm_rgb);
+        assert_eq!(a.albedo_rgb, alone.albedo_rgb);
+        let Surface::Coating { normal, ao, metal, rough } = &a.surface else { panic!("expected paint") };
+        for (i, &r) in rough.iter().enumerate() {
+            let n = match normal {
+                Normals::Flat(p) => *p,
+                Normals::Indexed { rgb, indices } => rgb[indices[i] as usize],
+            };
+            assert_eq!(n, alone.normal_rgb[3*i..3*i + 3]);
+            assert_eq!([*ao, r, *metal], alone.orm_rgb[3*i..3*i + 3]);
+        }
         // another color or size is another tile
         assert!(tile(64, &look(0.6)).albedo_rgb != a.albedo_rgb);
         assert_eq!(tile(128, &look(0.5)).albedo_rgb.len(), 4 * a.albedo_rgb.len());

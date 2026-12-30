@@ -28,7 +28,7 @@ const fn i(name: &'static str, repeat: f32, relief: f32, a: u32, b: u32) -> Info
     Info { name, repeat, relief, a, b }
 }
 
-pub const ALL: [Info; 48] = [
+pub const ALL: [Info; 52] = [
     i("wood", 1.0, 0.0012, 0xb3804d, 0x663b1f),
     i("end_grain", 0.3, 0.0006, 0x9c6f44, 0x5a3820),
     i("planks", 1.0, 0.004, 0xa37547, 0x57361f),
@@ -46,6 +46,8 @@ pub const ALL: [Info; 48] = [
     i("granite", 0.3, 0.0003, 0xaaa39c, 0x35313a),
     i("leather", 0.12, 0.0005, 0x6b3a26, 0x32180e),
     i("knit", 0.1, 0.003, 0xb5453b, 0x6d231f),
+    i("denim", 0.08, 0.00018, 0x21436c, 0xc4baa4),
+    i("canvas", 0.2, 0.00046, 0x975a41, 0xe2cba7),
     i("cloth", 0.04, 0.0006, 0x6f7f99, 0x4a5670),
     i("carbon", 0.04, 0.0003, 0x16181b, 0x565b63),
     i("scales", 0.12, 0.004, 0x3f8a8c, 0xcfe0b0),
@@ -55,8 +57,10 @@ pub const ALL: [Info; 48] = [
     i("cork", 0.15, 0.0015, 0xbd8e58, 0x6e4a2a),
     i("foam_grip", 0.05, 0.0022, 0x2a2a2d, 0x111113),
     i("galvanized", 0.4, 0.0001, 0xc3c8cc, 0x8f979e),
+    i("aged_brass", 0.3, 0.00015, 0xd8b56f, 0x4e5740),
     i("cast_iron", 0.2, 0.0012, 0x6c6b6c, 0x454446),
     i("rust", 0.4, 0.0025, 0x7d4022, 0x3a1d10),
+    i("cracked_paint", 0.3, 0.0005, 0x2f6f73, 0x888782),
     i("chipped_paint", 0.4, 0.0012, 0x2f6d93, 0x97999c),
     i("glazed_tile", 0.6, 0.002, 0x3f8fa0, 0xc9c4b8),
     i("corrugated", 0.6, 0.02, 0xb4babe, 0x7d8388),
@@ -92,6 +96,8 @@ pub fn rgb(x: u32) -> [f32; 3] {
 /// glTF extensions a material needs, as `key=value` pairs.
 pub fn extensions(name: &str) -> &'static str {
     match name {
+        "denim" => "sheen=0.32;sheen_rough=0.68",
+        "canvas" => "sheen=0.22;sheen_rough=0.76",
         "cloth" => "sheen=0.5;sheen_rough=0.6",
         "knit" => "sheen=0.35;sheen_rough=0.8",
         "carbon" => "coat=1;coat_rough=0.05",
@@ -394,6 +400,8 @@ pub fn texel(name: &str, x: &Ctx, u: f32, v: f32) -> Px {
         }
         "leather" => crate::mat_soft::leather(x, u, v),
         "knit" => crate::mat_soft::knit(x, u, v),
+        "denim" => crate::mat_soft::denim(x, u, v),
+        "canvas" => crate::mat_soft::canvas(x, u, v),
         "cloth" => {
             let n = (x.n(0.0009) / 2).max(1) * 2;
             let (gx, gy) = (u * n as f32, v * n as f32);
@@ -533,6 +541,7 @@ pub fn texel(name: &str, x: &Ctx, u: f32, v: f32) -> Px {
                 m: 1.0,
             }
         }
+        "aged_brass" => crate::mat_metal::aged_brass(x, u, v),
         "cast_iron" => crate::mat_metal::cast_iron(x, u, v),
         "loose_gravel" => {
             // separate rounded stones, three sizes, lying on fine grit
@@ -573,6 +582,7 @@ pub fn texel(name: &str, x: &Ctx, u: f32, v: f32) -> Px {
             px(best.1, best.0.min(1.0), best.2)
         }
         "rust" => crate::mat_metal::rust(x, u, v),
+        "cracked_paint" => crate::mat_metal::cracked_paint(x, u, v),
         "chipped_paint" => crate::mat_metal::chipped_paint(x, u, v),
         "glazed_tile" => {
             let n = x.n(0.15);

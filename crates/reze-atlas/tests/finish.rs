@@ -12,6 +12,16 @@ mod weathering;
 #[path = "finish/shapes.rs"]
 mod shapes;
 
+#[test]
+fn masters_increase_sheet_density_while_draft_sizes_only_cap_it() {
+    for (edge, expected, density) in [(512, 512, 256.), (4096, 4096, 1024.), (8192, 8192, 2048.)] {
+        let mut atlas = AtlasOptions::default();
+        atlas.cap(edge);
+        assert_eq!((atlas.size, atlas.density), (expected, density));
+        assert_eq!((atlas.pad, atlas.count), (4, 4));
+    }
+}
+
 /// A box of side `2h` with its top face pushed to `top`.
 fn cube(h: f32, top: f32) -> MeshData {
     let mut m = MeshData { closed: false, ..Default::default() };

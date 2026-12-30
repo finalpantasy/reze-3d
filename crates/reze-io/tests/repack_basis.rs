@@ -268,3 +268,61 @@ fn external_buffers_and_images_keep_their_alignment_and_source_indices() {
     assert_eq!(fs::read(&out).unwrap(), good);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn repack_uses_only_the_declared_prefix_of_each_buffer() {
+    let (dir, mut doc) = source("buffer-prefix");
+    let input = dir.join("source.gltf");
+    let out = dir.join("packed.glb");
+    fs::write(dir.join("lead file.bin"), b"ABCSECRET").unwrap();
+    let mut expected = b"ABC\0".to_vec();
+    expected.extend(fs::read(dir.join("mesh.bin")).unwrap());
+    doc["buffers"].as_array_mut().unwrap().insert(0, json!({"byteLength":3}));
+    for view in doc["bufferViews"].as_array_mut().unwrap() {
+        view["buffer"] = json!(1);
+    }
+    doc["bufferViews"].as_array_mut().unwrap().push(json!({"buffer":0,"byteLength":3}));
+    for uri in ["lead%20file.bin", "data:application/octet-stream;base64,QUJDU0VDUkVU"] {
+        doc["buffers"][0]["uri"] = json!(uri);
+        fs::write(&input, doc.to_string()).unwrap();
+        convert(&input, &out, Options::default()).unwrap();
+        let (root, bin) = chunks(&out);
+        assert_eq!(root["bufferViews"][0]["byteOffset"], 4);
+        assert_eq!(bin, expected);
+        assert_eq!(load(&out, Options::default()).unwrap().triangles(), 1);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inconsistent_buffer_lengths_leave_the_destination_untouched() {
+    let (dir, mut doc) = source("buffer-length");
+    let input = dir.join("source.gltf");
+    let out = dir.join("packed.glb");
+    fs::write(&out, b"previous").unwrap();
+    for size in [json!(24), json!(96), json!(-1), Value::Null] {
+        doc["buffers"][0]["byteLength"] = size.clone();
+        fs::write(&input, doc.to_string()).unwrap();
+        let err = convert(&input, &out, Options::default()).unwrap_err();
+        assert!(err.contains("buffer"), "{size}: {err}");
+        assert_eq!(fs::read(&out).unwrap(), b"previous");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unused_views_cannot_reach_the_next_buffer_after_repacking() {
+    let (dir, mut doc) = source("buffer-boundary");
+    let input = dir.join("source.gltf");
+    let out = dir.join("packed.glb");
+    fs::write(&out, b"previous").unwrap();
+    fs::write(dir.join("other.bin"), b"ABCD").unwrap();
+    doc["buffers"].as_array_mut().unwrap().push(json!({"uri":"other.bin","byteLength":4}));
+    // An extension may use a view even when the ordinary model reader does not.
+    doc["bufferViews"].as_array_mut().unwrap().push(json!({"buffer":0,"byteOffset":88,"byteLength":4}));
+    fs::write(&input, doc.to_string()).unwrap();
+    let err = convert(&input, &out, Options::default()).unwrap_err();
+    assert!(err.contains("bufferView"), "{err}");
+    assert_eq!(fs::read(&out).unwrap(), b"previous");
+    fs::remove_dir_all(dir).unwrap();
+}

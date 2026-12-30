@@ -1,6 +1,7 @@
 //! Scenes of finished models: the .rz ones built once and kept, all put into the written file, and the script's
 //! `film` lines handed to `reze film`.
 
+use std::collections::{hash_map::Entry, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -20,14 +21,40 @@ pub fn join(glb: &[u8], models: &[ModelAt], out: &mut impl Write) -> Result<(u64
     reze_export::models::join(glb, &all, out)
 }
 
-/// How many of each name, in the order of the script: `6 placed models (post, 5 x stool)`.
+/// Prefer the short name. When two files share it, show the path from the
+/// script, or the first node if the same relative path meant different files.
+fn labels(models: &[ModelAt]) -> HashMap<&Path, &str> {
+    let mut unique = HashMap::new();
+    for m in models {
+        let file = Some(m.file.as_path());
+        for name in [m.called.as_str(), m.asked.as_str()] {
+            let owner = unique.entry(name).or_insert(file);
+            if *owner != file { *owner = None; }
+        }
+    }
+    let mut names = HashMap::new();
+    for m in models {
+        names.entry(m.file.as_path()).or_insert_with(|| {
+            if unique[m.called.as_str()].is_some() { m.called.as_str() }
+            else if unique[m.asked.as_str()].is_some() { m.asked.as_str() }
+            else { m.node.as_str() }
+        });
+    }
+    names
+}
+
+/// How many of each file, in the order of the script: `6 placed models (post, 5 x stool)`.
 pub fn whole(models: &[ModelAt]) -> String {
+    let labels = labels(models);
+    let mut order = HashMap::new();
     let mut names: Vec<(&str, usize)> = Vec::new();
     for m in models {
-        match names.iter_mut().find(|n| n.0 == m.called) {
-            Some(n) => n.1 += 1,
-            None => names.push((&m.called, 1)),
-        }
+        let file = m.file.as_path();
+        let at = order.entry(file).or_insert_with(|| {
+            names.push((labels[file], 0));
+            names.len() - 1
+        });
+        names[*at].1 += 1;
     }
     let list: Vec<String> = names.iter().map(|(n, k)| if *k == 1 { n.to_string() } else { format!("{k} x {n}") }).collect();
     format!("{} placed model{} ({})", models.len(), if models.len() == 1 { "" } else { "s" }, list.join(", "))
@@ -45,7 +72,7 @@ pub fn stop(models: &[ModelAt]) -> Result<(), String> {
 /// What the header of a model's file tells about one copy of it.
 pub struct Stood {
     pub called: String,
-    node: String,
+    model: usize,
     /// The first copy of its file.
     pub first: bool,
     pub triangles: usize,
@@ -61,8 +88,8 @@ pub struct Stood {
 }
 
 /// The turned boxes and triangles of the nodes from `i` down.
-struct Walk<'a> {
-    j: &'a Value,
+#[derive(Default)]
+struct Walk {
     boxes: Vec<(DMat4, DVec3, DVec3)>,
     triangles: usize,
     lamps: usize,
@@ -78,9 +105,9 @@ fn local(n: &Value) -> DMat4 {
     DMat4::from_scale_rotation_translation(three("scale", 1.0), q.normalize(), three("translation", 0.0))
 }
 
-impl Walk<'_> {
-    fn down(&mut self, i: usize, above: DMat4, deep: usize) -> Result<(), String> {
-        let (j, n) = (self.j, &self.j["nodes"][i]);
+impl Walk {
+    fn down(&mut self, j: &Value, i: usize, above: DMat4, deep: usize) -> Result<(), String> {
+        let n = &j["nodes"][i];
         if deep > 256 {
             return Err("its nodes go in a circle".into());
         }
@@ -102,7 +129,10 @@ impl Walk<'_> {
             };
             let end = |key: &str| -> Result<DVec3, String> {
                 let at = |k: usize| points[key][k].as_f64().ok_or("the file does not say how big its shapes are");
-                Ok(DVec3::new(at(0)?, at(1)?, at(2)?) / by)
+                let p = DVec3::new(at(0)?, at(1)?, at(2)?) / by;
+                // glTF maps both -128 and -127 to -1 for normalized bytes,
+                // likewise -32768 and -32767 for shorts. Keep raw values exact.
+                Ok(if by == 1.0 { p } else { p.max(DVec3::NEG_ONE) })
             };
             self.boxes.push((m, end("min")?, end("max")?));
             let corners = p["indices"].as_u64().map_or(points, |k| &j["accessors"][k as usize])["count"].as_u64().unwrap_or(0) as usize;
@@ -113,18 +143,21 @@ impl Walk<'_> {
             };
         }
         for c in n["children"].as_array().into_iter().flatten().filter_map(Value::as_u64) {
-            self.down(c as usize, m, deep + 1)?;
+            self.down(j, c as usize, m, deep + 1)?;
         }
         Ok(())
     }
 
     fn around(&self, place: DMat4) -> (DVec3, DVec3) {
         let none = (DVec3::INFINITY, DVec3::NEG_INFINITY);
-        self.boxes.iter().fold(none, |b, (m, lo, hi)| (0..8).fold(b, |b, k| {
-            let p = DVec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
-            let p = (place * *m).transform_point3(p);
-            (b.0.min(p), b.1.max(p))
-        }))
+        self.boxes.iter().fold(none, |b, (m, lo, hi)| {
+            let placed = place * *m;
+            (0..8).fold(b, |b, k| {
+                let p = DVec3::new(if k & 1 == 0 { lo.x } else { hi.x }, if k & 2 == 0 { lo.y } else { hi.y }, if k & 4 == 0 { lo.z } else { hi.z });
+                let p = placed.transform_point3(p);
+                (b.0.min(p), b.1.max(p))
+            })
+        })
     }
 
     fn exact(&self, place: DMat4) -> bool {
@@ -135,33 +168,65 @@ impl Walk<'_> {
     }
 }
 
-/// Size and triangles of every placed model, from the file headers; no shape is opened.
-pub fn stood(store: &SceneStore, models: &[ModelAt]) -> Result<Vec<Stood>, String> {
-    let mut seen: Vec<(&Path, Value)> = Vec::new();
-    models.iter().map(|m| {
-        let fail = |e: String| format!("line {}: model '{}': {e}", m.line, m.asked);
-        let first = !seen.iter().any(|s| s.0 == m.file);
-        if first {
-            let mut file = std::fs::File::open(&m.file).map_err(|e| fail(e.to_string()))?;
-            seen.push((&m.file, reze_export::models::head(&mut file).map_err(fail)?.0));
-        }
-        let j = &seen.iter().find(|s| s.0 == m.file).ok_or_else(|| fail("it is gone".into()))?.1;
+/// Header geometry shared by all copies of one file. Keep the separate
+/// primitive boxes, since rotating their union can add empty space.
+struct Geometry {
+    walk: Walk,
+    lo: DVec3,
+    hi: DVec3,
+    aligned: bool,
+    meshes: usize,
+    nodes: usize,
+}
+
+impl Geometry {
+    fn read(path: &Path) -> Result<Self, String> {
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let j = reze_export::models::head(&mut file)?.0;
         let all = |key: &str| j[key].as_array().map_or(0, Vec::len);
-        let below: std::collections::HashSet<u64> = j["nodes"].as_array().into_iter().flatten()
-            .flat_map(|n| n["children"].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
         let roots: Vec<u64> = match j["scenes"][j["scene"].as_u64().unwrap_or(0) as usize]["nodes"].as_array() {
             Some(a) => a.iter().filter_map(Value::as_u64).collect(),
-            None => (0..all("nodes") as u64).filter(|i| !below.contains(i)).collect(),
+            None => {
+                let below: std::collections::HashSet<u64> = j["nodes"].as_array().into_iter().flatten()
+                    .flat_map(|n| n["children"].as_array().into_iter().flatten().filter_map(Value::as_u64)).collect();
+                (0..all("nodes") as u64).filter(|i| !below.contains(i)).collect()
+            }
         };
-        let mut walk = Walk { j, boxes: Vec::new(), triangles: 0, lamps: 0 };
+        let mut walk = Walk::default();
         for r in roots {
-            walk.down(r as usize, DMat4::IDENTITY, 0).map_err(fail)?;
+            walk.down(&j, r as usize, DMat4::IDENTITY, 0)?;
         }
+        let (lo, hi) = walk.around(DMat4::IDENTITY);
+        let aligned = walk.exact(DMat4::IDENTITY);
+        Ok(Self { walk, lo, hi, aligned, meshes: all("meshes"), nodes: all("nodes") })
+    }
+
+    fn placed(&self, place: DMat4) -> (DVec3, DVec3, bool) {
+        let shift = place.w_axis.truncate();
+        if place == DMat4::from_translation(shift) {
+            return (self.lo + shift, self.hi + shift, self.aligned);
+        }
+        let (lo, hi) = self.walk.around(place);
+        (lo, hi, self.walk.exact(place))
+    }
+}
+
+/// Size and triangles of every placed model, from the file headers; no shape is opened.
+pub fn stood(store: &SceneStore, models: &[ModelAt]) -> Result<Vec<Stood>, String> {
+    let mut seen = HashMap::new();
+    let labels = labels(models);
+    models.iter().enumerate().map(|(model, m)| {
+        let fail = |e: String| format!("line {}: model '{}': {e}", m.line, m.asked);
+        let (geometry, first) = match seen.entry(m.file.as_path()) {
+            Entry::Vacant(slot) => (slot.insert(Geometry::read(&m.file).map_err(fail)?), true),
+            Entry::Occupied(slot) => (slot.into_mut(), false),
+        };
         let place = reze_mcp::measure::world(store, &m.node);
-        let ((lo, hi), (a, b)) = (walk.around(place), walk.around(DMat4::IDENTITY));
+        let (lo, hi, exact) = geometry.placed(place);
         Ok(Stood {
-            called: m.called.clone(), node: m.node.clone(), first, triangles: walk.triangles, meshes: all("meshes"), nodes: all("nodes"),
-            lamps: walk.lamps, lo: lo.into(), hi: hi.into(), exact: walk.exact(place), own: (b - a).max(DVec3::ZERO),
+            called: labels[m.file.as_path()].into(), model, first, triangles: geometry.walk.triangles,
+            meshes: geometry.meshes, nodes: geometry.nodes, lamps: geometry.walk.lamps,
+            lo: lo.into(), hi: hi.into(), exact, own: (geometry.hi - geometry.lo).max(DVec3::ZERO),
         })
     }).collect()
 }
@@ -174,7 +239,10 @@ pub fn measure(store: &SceneStore, models: &[ModelAt], ask: &Value) -> Result<St
     let mut all = stood(store, models)?;
     let part = ask["part"].as_str();
     if let Some(p) = part {
-        all.retain(|s| s.called == p || s.node == p || s.node.strip_prefix(p).is_some_and(|r| r.starts_with(&format!("_{}_", s.called))));
+        all.retain(|s| {
+            let m = &models[s.model];
+            s.called == p || m.called == p || m.node == p || m.node.strip_prefix(p).is_some_and(|r| r.starts_with(&format!("_{}_", m.called)))
+        });
         if all.is_empty() {
             return reze_mcp::measure::measure(store, ask);
         }
@@ -184,10 +252,17 @@ pub fn measure(store: &SceneStore, models: &[ModelAt], ask: &Value) -> Result<St
     if part.is_none() {
         out.push(format!("whole: {}", boxes_text(Some(store), &boxes(&all.iter().collect::<Vec<_>>()))));
     }
-    let mut names: Vec<&str> = Vec::new();
-    all.iter().for_each(|s| if !names.contains(&s.called.as_str()) { names.push(&s.called) });
-    for name in names {
-        let of: Vec<&Stood> = all.iter().filter(|s| s.called == name).collect();
+    let mut order = HashMap::new();
+    let mut groups: Vec<Vec<&Stood>> = Vec::new();
+    for s in &all {
+        let at = order.entry(models[s.model].file.as_path()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[*at].push(s);
+    }
+    for of in groups {
+        let name = &of[0].called;
         let size = of[0].own.to_array().map(|x| format!("{}", (x * 1e4).round() / 1e4)).join(" ");
         let copies = if of.len() > 1 { format!("{} copies of a model {size}, together ", of.len()) } else { String::new() };
         let turned = if of.iter().all(|s| s.exact) { "" } else { "; turned, so the real size may be a little less" };
@@ -393,6 +468,32 @@ pub fn film(args: &[String], compile: fn(&Path) -> Result<Vec<u8>, String>) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_normalized_bounds_include_the_most_negative_position() {
+        for (kind, normalized, low, high, first, last) in [
+            (5120, true, -128, 127, -1.0, 1.0),
+            (5122, true, -32768, 32767, -1.0, 1.0),
+            (5121, true, 0, 255, 0.0, 1.0),
+            (5123, true, 0, 65535, 0.0, 1.0),
+            (5120, false, -128, 127, -128.0, 127.0),
+            (5126, false, -3, 2, -3.0, 2.0),
+        ] {
+            let j = json!({
+                "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "accessors": [{"componentType": kind, "normalized": normalized, "count": 3,
+                    "min": [low, low, high], "max": [high, low, high]}]
+            });
+            let mut walk = Walk::default();
+            walk.down(&j, 0, DMat4::IDENTITY, 0).unwrap();
+            assert_eq!(
+                walk.around(DMat4::IDENTITY),
+                (DVec3::new(first, first, last), DVec3::new(last, first, last)),
+                "{kind} normalized={normalized}"
+            );
+        }
+    }
 
     #[test]
     fn film_lines_go_first_and_typed_options_win() {

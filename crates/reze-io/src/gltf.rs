@@ -1,5 +1,7 @@
 //! .glb and .gltf: read into a Model, or repack into one .glb without losing anything.
 
+mod meshopt;
+
 use std::{borrow::Cow, path::{Path,PathBuf,Component},collections::HashMap,io::Read};
 
 mod basis;
@@ -7,9 +9,14 @@ mod instances;
 
 use glam::DMat4;
 use rayon::prelude::*;
+use reze_types::{ImportedSampler, ImportedTextureRole as Role, ImportedTextureTransform};
 use serde_json::{json, Value};
 
-use crate::{image_mime, map, Channel, Clip, Material, Mesh, Model, Node, Options, Prim, Skin, Up};
+use crate::{image_mime, map, Clip, Material, Mesh, Model, Node, Options, Prim, Skin, Up};
+
+mod animation;
+
+const QUANT: &str = "KHR_mesh_quantization";
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
@@ -34,7 +41,11 @@ fn chunks(b: &[u8]) -> Result<(&[u8], &[u8]), String> {
 }
 
 fn base64(text: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    base64_prefix(text, usize::MAX)
+}
+
+fn base64_prefix(text: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((text.len() / 4 * 3).min(limit));
     let (mut acc, mut bits) = (0u32, 0);
     for c in text.bytes() {
         let v = match c {
@@ -50,15 +61,24 @@ fn base64(text: &str) -> Result<Vec<u8>, String> {
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push((acc >> bits) as u8);
+            if out.len() < limit {
+                out.push((acc >> bits) as u8);
+            }
         }
     }
     Ok(out)
 }
 
 fn uri_bytes(uri: &str, dir: &Path) -> Result<Vec<u8>, String> {
+    read_uri(uri, dir, None)
+}
+
+/// Images use the entire resource. A buffer can occupy just the first
+/// byteLength bytes of a larger file, even when stored in a data URI.
+fn read_uri(uri: &str, dir: &Path, limit: Option<usize>) -> Result<Vec<u8>, String> {
     if let Some(rest) = uri.strip_prefix("data:") {
-        return base64(rest.split_once("base64,").ok_or("only base64 data URIs are read")?.1);
+        let data = rest.split_once("base64,").ok_or("only base64 data URIs are read")?.1;
+        return base64_prefix(data, limit.unwrap_or(usize::MAX));
     }
     let bytes = uri.as_bytes();
     let mut name = Vec::with_capacity(bytes.len());
@@ -69,13 +89,26 @@ fn uri_bytes(uri: &str, dir: &Path) -> Result<Vec<u8>, String> {
         i += if hex.is_some() { 3 } else { 1 };
     }
     let name = String::from_utf8_lossy(&name).into_owned();
-    reze_files::used(dir.join(&name));
-    std::fs::read(dir.join(&name)).map_err(|e| format!("cannot read '{name}' used by the file: {e}"))
+    let path = dir.join(&name);
+    reze_files::used(&path);
+    let data = match limit {
+        Some(n) => std::fs::File::open(&path).and_then(|f| {
+            let mut bytes = Vec::new();
+            let capacity = f.metadata()?.len().min(n as u64) as usize;
+            bytes.try_reserve_exact(capacity).map_err(std::io::Error::other)?;
+            f.take(n as u64).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }),
+        None => std::fs::read(&path),
+    };
+    data.map_err(|e| format!("cannot read '{name}' used by the file: {e}"))
 }
 
 struct Doc<'a> {
     root: Value,
     buffers: Vec<Cow<'a, [u8]>>,
+    // Indexed by bufferView, independent of the uncompressed fallback address.
+    unpacked: Vec<Option<Vec<u8>>>,
 }
 
 fn open<'a>(file: &'a [u8], path: &Path) -> Result<Doc<'a>, String> {
@@ -84,17 +117,33 @@ fn open<'a>(file: &'a [u8], path: &Path) -> Result<Doc<'a>, String> {
     let root: Value = serde_json::from_slice(json).map_err(|e| format!("bad JSON: {e}"))?;
     let mut buffers = Vec::new();
     for (i, b) in root["buffers"].as_array().into_iter().flatten().enumerate() {
+        let n = b["byteLength"].as_u64().and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("buffer {i} has no valid byteLength"))?;
+        let short = || format!("buffer {i} is shorter than its declared byteLength {n}");
         buffers.push(match b["uri"].as_str() {
-            Some(uri) => Cow::Owned(uri_bytes(uri, dir)?),
-            None if i == 0 => Cow::Borrowed(bin),
+            Some(uri) => {
+                let data = read_uri(uri, dir, Some(n))?;
+                if data.len() != n {
+                    return Err(short());
+                }
+                Cow::Owned(data)
+            }
+            None if meshopt::placeholder(&root, i, file.starts_with(b"glTF")) => Cow::Borrowed(&bin[..0]),
+            None if i == 0 => Cow::Borrowed(bin.get(..n).ok_or_else(short)?),
             None => return Err(format!("buffer {i} has no data")),
         });
     }
-    Ok(Doc { root, buffers })
+    let mut remaining = CAPTURE_BYTES;
+    let unpacked = meshopt::unpack(&root, &buffers, file.starts_with(b"glTF"), &mut remaining)?;
+    Ok(Doc { root, buffers, unpacked })
 }
 
 fn view<'a>(doc: &'a Doc, index: &Value) -> Result<(&'a [u8], usize), String> {
-    let v = &doc.root["bufferViews"][index.as_u64().ok_or("an accessor has no data")? as usize];
+    let i = index.as_u64().ok_or("an accessor has no data")? as usize;
+    let v = &doc.root["bufferViews"][i];
+    if let Some(Some(bytes)) = doc.unpacked.get(i) {
+        return Ok((bytes, v["byteStride"].as_u64().unwrap_or(0) as usize));
+    }
     let buffer = doc.buffers.get(v["buffer"].as_u64().unwrap_or(0) as usize).ok_or("missing buffer")?;
     let from = v["byteOffset"].as_u64().unwrap_or(0) as usize;
     let len = v["byteLength"].as_u64().ok_or("missing bufferView")? as usize;
@@ -238,6 +287,25 @@ where
     }
 }
 
+/// Signed integer components round independently. Restore the unit vector
+/// even for a mesh without a node transform, keeping tangent handedness.
+fn directions<const N: usize>(doc: &Doc, index: &Value) -> Result<Vec<[f32; N]>, String>
+where
+    [f32; N]: bytemuck::Pod,
+{
+    let mut values = vec_of::<N>(doc, index)?;
+    if let Some(i) = index.as_u64() {
+        let a = &doc.root["accessors"][i as usize];
+        if matches!(a["componentType"].as_u64(), Some(5120 | 5122)) && a["normalized"] == true {
+            for v in &mut values {
+                let n = glam::Vec3::new(v[0], v[1], v[2]).normalize_or_zero();
+                v[..3].copy_from_slice(&n.to_array());
+            }
+        }
+    }
+    Ok(values)
+}
+
 /// Only unsigned components have a valid decoding in `integer`. Check the
 /// accessor before interpreting its bytes, including data supplied sparsely.
 fn unsigned_stream(doc: &Doc, index: &Value, name: &str, shape: &str, allowed: &[u64]) -> Result<(), String> {
@@ -294,11 +362,11 @@ fn primitive(doc: &Doc, p: &Value) -> Result<Option<Prim>, String> {
     indices.truncate(indices.len() / 3 * 3);
     Ok(Some(Prim {
         positions,
-        normals: vec_of(doc, &at["NORMAL"])?,
+        normals: directions(doc, &at["NORMAL"])?,
         uvs: vec_of(doc, &at["TEXCOORD_0"])?,
         uvs1: vec_of(doc, &at["TEXCOORD_1"])?,
         colors,
-        tangents: vec_of(doc, &at["TANGENT"])?,
+        tangents: directions(doc, &at["TANGENT"])?,
         joints,
         weights: vec_of(doc, &at["WEIGHTS_0"])?,
         indices,
@@ -311,6 +379,44 @@ fn numbers<const N: usize>(v: &Value, or: [f64; N]) -> [f64; N] {
         Some(a) if a.len() == N => std::array::from_fn(|i| a[i].as_f64().unwrap_or(or[i])),
         _ => or,
     }
+}
+
+fn texture_sampler(root: &Value, info: &Value) -> Option<ImportedSampler> {
+    let texture = &root["textures"][info["index"].as_u64()? as usize];
+    let sampler = &root["samplers"][texture["sampler"].as_u64()? as usize];
+    let field = |k: &str| u32::try_from(sampler[k].as_u64()?).ok();
+    let wrap = |k| field(k).filter(|w| matches!(w, 10497 | 33071 | 33648)).unwrap_or(10497);
+    sampler.is_object().then(|| ImportedSampler {
+        wrap_s: wrap("wrapS"),
+        wrap_t: wrap("wrapT"),
+        min_filter: field("minFilter").filter(|n| matches!(n, 9728 | 9729 | 9984..=9987)),
+        mag_filter: field("magFilter").filter(|n| matches!(n, 9728 | 9729)),
+    })
+}
+
+fn texture_transform(info: &Value) -> Option<ImportedTextureTransform> {
+    let t = &info["extensions"]["KHR_texture_transform"];
+    if !t.is_object() {
+        return None;
+    }
+    let offset = numbers(&t["offset"], [0.0; 2]).map(|v| v as f32);
+    let scale = numbers(&t["scale"], [1.0; 2]).map(|v| v as f32);
+    let rotation = t["rotation"].as_f64().unwrap_or(0.0) as f32;
+    let tex_coord = t["texCoord"].as_u64().and_then(|n| n.try_into().ok());
+    if !rotation.is_finite() || !offset.into_iter().chain(scale).all(f32::is_finite) {
+        return None;
+    }
+    Some(ImportedTextureTransform { offset, scale, rotation, tex_coord })
+}
+
+fn clearcoat(m: &Value) -> Option<reze_types::ClearcoatDef> {
+    let c = m["extensions"]["KHR_materials_clearcoat"].as_object()?;
+    // A factor multiplying a texture is not a uniform coat.
+    if ["clearcoatTexture", "clearcoatRoughnessTexture", "clearcoatNormalTexture"].iter().any(|k| c.contains_key(*k)) {
+        return None;
+    }
+    let value = |k| c.get(k).and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    Some(reze_types::ClearcoatDef { factor: value("clearcoatFactor"), roughness: value("clearcoatRoughnessFactor") })
 }
 
 fn name(v: &Value, what: &str, i: usize) -> String {
@@ -331,24 +437,29 @@ pub(super) enum Use {
 }
 
 pub(super) fn load(path: &Path, options: Options, usage: Use) -> Result<Model, String> {
-    let file = map(path)?;
-    let doc = open(&file, path)?;
-    let (mut model, _) = read_model(&doc, path, options, file.starts_with(b"glTF"), false, usage)?;
+    let (mut model, root) = load_document(path, options, usage)?;
     if usage == Use::Rebuild {
-        model.warnings.extend(left_out(&doc.root));
+        model.warnings.extend(left_out(&root));
     }
     Ok(model)
 }
 
-/// Static import places the default scene (first scene when unspecified).
+/// Keep the source document available for writers that can carry extra material fields.
+pub(super) fn load_document(path: &Path, options: Options, usage: Use) -> Result<(Model, Value), String> {
+    let file = map(path)?;
+    let doc = open(&file, path)?;
+    let (model, _) = read_model(&doc, path, options, file.starts_with(b"glTF"), false, usage)?;
+    Ok((model, doc.root))
+}
+
+/// Import places the default scene (first scene when unspecified).
 /// Follow ordinary child edges. Detached MSFT_lod alternatives stay out
 /// unless the scene explicitly places them.
 /// Keep the source indices and mesh table for validation and repacking.
-fn select_static_scene(root: &Value, model: &mut Model) -> Result<(), String> {
+fn select_scene(root: &Value, model: &mut Model) -> Result<(), String> {
     let scenes = list(root, "scenes");
-    // Files without a scene graph retain the loose-mesh fallback. Animated
-    // graphs need the original mesh bindings for skins and weight channels.
-    if scenes.is_empty() || model.nodes.is_empty() || !model.skins.is_empty() || !model.clips.is_empty() {
+    // Files without a scene graph retain the loose-mesh fallback.
+    if scenes.is_empty() || model.nodes.is_empty() {
         return Ok(());
     }
     let index = |v: &Value| v.as_u64().and_then(|i| usize::try_from(i).ok());
@@ -376,12 +487,10 @@ fn select_static_scene(root: &Value, model: &mut Model) -> Result<(), String> {
             stack.push(index(child).ok_or("bad child index")?);
         }
     }
-    let mesh_count = model.meshes.len();
-    for (node, placed) in model.nodes.iter_mut().zip(active) {
-        // Leave an invalid binding for Model::check, even outside the scene.
-        if !placed && node.mesh.is_some_and(|m| m < mesh_count) {
-            node.mesh = None;
-        }
+    // Keep the original bindings even for inactive nodes. An animation
+    // may address their weights and a skin can depend on their transforms.
+    if active.contains(&false) {
+        model.scene_nodes = active;
     }
     Ok(())
 }
@@ -394,7 +503,7 @@ fn read_model(doc: &Doc<'_>, path: &Path, options: Options, is_glb: bool, strict
     let root = &doc.root;
     let dir = path.parent().unwrap_or(Path::new("."));
     for required in list(root, "extensionsRequired") {
-        if matches!(required.as_str(), Some("EXT_meshopt_compression" | "KHR_draco_mesh_compression")) {
+        if required == "KHR_draco_mesh_compression" {
             return Err(format!("{required} is not read; export without compression"));
         }
     }
@@ -435,18 +544,36 @@ fn read_model(doc: &Doc<'_>, path: &Path, options: Options, is_glb: bool, strict
             base_color: numbers(&pbr["baseColorFactor"], [1.0; 4]).map(|v| v as f32),
             metallic: pbr["metallicFactor"].as_f64().unwrap_or(1.0) as f32,
             roughness: pbr["roughnessFactor"].as_f64().unwrap_or(1.0) as f32,
+            clearcoat: clearcoat(m),
             emissive: numbers(&m["emissiveFactor"], [0.0; 3]).map(|v| (v * glow) as f32),
             alpha: match m["alphaMode"].as_str() {
                 Some("MASK") => "MASK",
                 Some("BLEND") => "BLEND",
                 _ => "OPAQUE",
             },
+            alpha_cutoff: m["alphaCutoff"].as_f64().unwrap_or(0.5).clamp(0.0, f32::MAX as f64) as f32,
             double_sided: m["doubleSided"].as_bool().unwrap_or(false),
             base_texture: texture(&pbr["baseColorTexture"]),
             metal_rough_texture: texture(&pbr["metallicRoughnessTexture"]),
             normal_texture: texture(&m["normalTexture"]),
+            normal_scale: m["normalTexture"]["scale"].as_f64().unwrap_or(1.0).clamp(f32::MIN as f64, f32::MAX as f64) as f32,
             emissive_texture: texture(&m["emissiveTexture"]),
             occlusion_texture: texture(&m["occlusionTexture"]),
+            texture_settings: [
+                (Role::BaseColor, &pbr["baseColorTexture"]),
+                (Role::MetallicRoughness, &pbr["metallicRoughnessTexture"]),
+                (Role::Normal, &m["normalTexture"]),
+                (Role::Emissive, &m["emissiveTexture"]),
+                (Role::Occlusion, &m["occlusionTexture"]),
+            ].into_iter().filter_map(|(role, info)| {
+                texture(info)?;
+                let sampler = texture_sampler(root, info);
+                let transform = texture_transform(info);
+                let tex_coord = info["texCoord"].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0);
+                (tex_coord != 0 || sampler.is_some() || transform.is_some())
+                    .then_some(crate::TextureSettings { role, tex_coord, sampler, transform })
+            }).collect(),
+            occlusion_strength: m["occlusionTexture"]["strength"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
         });
     }
     model.meshes = list(root, "meshes")
@@ -494,31 +621,15 @@ fn read_model(doc: &Doc<'_>, path: &Path, options: Options, is_glb: bool, strict
     }
     for (i, a) in list(root, "animations").iter().enumerate() {
         let mut channels = Vec::new();
-        for c in list(a, "channels") {
-            let sampler = &a["samplers"][c["sampler"].as_u64().ok_or("animation channel without sampler")? as usize];
-            let Some(node) = c["target"]["node"].as_u64() else { continue };
-            let (path, width) = match c["target"]["path"].as_str() {
-                Some("translation") => ("translation", 3),
-                Some("rotation") => ("rotation", 4),
-                Some("scale") => ("scale", 3),
-                Some("weights") => ("weights", 1),
-                _ => continue,
-            };
-            channels.push(Channel {
-                node: node as usize,
-                path,
-                interpolation: match sampler["interpolation"].as_str() {
-                    Some("STEP") => "STEP",
-                    Some("CUBICSPLINE") => "CUBICSPLINE",
-                    _ => "LINEAR",
-                },
-                times: floats(&doc, &sampler["input"], 1)?,
-                values: floats(&doc, &sampler["output"], width)?,
-            });
+        for (j, c) in list(a, "channels").iter().enumerate() {
+            let channel = animation::channel(doc, a, c).map_err(|e| format!("animation {i} channel {j}: {e}"))?;
+            if let Some(channel) = channel {
+                channels.push(channel);
+            }
         }
         model.clips.push(Clip { name: name(a, "clip", i), channels });
     }
-    select_static_scene(root, &mut model)?;
+    select_scene(root, &mut model)?;
     instances::place(doc, &mut model, usage)?;
     if let Some(unit) = options.unit {
         model.units = format!("glTF scaled by {unit}");
@@ -568,13 +679,40 @@ pub(super) fn repack(input: &Path, output: &Path, options: Options) -> Result<Mo
     }
     let mut parts = Vec::new();
     let mut len = 0;
-    let starts: Vec<_> = doc.buffers.into_iter().map(|b| append(&mut parts, &mut len, b)).collect();
-    for v in root["bufferViews"].as_array_mut().into_iter().flatten() {
+    let ranges: Vec<_> = doc.buffers.into_iter().map(|b| {
+        let size = b.len() as u64;
+        (append(&mut parts, &mut len, b), size)
+    }).collect();
+    for v in root["bufferViews"].as_array().into_iter().flatten() {
+        // A compressed view names its real bytes in its extension; the
+        // buffer it falls back to may hold nothing at all.
+        let packed = ["EXT_meshopt_compression", "KHR_meshopt_compression"].iter().find_map(|n| v["extensions"].get(n));
+        let v = packed.unwrap_or(v);
         let b = v["buffer"].as_u64().unwrap_or(0) as usize;
-        let from = v["byteOffset"].as_u64().unwrap_or(0) as usize;
-        v["byteOffset"] = json!(starts.get(b).ok_or("missing buffer")? + from);
-        v["buffer"] = json!(0);
+        let &(_, size) = ranges.get(b).ok_or("missing buffer")?;
+        let from = v["byteOffset"].as_u64().unwrap_or(0);
+        let bytes = v["byteLength"].as_u64().ok_or("missing bufferView byteLength")?;
+        // Extension-only views can escape ordinary mesh reads. Never relocate
+        // one into the next buffer or alignment padding.
+        if from.checked_add(bytes).is_none_or(|end| end > size) {
+            return Err(fail("bufferView past the end of its buffer".into()));
+        }
     }
+    let starts: Vec<usize> = ranges.iter().map(|r| r.0).collect();
+    for v in root["bufferViews"].as_array_mut().into_iter().flatten() {
+        // Only compressed views need a second address and placeholder table.
+        if !doc.unpacked.is_empty() && meshopt::codec(v)?.is_some() {
+            continue;
+        }
+        let b = v["buffer"].as_u64().unwrap_or(0) as usize;
+        let start = *starts.get(b).ok_or("missing buffer")?;
+        meshopt::move_range(v, 0, start)?;
+    }
+    let placeholders = if doc.unpacked.is_empty() {
+        Vec::new()
+    } else {
+        meshopt::relocate(&mut root, &starts, file.starts_with(b"glTF"))?
+    };
     let count = root["images"].as_array().map_or(0, Vec::len);
     for i in 0..count {
         if !root["images"][i]["uri"].is_string() {
@@ -597,7 +735,9 @@ pub(super) fn repack(input: &Path, output: &Path, options: Options) -> Result<Mo
         image.insert("mimeType".into(), json!(mime));
     }
     if len > 0 {
-        root["buffers"] = json!([{"byteLength": len}]);
+        let mut buffers = vec![json!({"byteLength":len})];
+        buffers.extend(placeholders);
+        root["buffers"] = Value::Array(buffers);
     }
     crate::write::write_chunks(output, &root, &parts, len)?;
     Ok(model)
@@ -683,7 +823,7 @@ impl CaptureFiles{
 }
 fn captured_doc<'a>(file:&'a[u8],is_glb:bool,files:&mut CaptureFiles)->Result<Doc<'a>,String>{
     let (json,bin)=if is_glb{strict_chunks(file)?}else{(file,&file[..0])};
-    let root=reze_types::imported::parse_unique_json(json)?;
+    let mut root=reze_types::imported::parse_unique_json(json)?;
     let mut buffers=Vec::new();
     if let Some(bs)=root.get("buffers"){
         for (i,b) in bs.as_array().ok_or("buffers must be array")?.iter().enumerate(){
@@ -693,6 +833,7 @@ fn captured_doc<'a>(file:&'a[u8],is_glb:bool,files:&mut CaptureFiles)->Result<Do
                     let u=u.as_str().ok_or("buffer URI must be string")?;let (_,mut b)=files.uri(u)?;
                     if n>b.len(){return Err(format!("buffer {i} shorter than declared length"))}b.truncate(n);Cow::Owned(b)
                 },
+                None if meshopt::placeholder(&root, i, is_glb) => Cow::Borrowed(&bin[..0]),
                 None if i==0&&is_glb=>{
                     if n>bin.len()||bin.len()-n>3{return Err("GLB BIN length disagrees with buffer".into())}
                     Cow::Borrowed(&bin[..n])
@@ -702,7 +843,11 @@ fn captured_doc<'a>(file:&'a[u8],is_glb:bool,files:&mut CaptureFiles)->Result<Do
             buffers.push(data);
         }
     }
-    Ok(Doc{root,buffers})
+    let unpacked = meshopt::unpack(&root, &buffers, is_glb, &mut files.remaining)?;
+    if !unpacked.is_empty() {
+        meshopt::consumed(&mut root);
+    }
+    Ok(Doc { root, buffers, unpacked })
 }
 fn capture_image(doc:&Doc<'_>,files:&mut CaptureFiles,index:usize,image:&Value)->Result<(String,Vec<u8>),String>{
     let explicit=image.get("mimeType").map(|v|v.as_str().ok_or("image mimeType must be string")).transpose()?;
@@ -740,6 +885,19 @@ fn strict_static_geometry(root:&Value,model:&Model,materials:&[reze_types::Mater
     }}
     Ok(())
 }
+
+// This reader decodes quantized attributes and expands instances. Keep
+// the shared material parser strict for callers without geometry support.
+fn consume_geometry_requirements(root: &mut Value) {
+    for name in [QUANT, instances::EXT] {
+        if list(root, "extensionsUsed").iter().any(|v| v == name) {
+            if let Some(required) = root.get_mut("extensionsRequired").and_then(Value::as_array_mut) {
+                required.retain(|s| s != name);
+            }
+        }
+    }
+}
+
 /// The materials of a .glb or .gltf with every setting they have, in file order. Points without
 /// normals are fine here, since a reader can make them; a missing second UV set is not.
 pub fn full_materials(path: &Path) -> Result<Vec<reze_types::MaterialDef>, String> {
@@ -749,6 +907,7 @@ pub fn full_materials(path: &Path) -> Result<Vec<reze_types::MaterialDef>, Strin
     let mut files = CaptureFiles { root, remaining: CAPTURE_BYTES - file.len(), files: HashMap::new() };
     let doc = captured_doc(&file, file.starts_with(b"glTF"), &mut files)?;
     let mut only = doc.root.clone();
+    consume_geometry_requirements(&mut only);
     let meshes = only.as_object_mut().and_then(|o| o.remove("meshes")).unwrap_or_default();
     let materials = reze_types::imported::parse_materials(&only, |i, v| capture_image(&doc, &mut files, i, v))?;
     for p in meshes.as_array().into_iter().flatten().flat_map(|m| list(m, "primitives")) {
@@ -767,23 +926,50 @@ pub fn full_materials(path: &Path) -> Result<Vec<reze_types::MaterialDef>, Strin
 /// once. Plain legacy material-only imports retain their prior file recipe
 /// and look, while any texture/extension/MASK/UV1 requires immutable capture.
 pub fn capture_script_parts(path:&Path,options:Options)->Result<crate::mesh::ScriptImportParts,String>{
+    capture_script_parts_with_instance_check(path, options, |_, _| Ok(()))
+}
+
+/// Like [`capture_script_parts`], with a memory check before GPU instances
+/// are baked into independent solids. The callback sees the actual placements
+/// and the image bytes held by the captured materials, outside `Model.images`.
+pub fn capture_script_parts_with_instance_check(
+    path: &Path,
+    options: Options,
+    check: impl FnOnce(&Model, usize) -> Result<(), String>,
+) -> Result<crate::mesh::ScriptImportParts, String> {
     if options.unit.is_some_and(|u|!u.is_finite()||u<=0.){return Err("import unit must be positive finite".into())}
     let canonical=path.canonicalize().map_err(|e|format!("cannot open '{}': {e}",path.display()))?;
     let file=read_capture_file(&canonical,CAPTURE_BYTES)?;
     let is_glb=file.starts_with(b"glTF");
     let mut files=CaptureFiles{root:path.parent().ok_or("model has no parent")?.canonicalize().map_err(|e|e.to_string())?,remaining:CAPTURE_BYTES-file.len(),files:HashMap::new()};
-    let doc=captured_doc(&file,is_glb,&mut files)?;
+    let mut doc=captured_doc(&file,is_glb,&mut files)?;
+    consume_geometry_requirements(&mut doc.root);
+    // Each source image is charged once even if several textures use it.
+    let before_images = files.remaining;
     let materials=reze_types::imported::parse_materials(&doc.root,|i,v|capture_image(&doc,&mut files,i,v))?;
     let strict=materials.iter().any(|m|m.imported.is_some()||m.clearcoat.is_some()||matches!(m.alpha_mode,reze_types::AlphaMode::Mask{..}))
         ||list(&doc.root,"meshes").iter().flat_map(|m|list(m,"primitives")).any(|p|p["attributes"].get("TEXCOORD_1").is_some());
     if strict{preflight_capture_geometry(&doc.root,&materials)?;}
     let mut model=model_from_doc(&doc,path,options,is_glb,true)?;
     model.check()?;
+    // Check the same document we will bake, even if the file changed after rig detection.
+    if list(&doc.root, "nodes").iter().any(|n| n["extensions"].get(instances::EXT).is_some()) {
+        check(&model, before_images - files.remaining)?;
+    }
     if strict{
         strict_static_geometry(&doc.root,&model,&materials)?;
         Ok(crate::mesh::ScriptImportParts::Captured(crate::mesh::captured_parts_from_model(&model,&materials)?))
     }else{
-        Ok(crate::mesh::ScriptImportParts::Legacy(crate::mesh::part_materials_from_model(&model)?))
+        let parts = crate::mesh::part_materials_from_model(&model)?;
+        // Only a self-contained GLB without images is identical to a complete
+        // geometry load. Other files need the reader's full dependency list.
+        if is_glb && crate::extension(path) == "glb"
+            && list(&doc.root, "images").is_empty()
+            && list(&doc.root, "buffers").iter().all(|b| b.get("uri").is_none())
+        {
+            crate::mesh::remember_glb(path, options, &file, model);
+        }
+        Ok(crate::mesh::ScriptImportParts::Legacy(parts))
     }
 }
 
@@ -791,6 +977,7 @@ pub fn capture_script_parts(path:&Path,options:Options)->Result<crate::mesh::Scr
 // widths/component types and work sizes before the permissive general reader
 // could allocate or reinterpret malformed accessor data.
 fn preflight_capture_geometry(root:&Value,materials:&[reze_types::MaterialDef])->Result<(),String>{
+    let quantized = list(root, "extensionsUsed").iter().any(|s| s == QUANT);
     let source_label=materials.iter().map(|m|m.id.as_str()).next().unwrap_or("default");
     if list(root,"skins").len()>0||list(root,"animations").len()>0||list(root,"nodes").iter().any(|n|n.get("skin").is_some()){
         return Err(format!("material '{source_label}': textured .rz capture supports static geometry; skin/animation unsupported"))
@@ -865,10 +1052,14 @@ fn preflight_capture_geometry(root:&Value,materials:&[reze_types::MaterialDef])-
                 let ty=a["type"].as_str().ok_or("invalid accessor type")?;
                 let c=a["componentType"].as_u64().ok_or("invalid componentType")?;
                 let norm=a.get("normalized").map(|v|v.as_bool().ok_or("invalid normalized flag")).transpose()?.unwrap_or(false);
+                let float = c == 5126 && !norm;
+                let packed = quantized && matches!(c, 5120..=5123);
+                let direction = float || (packed && norm && matches!(c, 5120 | 5122));
                 let width=match key{
-                    "POSITION"|"NORMAL" if ty=="VEC3"&&c==5126&&!norm=>3,
-                    "TANGENT" if ty=="VEC4"&&c==5126&&!norm=>4,
-                    "TEXCOORD_0"|"TEXCOORD_1" if ty=="VEC2"&&((c==5126&&!norm)||([5121,5123].contains(&c)&&norm))=>2,
+                    "POSITION" if ty=="VEC3" && (float || packed) => 3,
+                    "NORMAL" if ty=="VEC3" && direction => 3,
+                    "TANGENT" if ty=="VEC4" && direction => 4,
+                    "TEXCOORD_0"|"TEXCOORD_1" if ty=="VEC2" && (float || packed || (matches!(c,5121|5123) && norm)) => 2,
                     "COLOR_0" if (ty=="VEC3"||ty=="VEC4")&&((c==5126&&!norm)||([5121,5123].contains(&c)&&norm))=>if ty=="VEC3"{3}else{4},
                     "indices" if ty=="SCALAR"&&[5121,5123,5125].contains(&c)&&!norm=>1,
                     _=>return Err(format!("unsupported {key} accessor type/component")),
@@ -981,6 +1172,7 @@ mod flow_tests {
                 "bufferViews": [{"buffer": 0, "byteLength": 24, "byteStride": 12}]
             }),
             buffers: vec![Cow::Owned(buffer)],
+            unpacked: Vec::new(),
         };
         let actual = arrays::<2>(&strided, &json!(0)).map(|rows| flow_bits(&rows));
         let legacy = flow_legacy_decoded_arrays::<2>(&strided, &json!(0)).map(|rows| flow_bits(&rows));
@@ -990,6 +1182,7 @@ mod flow_tests {
         let malformed = Doc {
             root: json!({"accessors": [{"componentType": 5134, "count": 1}]}),
             buffers: Vec::new(),
+            unpacked: Vec::new(),
         };
         assert_eq!(
             arrays::<2>(&malformed, &json!(0)),

@@ -667,19 +667,9 @@ impl State {
     pub fn box_uv(&mut self, i: usize, k: f64) {
         let v = &self.mesh.v;
         let f = &mut self.mesh.f[i];
-        let n = f.n.abs();
-        let slack = 1e-6 * n.max_element();
-        let (a, b) = if n.x + slack >= n.y && n.x + slack >= n.z {
-            (2, 1)
-        } else if n.y + slack >= n.z {
-            (0, 2)
-        } else {
-            (0, 1)
-        };
+        let projection = super::projection::BoxUv::new(f.n, k);
         for c in f.rings.iter_mut().flatten() {
-            let p = v[c.0 as usize];
-            c.1.tex[0] = p[a] * k;
-            c.1.tex[1] = p[b] * k;
+            c.1.tex[..2].copy_from_slice(&projection.at(v[c.0 as usize]));
         }
     }
 

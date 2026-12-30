@@ -295,7 +295,7 @@ pub fn generate_relief_maps(
     colors: &[[f32; 3]],
     seed: u64,
 ) -> RawMaps {
-    let s = size.clamp(128, 4096) as usize;
+    let s = size.clamp(128, crate::MAX_TEXTURE_SIZE) as usize;
     let parts: Vec<&str> = params.split('|').collect();
     let text = parts.first().copied().filter(|t| !t.is_empty()).unwrap_or(match name {
         "relief_badge" => "HARBOR",

@@ -408,6 +408,7 @@ pub fn is_watertight(m: &MeshData) -> bool {
         });
         at.push(id);
     }
+    drop(ids);
     for tri in &m.indices {
         if tri.iter().any(|&i| (i as usize) >= at.len()) {
             return false;
@@ -461,10 +462,11 @@ pub fn is_watertight(m: &MeshData) -> bool {
         let cx = (p.x * inv).floor() as i64;
         let cy = (p.y * inv).floor() as i64;
         let cz = (p.z * inv).floor() as i64;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) else {
+        let around = |v: i64| [v.saturating_sub(1), v, v.saturating_add(1)];
+        for x in around(cx) {
+            for y in around(cy) {
+                for z in around(cz) {
+                    let Some(bucket) = grid.get(&(x, y, z)) else {
                         continue;
                     };
                     for &v in bucket {
@@ -488,21 +490,15 @@ pub fn is_watertight(m: &MeshData) -> bool {
             }
         }
     }
+    drop(grid);
     for u in 0..n as u32 {
         let r = find(&mut parent, u);
         parent[u as usize] = r;
     }
     let welded: Vec<u32> = at.iter().map(|&u| parent[u as usize]).collect();
+    drop((at, parent));
     if !manifold_edges(&welded) {
         return false;
     }
-    // Reject collapsed zero-volume double sheets.
-    let mut vol6 = 0.0_f64;
-    for tri in &m.indices {
-        let a = unique[welded[tri[0] as usize] as usize];
-        let b = unique[welded[tri[1] as usize] as usize];
-        let c = unique[welded[tri[2] as usize] as usize];
-        vol6 += a.dot(b.cross(c));
-    }
-    vol6.abs() > 1e-18
+    crate::csg::welded_volume(m, &welded, |i| unique[i as usize]).is_some()
 }

@@ -43,7 +43,7 @@ pub fn check(model: &Model, parts: &[Part], o: &Options) -> Overlaps {
         .map(|(g, p)| {
             let tris: Vec<_> = model.soups[g].tris.iter().zip(&model.soups[g].part).filter(|x| *x.1 == p).map(|x| *x.0).collect();
             let part = vec![p; tris.len()];
-            ((g, p), Solid::new(&Soup { tris, part }))
+            ((g, p), Solid::new(Soup { tris, part }))
         })
         .collect();
     let name = |p: u32| model.part_names[p as usize].as_str();

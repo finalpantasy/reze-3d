@@ -15,6 +15,7 @@ use super::{dim_name, Bounds, Expr, Env, Piece, Res, Run, Shape, Val, ANGLE, LEN
 #[derive(Default)]
 pub struct Asked {
     pub known: Known,
+    pub(super) sources: Option<super::models::Sources>,
     // the shape is kept alive, so its address stays its own
     boxes: HashMap<usize, (Shape, Bounds)>,
     solids: HashMap<usize, (Shape, Rc<Solid>)>,
@@ -29,6 +30,13 @@ fn unmeasured(e: reze_types::RezeError) -> String {
 impl Asked {
     /// Calls `f` with the triangles of every solid, where it stands.
     pub(super) fn meshes(&mut self, s: &[Piece], mut f: impl FnMut([DVec3; 3])) -> Res<()> {
+        // For editor checks, follow a placed script's own geometry only
+        // when the parent actually needs a measurement or contact.
+        let expanded;
+        let s = if let Some(models) = self.sources.as_ref().filter(|_| s.iter().any(Piece::is_model)) {
+            expanded = models.expand(s)?;
+            &expanded[..]
+        } else { s };
         let real: Vec<&Piece> = s.iter().filter(|p| p.extra.is_none() || p.is_model()).collect();
         // the build sees recipes without the line marks
         let mut cores: Vec<_> = real.iter().map(|p| (*p.core).clone()).collect();

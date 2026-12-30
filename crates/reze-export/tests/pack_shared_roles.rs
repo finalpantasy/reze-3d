@@ -6,7 +6,7 @@ use reze_ktx::{
     EncodeOptions, MapRole,
 };
 use reze_types::{
-    ExportMeshEntry, ExportSceneView, GeneratedTextureMaps, MatId, MaterialDef, MeshData,
+    AlphaMode, ExportMeshEntry, ExportSceneView, GeneratedTextureMaps, MatId, MaterialDef, MeshData,
     MeshId, NodeDef, PartId, TextureFormat, TextureStats,
 };
 use serde_json::{json, Value};
@@ -319,9 +319,7 @@ fn shared_single_texture_and_extension_slots_split_cleanly_preserving_samplers_a
     }
 }
 
-#[test]
-fn generated_png_export_separates_roles_while_sharing_raw_buffer_view_and_same_role_aliases_stay_single() {
-    let png = checkerboard_256_png();
+fn generated_material_glb(maps: &GeneratedTextureMaps, alpha_mode: AlphaMode) -> Vec<u8> {
     let mesh = MeshData {
         positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         indices: vec![[0, 1, 2]],
@@ -333,6 +331,7 @@ fn generated_png_export_separates_roles_while_sharing_raw_buffer_view_and_same_r
     };
     let mat = MaterialDef {
         id: "mat".into(),
+        alpha_mode,
         texture_id: Some("tex".into()),
         ..Default::default()
     };
@@ -348,14 +347,6 @@ fn generated_png_export_separates_roles_while_sharing_raw_buffer_view_and_same_r
         material_override: None,
         skin_id: None,
     };
-    let maps = GeneratedTextureMaps {
-        size: 256,
-        albedo_png: png.clone(),
-        normal_png: png.clone(),
-        orm_png: png.clone(),
-        content_hash: "role_sep".into(),
-        stats: TextureStats::default(),
-    };
     let scene = ExportSceneView {
         attached: None,
         meshes: vec![ExportMeshEntry {
@@ -365,12 +356,74 @@ fn generated_png_export_separates_roles_while_sharing_raw_buffer_view_and_same_r
             material_id: Some("mat"),
         }],
         materials: vec![(MatId(1), &mat)],
-        textures: vec![("tex", &maps)],
+        textures: vec![("tex", maps)],
         skeletons: vec![],
         clips: vec![],
         nodes: vec![&node],
     };
-    let glb = export_glb_bytes(&scene, true).unwrap();
+    export_glb_bytes(&scene, true).unwrap()
+}
+
+fn constant_maps() -> GeneratedTextureMaps {
+    let png = |color: [u8; 4]| encode_rgba_to_png(&color.repeat(64 * 64), 64, 64).unwrap();
+    GeneratedTextureMaps {
+        size: 64,
+        albedo_png: png([41, 120, 51, 255]),
+        normal_png: png([128, 128, 255, 255]),
+        orm_png: png([255, 153, 0, 255]),
+        content_hash: "decal".into(),
+        stats: TextureStats::default(),
+    }
+}
+
+#[test]
+fn constant_rgb_keeps_cutouts_and_translucency() {
+    let mut maps = constant_maps();
+    for (mode, name, alpha) in [
+        (AlphaMode::Mask { cutoff: 0.5 }, "MASK", [255, 0]),
+        (AlphaMode::Blend, "BLEND", [96, 96]),
+    ] {
+        let mut pixels = [41, 120, 51, alpha[0]].repeat(64 * 64);
+        for p in pixels[64 * 32 * 4..].chunks_exact_mut(4) {
+            p[3] = alpha[1];
+        }
+        maps.albedo_png = encode_rgba_to_png(&pixels, 64, 64).unwrap();
+        let glb = generated_material_glb(&maps, mode);
+        let (doc, bin) = parse_glb_chunks(&glb);
+        let mat = &doc["materials"][0];
+        assert_eq!(mat["alphaMode"], name);
+        let tex = mat["pbrMetallicRoughness"]["baseColorTexture"]["index"].as_u64().expect("opacity map");
+        assert_eq!(image_bytes_for_tex(&doc, bin, tex as usize).1, maps.albedo_png);
+    }
+}
+
+#[test]
+fn constant_normal_must_face_out_to_fold_into_factors() {
+    let mut maps = constant_maps();
+    let plain = generated_material_glb(&maps, AlphaMode::Opaque);
+    assert!(parse_glb_chunks(&plain).0.get("images").is_none());
+    for z in [0, 128] {
+        maps.normal_png = encode_rgba_to_png(&[128, 128, z, 255].repeat(64 * 64), 64, 64).unwrap();
+        let glb = generated_material_glb(&maps, AlphaMode::Opaque);
+        let (doc, bin) = parse_glb_chunks(&glb);
+        let tex = doc["materials"][0]["normalTexture"]["index"].as_u64().expect("normal map");
+        assert_eq!(image_bytes_for_tex(&doc, bin, tex as usize).1, maps.normal_png);
+        assert!(doc["meshes"][0]["primitives"][0]["attributes"]["TANGENT"].is_u64());
+    }
+}
+
+#[test]
+fn generated_png_export_separates_roles_while_sharing_raw_buffer_view_and_same_role_aliases_stay_single() {
+    let png = checkerboard_256_png();
+    let maps = GeneratedTextureMaps {
+        size: 256,
+        albedo_png: png.clone(),
+        normal_png: png.clone(),
+        orm_png: png.clone(),
+        content_hash: "role_sep".into(),
+        stats: TextureStats::default(),
+    };
+    let glb = generated_material_glb(&maps, AlphaMode::Opaque);
     let (j, _) = parse_glb_chunks(&glb);
     let m = &j["materials"][0];
     let src = |v: &Value| j["textures"][v["index"].as_u64().unwrap() as usize]["source"].as_u64().unwrap() as usize;

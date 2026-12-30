@@ -8,6 +8,55 @@ use glam::{DVec2, DVec3, Vec3};
 use super::{file::At, Lost};
 use crate::{Mesh, Prim};
 
+// A point can have many normals or UVs. Only store an extra key when
+// the same point, normal and UVs meet at a corner paint boundary.
+#[derive(Default)]
+struct Vertices {
+    shared: HashMap<[u32; 8], u32>,
+    seams: HashMap<(u32, [u32; 4]), u32>,
+}
+
+impl Vertices {
+    fn index(&mut self, key: [u32; 8], color: Option<[f32; 4]>, prim: &Prim) -> u32 {
+        let next = prim.positions.len() as u32;
+        let first = *self.shared.entry(key).or_insert(next);
+        if let Some(paint) = color {
+            let bits = paint.map(f32::to_bits);
+            if first != next && prim.colors[first as usize].map(f32::to_bits) != bits {
+                return *self.seams.entry((first, bits)).or_insert(next);
+            }
+        }
+        first
+    }
+}
+
+#[test]
+fn corner_paint_keeps_distinct_channels_at_a_shared_vertex() {
+    let mut vertices = Vertices::default();
+    let mut prim = Prim::default();
+    let mut add = |key, paint| {
+        let i = vertices.index(key, Some(paint), &prim);
+        if i as usize == prim.positions.len() {
+            prim.positions.push([0.; 3]);
+            prim.colors.push(paint);
+        }
+        i
+    };
+    // The former 32-bit color key gave these two colors the same value.
+    let lime = [0.5, 1., 0., 1.];
+    let coral = [0.748046875, 0., 0., 1.];
+    let faded = [0.748046875, 0., 0., 0.5];
+    assert_eq!(add([0; 8], lime), 0);
+    assert_eq!(add([0; 8], coral), 1);
+    assert_eq!(add([0; 8], faded), 2);
+    assert_eq!(add([0; 8], lime), 0);
+    assert_eq!(add([0; 8], coral), 1);
+    let mut other_uv = [0; 8];
+    other_uv[7] = 1.0_f32.to_bits();
+    assert_eq!(add(other_uv, lime), 3);
+    assert_eq!(prim.colors, [lime, coral, faded, lime]);
+}
+
 fn chunks<const N: usize>(b: &[u8]) -> impl Iterator<Item = [u8; N]> + '_ {
     b.chunks_exact(N).map(|c| c.try_into().expect("exact chunk"))
 }
@@ -29,7 +78,7 @@ fn linear(c: u8) -> f32 {
 }
 
 #[derive(Default)]
-struct Raw {
+pub(super) struct Raw {
     positions: Vec<[f32; 3]>,
     edges: Vec<[u32; 2]>,
     offsets: Vec<u32>,
@@ -39,12 +88,48 @@ struct Raw {
     sharp_edges: Vec<bool>,
     slots: Vec<u32>,
     uvs: Vec<(String, Vec<[f32; 2]>)>,
+    render_uv: usize,
     /// per corner (true) or per point
     colors: Vec<(bool, Vec<[f32; 4]>)>,
     weights: bool,
 }
 
-fn read_raw(a: &At, lost: &mut Lost, name: &str) -> Raw {
+/// Only the first two complete layers become mesh attributes. Resolve UV
+/// names against that same list, including on meshes sharing a material.
+#[derive(PartialEq, Eq, Hash)]
+pub(super) struct UvLayers {
+    names: [String; 2],
+    pub(super) render: Option<u32>,
+}
+
+impl UvLayers {
+    pub(super) fn index(&self, name: &str) -> Option<u32> {
+        if name.is_empty() {
+            return self.render;
+        }
+        if name == "UVMap" && self.names[0].is_empty() {
+            return Some(0);
+        }
+        self.names.iter().position(|n| n == name).map(|i| i as u32)
+    }
+}
+
+impl Raw {
+    pub(super) fn uv_layers(&self) -> UvLayers {
+        let mut names = [String::new(), String::new()];
+        let mut render = self.uvs.is_empty().then_some(0);
+        let valid = self.uvs.iter().enumerate().filter(|(_, u)| u.1.len() == self.corner_verts.len());
+        for (i, (source, layer)) in valid.take(2).enumerate() {
+            names[i].clone_from(&layer.0);
+            if source == self.render_uv {
+                render = Some(i as u32);
+            }
+        }
+        UvLayers { names, render }
+    }
+}
+
+pub(super) fn read_raw(a: &At, lost: &mut Lost, name: &str) -> Raw {
     let mut r = Raw::default();
     let skip = |n: &str| n.starts_with('.') || n.is_empty();
     // ---- attributes, 5.0 and later (domain: point, edge, face, corner)
@@ -72,6 +157,10 @@ fn read_raw(a: &At, lost: &mut Lost, name: &str) -> Raw {
             let (called, kind, raw) = (l.str("name"), l.i("type"), l.raw("data"));
             let items = l.array("data");
             let of = items.first().map_or("", |i| i.name());
+            // active is the editor selection. active_rnd chooses the render UV.
+            if r.uvs.is_empty() && (of == "MLoopUV" || (corner && kind == 49 && !skip(&called))) {
+                r.render_uv = l.i("active_rnd").max(0) as usize;
+            }
             match (of, called.as_str(), kind) {
                 ("MDeformVert", _, _) => r.weights = true,
                 ("MVert", _, _) => r.positions = items.iter().map(|v| v.floats::<3>("co").unwrap_or_default()).collect(),
@@ -136,6 +225,27 @@ fn ears(points: &[DVec3], out: &mut Vec<[usize; 3]>) {
         out.push([0, 1, 2]);
         return;
     }
+    if let &[a, b, c, d] = points {
+        // Blender interpolates UVs, colors and positions across 0-2 unless
+        // a concave or folded quad turns those triangles against one another.
+        let first = (b - a).cross(c - a);
+        let second = (c - a).cross(d - a);
+        let opposed = first.dot(second) < 0.0;
+        if !opposed && first != DVec3::ZERO && second != DVec3::ZERO {
+            out.extend([[0, 1, 2], [0, 2, 3]]);
+            return;
+        }
+
+        // On a straight rim keep the middle corner's UVs in use by making
+        // two nonzero triangles with matching winding. Leave duplicate or
+        // collapsed corners to the original ear clipping fallback.
+        let left = (b - a).cross(d - a);
+        let right = (c - b).cross(d - b);
+        if left != DVec3::ZERO && right != DVec3::ZERO && (opposed || left.dot(right) > 0.0) {
+            out.extend([[0, 1, 3], [1, 2, 3]]);
+            return;
+        }
+    }
     let normal = (0..n).fold(DVec3::ZERO, |s, i| s + points[i].cross(points[(i + 1) % n]));
     let drop = if normal.x.abs() >= normal.y.abs() && normal.x.abs() >= normal.z.abs() { 0 } else if normal.y.abs() >= normal.z.abs() { 1 } else { 2 };
     let sign = if normal[drop] < 0.0 { -1.0 } else { 1.0 };
@@ -164,9 +274,8 @@ fn root(up: &mut [u32], mut i: u32) -> u32 {
     i
 }
 
-pub(super) fn read(a: &At, slots: &[Option<usize>], scale: f32, lost: &mut Lost) -> Result<Option<Mesh>, String> {
+pub(super) fn read(a: &At, mut r: Raw, slots: &[Option<usize>], scale: f32, lost: &mut Lost) -> Result<Option<Mesh>, String> {
     let name = a.id();
-    let mut r = read_raw(a, lost, &name);
     let count = |f: &str, g: &str| a.i(if a.has(f) { f } else { g }).max(0) as usize;
     let (nv, nf, nc) = (count("totvert", "verts_num"), count("totpoly", "faces_num"), count("totloop", "corners_num"));
     if a.ptr("key").is_some() {
@@ -245,13 +354,13 @@ pub(super) fn read(a: &At, slots: &[Option<usize>], scale: f32, lost: &mut Lost)
 
     let mut prims: Vec<Prim> = Vec::new();
     let mut of_slot: HashMap<u32, usize> = HashMap::new();
-    let mut seen: Vec<HashMap<[u32; 9], u32>> = Vec::new();
+    let mut seen = Vec::new();
     let mut tris = Vec::new();
     for f in 0..nf {
         let slot = r.slots.get(f).copied().unwrap_or(0).min(slots.len().saturating_sub(1) as u32);
         let at = *of_slot.entry(slot).or_insert_with(|| {
             prims.push(Prim { material: slots.get(slot as usize).copied().flatten(), ..Default::default() });
-            seen.push(HashMap::new());
+            seen.push(Vertices::default());
             prims.len() - 1
         });
         let corners = face(f);
@@ -264,11 +373,12 @@ pub(super) fn read(a: &At, slots: &[Option<usize>], scale: f32, lost: &mut Lost)
             let normal = if smooth(f) { sum[root(&mut up, c as u32) as usize].normalize_or_zero() } else { normals[f] };
             let normal = if normal == Vec3::ZERO { Vec3::Z } else { normal };
             let uv = |n: usize| r.uvs.get(n).map_or([0.0; 2], |u| [u.1[c][0], 1.0 - u.1[c][1]]);
-            let color = r.colors.first().map_or([1.0; 4], |x| x.1[if x.0 { c } else { v }]);
+            let color = r.colors.first().map(|x| x.1[if x.0 { c } else { v }]);
             let (a, b) = (uv(0), uv(1));
-            let key = [v as u32, normal.x.to_bits(), normal.y.to_bits(), normal.z.to_bits(), a[0].to_bits(), a[1].to_bits(), b[0].to_bits(), b[1].to_bits(), color.iter().fold(0u32, |h, c| h.rotate_left(8) ^ c.to_bits())];
+            let key = [v as u32, normal.x.to_bits(), normal.y.to_bits(), normal.z.to_bits(), a[0].to_bits(), a[1].to_bits(), b[0].to_bits(), b[1].to_bits()];
             let p = &mut prims[at];
-            let index = *seen[at].entry(key).or_insert_with(|| {
+            let index = seen[at].index(key, color, p);
+            if index as usize == p.positions.len() {
                 p.positions.push(r.positions[v].map(|x| x * scale));
                 p.normals.push(normal.to_array());
                 if !r.uvs.is_empty() {
@@ -277,13 +387,81 @@ pub(super) fn read(a: &At, slots: &[Option<usize>], scale: f32, lost: &mut Lost)
                 if r.uvs.len() > 1 {
                     p.uvs1.push(b);
                 }
-                if !r.colors.is_empty() {
+                if let Some(color) = color {
                     p.colors.push(color);
                 }
-                p.positions.len() as u32 - 1
-            });
+            }
             p.indices.push(index);
         }
     }
     Ok(Some(Mesh { name, prims }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ears;
+    use glam::DVec3;
+
+    fn quad(points: [[f64; 3]; 4]) -> Vec<[usize; 3]> {
+        let mut tris = Vec::new();
+        ears(&points.map(DVec3::from_array), &mut tris);
+        tris
+    }
+
+    #[test]
+    fn quad_diagonal_preserves_blender_corner_interpolation() {
+        // Choose corners 0 and 2 for UV interpolation even when that
+        // diagonal is longer or the corners are not flat.
+        let points = [[0., 0., 0.], [1., 0., 0.], [2., 2., 0.], [0., 1., 0.]];
+        let expected = [[0, 1, 2], [0, 2, 3]];
+        assert_eq!(quad(points), expected);
+        let mut warped = points;
+        warped[2][2] = 0.25;
+        assert_eq!(quad(warped), expected);
+        warped.swap(1, 3);
+        assert_eq!(quad(warped), expected);
+    }
+
+    #[test]
+    fn quad_diagonal_respects_concavity_and_straight_rims() {
+        let a = [0., 0., 0.];
+        let c = [2., 2., 0.];
+        let d = [0., 2., 0.];
+        for b in [[0.25, 1., 0.], [1., 1., 0.]] {
+            let triangles = quad([a, b, c, d]);
+            assert_eq!(triangles.len(), 2);
+            assert!(triangles.iter().all(|t| t.contains(&1) && t.contains(&3)));
+        }
+        let other_rim = quad([a, [2., 0., 0.], c, [1., 1., 0.]]);
+        assert_eq!(other_rim, [[0, 1, 3], [1, 2, 3]]);
+        let folded = quad([a, [2., 0., 4.], c, [0., 2., 4.]]);
+        assert!(folded.iter().all(|t| t.contains(&1) && t.contains(&3)));
+        // A concavity at the opposite corner keeps the first diagonal.
+        assert_eq!(quad([a, [2., 0., 0.], [0.5, 0.5, 0.], d]), [[0, 1, 2], [0, 2, 3]]);
+    }
+
+    #[test]
+    fn perpendicular_quad_normals_keep_the_first_diagonal() {
+        let points = [[0., 0., 0.], [2., 0., 0.], [2., 2., 0.], [1., 1., 1.]];
+        assert_eq!(quad(points), [[0, 1, 2], [0, 2, 3]]);
+    }
+
+    #[test]
+    fn duplicate_corners_keep_the_previous_split_and_uv_references() {
+        let a = [0., 0., 0.];
+        let b = [2., 0., 0.];
+        let c = [2., 2., 0.];
+        let d = [0., 2., 0.];
+        for points in [
+            [a, a, c, d],
+            [a, b, b, d],
+            [a, b, c, c],
+            [a, b, c, a],
+            [a, b, a, d],
+            [a, b, c, b],
+            [a, a, a, a],
+        ] {
+            assert_eq!(quad(points), [[0, 1, 2], [0, 2, 3]], "{points:?}");
+        }
+    }
 }

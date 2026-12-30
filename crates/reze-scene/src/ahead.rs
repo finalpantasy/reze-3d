@@ -99,16 +99,26 @@ enum Job {
     Texture(TextureDef),
 }
 
-/// One group per scan so the fitted samples are local to a single
-/// worker. Other maps run independently. The two outer workers share
+/// Keep each scan and each small set of new pigments on one worker.
+/// Other maps run independently. The two outer workers share
 /// the Rayon pool for parallel rows and channels within each map.
 fn group_maps(defs: Vec<TextureDef>) -> [Vec<Vec<TextureDef>>; 2] {
     let mut groups: Vec<Vec<TextureDef>> = Vec::new();
     let mut by_scan = HashMap::new();
+    let mut by_grain = HashMap::new();
     for def in defs {
         let i = match reze_tex::scan::group_name(&def.recipe) {
             Some(name) => *by_scan.entry(name.to_owned()).or_insert(groups.len()),
-            None => groups.len(),
+            None => match reze_tex::pigments::key(&def) {
+                Some(key) if disk_cache::missing_texture(&def) => {
+                    let i = by_grain.entry(key).or_insert(groups.len());
+                    if *i < groups.len() && groups[*i].len() == reze_tex::pigments::MAX {
+                        *i = groups.len();
+                    }
+                    *i
+                }
+                _ => groups.len(),
+            },
         };
         if i == groups.len() { groups.push(Vec::new()); }
         groups[i].push(def);
@@ -144,9 +154,9 @@ fn scan_previews<'a>(parsed: &'a [Value], maps: &[TextureDef]) -> HashMap<&'a st
 }
 
 fn bake_workers(largest: usize, count: usize, pool: usize) -> usize {
-    // At most four 2048-square material bakes or one 4096. Leave invalid
+    // At most four 2048-square material bakes or one larger bake. Leave invalid
     // sizes to the ordinary validation path without overflowing here.
-    let side = largest.clamp(1, 4096);
+    let side = largest.clamp(1, reze_tex::MAX_TEXTURE_SIZE as usize);
     (4 * 2048 * 2048 / (side * side)).clamp(1, 8).min(pool).min(count)
 }
 
@@ -217,6 +227,25 @@ mod scheduling_tests {
     }
 
     #[test]
+    fn group_matching_new_pigments_in_bounded_batches() {
+        let wood = |n: u32, size, seed| TextureDef {
+            id: n.to_string(), size, recipe: serde_json::from_value(serde_json::json!({
+                "kind": "mat", "name": "wood", "repeat": 0.4,
+                "colors": [[n as f32 * 0.1, 0.5, 0.25]], "seed": seed,
+            })).unwrap(),
+        };
+        let groups = group_maps(vec![
+            wood(1, 1024, 4u64), wood(2, 2048, 4), wood(3, 1024, 5),
+            wood(4, 1024, 4), wood(5, 1024, 4), wood(6, 1024, 4),
+            wood(7, 2048, 4), wood(8, 4096, 4), wood(9, 4096, 4),
+        ]);
+        let mut ids: Vec<Vec<_>> = groups.iter().flatten()
+            .map(|g| g.iter().map(|d| d.id.as_str()).collect()).collect();
+        ids.sort();
+        assert_eq!(ids, [vec!["1", "4", "5"], vec!["2", "7"], vec!["3"], vec!["6"], vec!["8"], vec!["9"]]);
+    }
+
+    #[test]
     fn only_maps_from_the_same_scan_share_a_group() {
         let texture = |id: &str, name, path, size| TextureDef {
             id: id.into(), size, recipe: serde_json::from_value(serde_json::json!({
@@ -269,6 +298,7 @@ mod scheduling_tests {
 
     #[test]
     fn largest_image_caps_the_outer_workers() {
+        assert_eq!(bake_workers(8192, 12, 32), 1);
         assert_eq!(bake_workers(4096, 12, 32), 1);
         assert_eq!(bake_workers(2048, 12, 32), 4);
         assert_eq!(bake_workers(1024, 12, 32), 8);
@@ -386,10 +416,15 @@ impl SceneStore {
         let _tiles = reze_tex::tiles::Shared::new();
         // A 4K source needs 64 MiB even for a 64 px recipe. Keep at most
         // two scans active, allowing the fit, shading and encoding passes to
-        // use the entire pool. 4K outputs run one at a time.
+        // use the entire pool. 4K and 8K outputs run one at a time.
         let hands = bake_workers(largest, bakes.len(), rayon::current_num_threads());
         let (pictures, other): (Vec<_>, Vec<_>) = bakes.into_iter()
             .partition(|b| reze_tex::reads_images(&b.opts.base_recipe));
+        // Public preparation can run independently between live edits.
+        // All workers in this pass share one snapshot of the source hashes.
+        if !pictures.is_empty() {
+            reze_files::new_build();
+        }
         let (pic, next) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (asked, done) = (Mutex::new(HashSet::new()), Mutex::new(HashMap::new()));
         let work = |scans: bool| {
@@ -444,6 +479,11 @@ impl SceneStore {
             if !needs_jobs {
                 return;
             }
+        }
+        // Hash current files before grouping jobs: one changed alias must
+        // never populate another image's entry, even at an untried size.
+        if parsed.iter().any(|c| matches!(c["op"].as_str(), Some("create_texture" | "batch"))) {
+            reze_files::new_build();
         }
         let mut params = self.state.params.clone();
         let mut jobs = Vec::new();
@@ -512,6 +552,23 @@ impl SceneStore {
         let serial = |groups: Vec<Vec<TextureDef>>| {
             let mut out = Vec::new();
             for mut group in groups {
+                if group.len() > 1 && reze_tex::pigments::key(&group[0]).is_some() {
+                    // The first miss pays for the common shading. Every
+                    // result keeps its own cache record and command ID.
+                    let mut colors = Vec::new();
+                    for (i, d) in group.iter().enumerate() {
+                        let result = disk_cache::texture_with(d, || {
+                            if colors.is_empty() {
+                                colors = reze_tex::pigments::generate(&group)?.into_iter().map(Some).collect();
+                            }
+                            Ok(colors[i].take().expect("each color requested once"))
+                        });
+                        if let Ok(maps) = result {
+                            out.push(Done::Texture(d.clone(), maps));
+                        }
+                    }
+                    continue;
+                }
                 let sizes = group.iter().map(|d| d.size);
                 let fits = if let Some((i, &size)) = group.iter().enumerate()
                     .find_map(|(i, d)| Some((i, previews.get(d.id.as_str())?)))

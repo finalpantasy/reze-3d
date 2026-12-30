@@ -214,54 +214,73 @@ impl Hasher for PointHasher {
     }
 }
 
+type CacheKey = (std::path::PathBuf, Options);
+type CacheEntry = (CacheKey, reze_files::Read, Arc<Model>);
+static CACHE: Mutex<Vec<Arc<CacheEntry>>> = Mutex::new(Vec::new());
+
+fn cache_key(path: &Path, options: Options) -> CacheKey {
+    // Two native filenames can have the same lossy display text.
+    (std::path::absolute(path).unwrap_or_else(|_| path.to_owned()), options)
+}
+
 /// Models already opened by this process, so a file with many materials is read once.
 pub(crate) fn cached(path: &Path, options: Options) -> Result<Arc<Model>, String> {
-    cached_with(path, options, || load(path, options))
+    cached_with(path, options, || load(path, options)).map(|entry| entry.2.clone())
 }
 
 fn cached_with(
     path: &Path,
     options: Options,
     read_model: impl FnOnce() -> Result<Model, String>,
-) -> Result<Arc<Model>, String> {
-    type Entry = (String, reze_files::Read, Arc<Model>);
-    static CACHE: Mutex<Vec<Arc<Entry>>> = Mutex::new(Vec::new());
-    let lock = || CACHE.lock().unwrap_or_else(|e| e.into_inner());
+) -> Result<Arc<CacheEntry>, String> {
     std::fs::metadata(path).map_err(|e| format!("cannot open '{}': {e}; check the path", path.display()))?;
-    let key = format!("{}|{options:?}", path.display());
+    let key = cache_key(path, options);
 
     // Never hold the cache across I/O or decoding. A Rayon worker needed by
     // the decoder may itself be waiting for the model cache.
-    let hit = lock().iter().find(|e| e.0 == key).cloned();
+    let hit = CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.0 == key).cloned();
     if let Some(entry) = hit {
         if entry.1.iter().all(|(p, held)| reze_files::digest(p).ok() == *held) {
             entry.1.keys().for_each(reze_files::used);
-            return Ok(entry.2.clone());
+            return Ok(entry);
         }
     }
     let (model, read) = reze_files::noting(read_model);
-    let model = Arc::new(model?);
-    let mut cache = lock();
-    if let Some(at) = cache.iter().position(|e| e.0 == key) {
+    Ok(publish(key, read, model?))
+}
+
+/// A plain GLB can supply its file recipe with a complete model directly.
+/// Bind it to the bytes we decoded, never to a newer file at the same path.
+pub(crate) fn remember_glb(path: &Path, options: Options, file: &[u8], model: Model) {
+    let Ok(full) = std::path::absolute(path) else { return };
+    let read = reze_files::Read::from([(full, Some(reze_files::digest_bytes(file)))]);
+    publish(cache_key(path, options), read, model);
+}
+
+fn publish(key: CacheKey, read: reze_files::Read, model: Model) -> Arc<CacheEntry> {
+    let entry = Arc::new((key, read, Arc::new(model)));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = cache.iter().position(|e| e.0 == entry.0) {
         // A concurrent miss may already have published this exact version.
-        if cache[at].1 == read {
-            return Ok(cache[at].2.clone());
+        if cache[at].1 == entry.1 {
+            return cache[at].clone();
         }
         cache.remove(at);
     }
     if cache.len() >= 8 {
         cache.remove(0);
     }
-    cache.push(Arc::new((key, read, model.clone())));
-    Ok(model)
+    cache.push(entry.clone());
+    entry
 }
 
 /// Names what the model in `path` is made from: the file and every file it pulls in, by content.
 pub fn stamp(path: &Path, options: Options) -> Result<String, String> {
-    let (model, read) = reze_files::noting(|| cached(path, options));
-    model?;
+    // The cache has just verified these digests. Noting the paths again would
+    // re-read recently written inputs and could stamp a different version.
+    let entry = cached_with(path, options, || load(path, options))?;
     let mut hash = Sha256::new();
-    for held in read.values() {
+    for held in entry.1.values() {
         hash.update(held.unwrap_or_default());
     }
     Ok(format!("{:x}", hash.finalize()))
@@ -429,6 +448,51 @@ mod cache_tests {
     use std::{fs, sync::mpsc, time::Duration};
 
     #[test]
+    fn a_plain_glb_capture_supplies_the_model_for_the_file_recipe() {
+        let file = std::env::temp_dir().join(format!("reze_cache_capture_{}.glb", std::process::id()));
+        let options = Options { unit: Some(2.), ..Default::default() };
+        let triangle = Prim {
+            positions: vec![[0.; 3], [1., 0., 0.], [0., 1., 0.]],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        let mut source = Model {
+            meshes: vec![crate::Mesh { prims: vec![triangle], ..Default::default() }],
+            nodes: vec![crate::Node { mesh: Some(0), ..Default::default() }],
+            ..Default::default()
+        };
+        crate::write_glb(&source, &file).unwrap();
+        let ScriptImportParts::Legacy(parts) = crate::capture_script_parts(&file, options).unwrap() else {
+            panic!("expected a file recipe");
+        };
+        assert_eq!(parts[0].hi, [2., 2., 0.]);
+        let miss = || Err("decoded the same GLB twice".to_owned());
+        let (warm, read) = reze_files::noting(|| cached_with(&file, options, miss).unwrap());
+        assert_eq!(read[&file], Some(reze_files::digest_bytes(&fs::read(&file).unwrap())));
+        assert_eq!(warm.2.bounds().unwrap().1, [2., 2., 0.]);
+        assert!(cached_with(&file, Options::default(), miss).is_err());
+
+        let (old, noted) = reze_files::noting(|| stamp(&file, options).unwrap());
+        assert_eq!(noted, read);
+        assert_eq!(old, format!("{:x}", Sha256::digest(read[&file].unwrap())));
+        source.meshes[0].prims[0].positions[1][0] = 3.;
+        crate::write_glb(&source, &file).unwrap();
+        assert_ne!(stamp(&file, options).unwrap(), old);
+        assert_eq!(load_part(&file, None, options).unwrap().bounds().1, [6., 2., 0.]);
+
+        // Material capture skips unused images. It must not replace a complete model.
+        source.images.push(crate::Image {
+            name: "extra".to_owned(),
+            mime: "image/png",
+            data: include_bytes!("../../reze-types/tests/tiny.png").to_vec(),
+        });
+        crate::write_glb(&source, &file).unwrap();
+        crate::capture_script_parts(&file, options).unwrap();
+        assert_eq!(cached(&file, options).unwrap().images.len(), 1);
+        fs::remove_file(file).unwrap();
+    }
+
+    #[test]
     fn rayon_worker_can_import_during_a_cache_miss() {
         let file = std::env::temp_dir().join(format!("reze_cache_worker_{}.obj", std::process::id()));
         fs::write(&file, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
@@ -446,8 +510,8 @@ mod cache_tests {
             load(&file, options)
         })
         .unwrap();
-        assert!(Arc::ptr_eq(&model, &worker_model.unwrap()));
-        assert!(Arc::ptr_eq(&model, &cached(&file, options).unwrap()));
+        assert!(Arc::ptr_eq(&model.2, &worker_model.unwrap()));
+        assert!(Arc::ptr_eq(&model.2, &cached(&file, options).unwrap()));
         fs::write(&file, "v 0 0 0\nv 2 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
         let changed = cached(&file, options).unwrap();
         assert_eq!(changed.bounds().unwrap().1, [2., 1., 0.]);

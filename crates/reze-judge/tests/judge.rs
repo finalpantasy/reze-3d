@@ -318,3 +318,38 @@ loop = true
     assert_eq!(fails[0].at, "clip loop loop seam, part probe");
     assert!(fails[0].measured.starts_with("a vertex "), "{}", fails[0]);
 }
+
+#[test]
+fn sweep_keeps_a_collision_between_the_fixed_samples_and_their_midpoint() {
+    // The moving box travels 100 mm per interval. A small obstacle 25 mm
+    // into the first interval misses both endpoints and the midpoint.
+    let mut scene = Scene::new();
+    let mut car = bx([-0.004; 3], [0.004; 3], PLAIN);
+    car.v.push([4., 0., 0.]); // unreferenced, must not act as a contact point
+    car.uv.push([0., 0.]);
+    scene.part("car", None, [0.; 3], vec![car]);
+    scene.part("stop", None, [0.; 3], vec![bx([0.018, -0.007, -0.007], [0.032, 0.007, 0.007], PLAIN)]);
+    scene.channel("pass", slide("car", 1., 1, |f| [2.4 * f, 0., 0.]));
+    for (a, b) in [("car", "stop"), ("stop", "car")] {
+        let task = toml::from_str(&format!(r#"
+task = 900
+name = "sweep"
+size = [1.0, 1.0, 1.0]
+triangles = 100
+image_sizes = []
+parts = ["car", "stop"]
+checks = ["C8"]
+[[clip]]
+name = "pass"
+[[pair]]
+a = "{a}"
+b = "{b}"
+"#)).unwrap();
+        let report = judge(&scene.glb(), &task);
+        let failures: Vec<_> = report.fails.iter().map(ToString::to_string).collect();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains(&format!("{a} against {b}, clip pass at 0.010 s")), "{failures:?}");
+        let clear = edit(&scene, |s| shift(s, "stop", [0., 0.025, 0.]));
+        assert!(judge(&clear.glb(), &task).fails.is_empty());
+    }
+}

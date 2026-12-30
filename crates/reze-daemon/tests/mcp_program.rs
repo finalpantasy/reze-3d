@@ -434,6 +434,30 @@ fn drawing(to: &std::path::Path) {
     i.save(to).unwrap();
 }
 
+// A pipe yields its GLB just once. A second load of the same revision
+// would get EOF, even though both comparison columns have a valid source.
+#[cfg(target_os = "linux")]
+#[test]
+fn comparing_one_revision_reads_it_once() {
+    let mut s = Session::new("compare_once");
+    drawing(&s.dir.join("ref.png"));
+    let arm = r##"show box(40cm, 12cm, 12cm) |> move(35cm, 1.4m, 0m) |> paint("#806040")"##;
+    s.good("make", json!({"script":format!("{POST}{arm}\n"),"set":{"h":"1.9m"},"out":"post.glb","picture":false}));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_reze")).current_dir(&s.dir)
+        .args(["compare", "/dev/stdin", "--before", "/dev/stdin", "--ref", "ref.png", "--view", "front", "--size", "width 70cm", "--compact"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&std::fs::read(s.dir.join("post.glb")).unwrap()).unwrap();
+    let done = child.wait_with_output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    let data: Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert_eq!(data["trend"], "unchanged");
+    for key in ["total_m", "outline_error_percent"] {
+        let pair = data[key].as_array().unwrap();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0], pair[1]);
+    }
+}
+
 #[test]
 fn comparison_outline_cannot_replace_its_reference_picture_or_camera() {
     let mut s = Session::new("compare_outline_input");
@@ -1212,6 +1236,83 @@ fn undo_restores_the_original_input_even_if_the_text_matches() {
 }
 
 #[test]
+fn new_destinations_keep_other_models_templates_and_imports() {
+    use std::fs;
+    let mut s = Session::new("model_inputs");
+    let dir = s.dir.clone();
+    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","save":"post.rz","picture":false}));
+    fs::copy(dir.join("post.glb"), dir.join("wheel.glb")).unwrap();
+    fs::write(dir.join("blocks.rz"), "fn part(w) = box(w,20cm,10cm)\n").unwrap();
+    fs::write(dir.join("input.rz"), "use \"blocks.rz\"\nshow part(1m)\nshow import(\"wheel.glb\") |> move(3m,0m,0m)").unwrap();
+    s.good("make", json!({"model":"cart","file":"input.rz","out":"cart.glb","picture":false}));
+    fs::hard_link(dir.join("wheel.glb"), dir.join("alias.stl")).unwrap();
+    let snapshot = || ["input.rz", "blocks.rz", "wheel.glb", "post.glb", "post.rz", "cart.glb", "alias.stl"]
+        .map(|p| fs::read(dir.join(p)).unwrap());
+    let before = snapshot();
+    for (field, dest) in [
+        ("small", "input.rz"), ("small", "blocks.rz"), ("small", "alias.stl"),
+        ("save", "input.rz"), ("save", "blocks.rz"), ("out", "wheel.glb"),
+    ] {
+        let mut update = json!({"model":"post","set":{"h":"2m"},"picture":false});
+        update[field] = json!(dest);
+        s.bad("make", update, "would overwrite an input");
+        assert!(snapshot() == before, "{field} changed a file");
+    }
+    s.good("make", json!({"model":"post","set":{"h":"2m"},"small":"print.stl","picture":false}));
+    assert!(fs::read_to_string(dir.join("post.rz")).unwrap().contains("2m"));
+}
+
+#[test]
+fn an_imported_part_can_still_publish_its_own_files() {
+    let mut s = Session::new("model_producer");
+    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","save":"post.rz","picture":false}));
+    s.good("make", json!({"model":"assembly","script":"show import(\"post.glb\")","out":"assembly.glb","picture":false}));
+    s.good("make", json!({"model":"copy","file":"post.rz","out":"copy.glb","picture":false}));
+    let before = std::fs::read(s.dir.join("post.glb")).unwrap();
+    s.good("make", json!({"model":"post","out":"./post.glb","save":"./post.rz","set":{"h":"2m"},"picture":false}));
+    assert!(std::fs::read(s.dir.join("post.glb")).unwrap() != before);
+    assert!(std::fs::read_to_string(s.dir.join("post.rz")).unwrap().contains("2m"));
+}
+
+#[test]
+fn a_secondary_export_cannot_replace_the_model_being_retained() {
+    let mut s = Session::new("previous_input");
+    let dir = s.dir.clone();
+    std::fs::write(dir.join("input.rz"), POST).unwrap();
+    s.good("make", json!({"file":"input.rz","out":"first.glb","save":"live.rz","picture":false}));
+    let snapshot = || ["input.rz", "live.rz", "first.glb"].map(|p| std::fs::read(dir.join(p)).unwrap());
+    let before = snapshot();
+    let new = json!({"script":"show box(1m,1m,1m)","out":"second.glb","picture":false});
+    for path in ["input.rz", "live.rz", "first.glb"] {
+        let mut replacement = new.clone();
+        replacement["small"] = json!(path);
+        s.bad("make", replacement, "small");
+        assert!(snapshot() == before);
+        assert!(!dir.join("second.glb").exists());
+    }
+    s.good("make", new);
+    s.bad("make", json!({"small":"first.glb","picture":false}), "small");
+    assert!(snapshot() == before);
+}
+
+#[test]
+fn undo_keeps_a_new_dependency_at_the_old_destination() {
+    let mut s = Session::new("undo_import");
+    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","picture":false}));
+    s.good("make", json!({"model":"post","script":"show box(1m,1m,1m)","out":"new.glb","picture":false}));
+    let part = s.dir.join("post.glb");
+    std::fs::copy(s.dir.join("new.glb"), &part).unwrap();
+    s.good("make", json!({"model":"assembly","script":"show import(\"post.glb\")","out":"assembly.glb","picture":false}));
+    let before = std::fs::read(&part).unwrap();
+    let undo = json!({"model":"post","undo":1,"picture":false});
+    s.bad("edit", undo.clone(), "input to another model");
+    assert!(std::fs::read(&part).unwrap() == before);
+    s.good("make", json!({"model":"assembly","script":POST,"out":"assembly.glb","picture":false}));
+    s.good("edit", undo);
+    assert!(std::fs::read(&part).unwrap() != before);
+}
+
+#[test]
 fn make_protects_imports_before_publishing_any_output() {
     let mut s = Session::new("protect_imports");
     let input = s.dir.join("chair.glb");
@@ -1477,83 +1578,6 @@ fn peer_inputs_stay_protected_across_direct_linked_retry_and_repair_paths() {
     // Owning model can still update its own published files while another model imports/uses them.
     s.good("make", json!({"model":"first", "out":"./first.glb", "save":"./live.rz", "set":{"width":"3m"}, "picture":false}));
     assert!(fs::read_to_string(dir.join("live.rz")).unwrap().contains("3m"));
-}
-
-#[test]
-fn new_destinations_keep_other_models_templates_and_imports() {
-    use std::fs;
-    let mut s = Session::new("model_inputs");
-    let dir = s.dir.clone();
-    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","save":"post.rz","picture":false}));
-    fs::copy(dir.join("post.glb"), dir.join("wheel.glb")).unwrap();
-    fs::write(dir.join("blocks.rz"), "fn part(w) = box(w,20cm,10cm)\n").unwrap();
-    fs::write(dir.join("input.rz"), "use \"blocks.rz\"\nshow part(1m)\nshow import(\"wheel.glb\") |> move(3m,0m,0m)").unwrap();
-    s.good("make", json!({"model":"cart","file":"input.rz","out":"cart.glb","picture":false}));
-    fs::hard_link(dir.join("wheel.glb"), dir.join("alias.stl")).unwrap();
-    let snapshot = || ["input.rz", "blocks.rz", "wheel.glb", "post.glb", "post.rz", "cart.glb", "alias.stl"]
-        .map(|p| fs::read(dir.join(p)).unwrap());
-    let before = snapshot();
-    for (field, dest) in [
-        ("small", "input.rz"), ("small", "blocks.rz"), ("small", "alias.stl"),
-        ("save", "input.rz"), ("save", "blocks.rz"), ("out", "wheel.glb"),
-    ] {
-        let mut update = json!({"model":"post","set":{"h":"2m"},"picture":false});
-        update[field] = json!(dest);
-        s.bad("make", update, "would overwrite an input");
-        assert!(snapshot() == before, "{field} changed a file");
-    }
-    s.good("make", json!({"model":"post","set":{"h":"2m"},"small":"print.stl","picture":false}));
-    assert!(fs::read_to_string(dir.join("post.rz")).unwrap().contains("2m"));
-}
-
-#[test]
-fn an_imported_part_can_still_publish_its_own_files() {
-    let mut s = Session::new("model_producer");
-    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","save":"post.rz","picture":false}));
-    s.good("make", json!({"model":"assembly","script":"show import(\"post.glb\")","out":"assembly.glb","picture":false}));
-    s.good("make", json!({"model":"copy","file":"post.rz","out":"copy.glb","picture":false}));
-    let before = std::fs::read(s.dir.join("post.glb")).unwrap();
-    s.good("make", json!({"model":"post","out":"./post.glb","save":"./post.rz","set":{"h":"2m"},"picture":false}));
-    assert!(std::fs::read(s.dir.join("post.glb")).unwrap() != before);
-    assert!(std::fs::read_to_string(s.dir.join("post.rz")).unwrap().contains("2m"));
-}
-
-#[test]
-fn a_secondary_export_cannot_replace_the_model_being_retained() {
-    let mut s = Session::new("previous_input");
-    let dir = s.dir.clone();
-    std::fs::write(dir.join("input.rz"), POST).unwrap();
-    s.good("make", json!({"file":"input.rz","out":"first.glb","save":"live.rz","picture":false}));
-    let snapshot = || ["input.rz", "live.rz", "first.glb"].map(|p| std::fs::read(dir.join(p)).unwrap());
-    let before = snapshot();
-    let new = json!({"script":"show box(1m,1m,1m)","out":"second.glb","picture":false});
-    for path in ["input.rz", "live.rz", "first.glb"] {
-        let mut replacement = new.clone();
-        replacement["small"] = json!(path);
-        s.bad("make", replacement, "small");
-        assert!(snapshot() == before);
-        assert!(!dir.join("second.glb").exists());
-    }
-    s.good("make", new);
-    s.bad("make", json!({"small":"first.glb","picture":false}), "small");
-    assert!(snapshot() == before);
-}
-
-#[test]
-fn undo_keeps_a_new_dependency_at_the_old_destination() {
-    let mut s = Session::new("undo_import");
-    s.good("make", json!({"model":"post","script":POST,"out":"post.glb","picture":false}));
-    s.good("make", json!({"model":"post","script":"show box(1m,1m,1m)","out":"new.glb","picture":false}));
-    let part = s.dir.join("post.glb");
-    std::fs::copy(s.dir.join("new.glb"), &part).unwrap();
-    s.good("make", json!({"model":"assembly","script":"show import(\"post.glb\")","out":"assembly.glb","picture":false}));
-    let before = std::fs::read(&part).unwrap();
-    let undo = json!({"model":"post","undo":1,"picture":false});
-    s.bad("edit", undo.clone(), "input to another model");
-    assert!(std::fs::read(&part).unwrap() == before);
-    s.good("make", json!({"model":"assembly","script":POST,"out":"assembly.glb","picture":false}));
-    s.good("edit", undo);
-    assert!(std::fs::read(&part).unwrap() != before);
 }
 
 #[test]

@@ -44,7 +44,7 @@ use std::time::Duration;
 const USAGE: &str = "reze CLI / headless JSONL daemon\n\
          Usage:\n\
            reze --json <job> ...   (one short result or error, see docs/cli.md)\n\
-           reze make <script.rz> -o <out.glb> [--set name=value] [--emit <script.jsonl>] [--textures 512|1k|2k|4k] [--no-check]\n\
+           reze make <script.rz> -o <out.glb> [--set name=value] [--emit <script.jsonl>] [--textures 512|1k|2k|4k|8k] [--no-check]\n\
                      [--max-triangles <n>] [--share off|auto|all] [--instancing] [--quantize] [--compress] [--optimize]\n\
                      [--lods <n>] [--cache <dir>] [--no-cache] [--times]\n\
                      [--sheet <picture.png> [--views 35:20,...] [--zoom part]]   (one round: draft, check, pictures, what changed)\n\
@@ -69,7 +69,7 @@ const USAGE: &str = "reze CLI / headless JSONL daemon\n\
            reze measure-ref <picture> --known \"x,y x,y = 7m\" --points \"name: x,y x,y\"\n\
            reze measure-ref <drawing> --axes \"x: x,y x,y; y: ..; z: ..\" --known \"x,y x,y = 7m\" [-o <folder>]   (camera of an angled drawing)\n\
            reze look-check <model.glb> [-o <folder>]\n\
-           reze mcp    (Model Context Protocol server on stdio)\n\
+           reze mcp [--author]    (Model Context Protocol server on stdio)\n\
            reze lsp [--check <script.rz> ... [--json]]   (mistakes and fixes in an editor as you type; --check lists them without building)\n\
            reze serve [--save-op-log <path>] [--listen 127.0.0.1:<port>] [--wal <path>] [--max-undo <n>]\n\
            reze run-script <script.jsonl> [--save-op-log <path>] [--wal <path>] [--max-undo <n>] [--quiet]\n\
@@ -112,13 +112,13 @@ fn usage_of(command: &str) -> Option<String> {
         }
     }
     let more = match command {
-        "make" => "-o the .glb (or .usda, .stl, .3mf, without --emit) | --textures 1k for quick drafts, 4k for the final file | --set changes a `let` | --no-check skips the search for crossing and loose parts\nPrints JSON: size (x y z in meters), span (lowest and highest corner: is it centered, does it stand on y 0), total_triangles, heaviest parts, lights, glb_bytes. Next: `reze shot`, `reze guide export`",
+        "make" => "-o the .glb (or .usda, .stl, .3mf, without --emit) | --textures 1k for drafts, 4k or 8k for masters | --set changes a `let` | --no-check skips the search for crossing and loose parts\nPrints JSON: size (x y z in meters), span (lowest and highest corner: is it centered, does it stand on y 0), total_triangles, heaviest parts, lights, glb_bytes. Next: `reze shot`, `reze guide export`",
         "check" => "Names parts that cross, touch nothing or have broken triangles, at rest and through every clip, with place and fix.\n--tol overlap tolerance | --gap contact distance | --json full report | --totals-only JSON counts and brief | --compact paged JSON (--offset starts at 0, --limit 1-100, default 10) | --html FILE.html offline report | --flicker opt in to separate serious visible coincident-face warnings at rest in text/JSON (no exit-code change)",
         "making" => "Per part, for whoever makes it. A part that is open gets no volume or mass, with the reason (exit 1).\n--density kg/m3, or 2.7g/cm3 | --pull x, y or z, the way a mold opens | --draft the least wanted | --wall adds up the area of thinner walls",
         "scans" => "Without words it lists every scanned surface. First those in `scans` in this folder, then the library: REZE_SCANS, or `scans` beside the program.",
         "photo-scan" => photo_cmd::HELP,
         "fit" => fit::HELP,
-        "guide" => "`reze guide words` lists every word this program knows, by what you want to do.",
+        "guide" => "Use `reze guide quick` to start, `reze guide quick paint` for a short script, `reze guide 'wear()'` for arguments, `reze guide wear` for examples or `reze guide materials` for the whole page. `reze guide words` lists every word by purpose.",
         _ => "",
     };
     (!out.is_empty()).then(|| [out.join("\n"), more.to_string()].join("\n").trim_end().to_string())
@@ -1433,6 +1433,7 @@ fn main() {
         "bench" => bench::cmd_bench(&args[1..]),
         "ship" => ship::cmd_ship(&args[1..]),
         "check-creature" => creature::cmd_check(&args[1..]),
+        "mcp" if args[1..] == ["--author"] => reze_mcp::serve_author(),
         "mcp" => reze_mcp::serve(),
         "guide" => {
             println!("{}", reze_mcp::library::guide(&args[1..].join(" ")).trim_end());

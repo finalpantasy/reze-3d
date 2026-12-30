@@ -93,14 +93,18 @@ fn mistakes_on_a_line_are_told() {
 
 const HILL: &str = "let line = route([0m,10m,0m], [0m,10m,5m], [0m,8.5m,10m], [0m,5m,15m], [0m,1.5m,20m], [0m,0m,25m], [0m,0m,40m], [0m,0m,60m])\n";
 
+/// How far everything moved along x, the node and the shape inside it added up.
+fn moved_x(text: &str) -> f64 {
+    text.split("\"translation\":[").skip(1).filter_map(|t| t.split(',').next()?.parse::<f64>().ok()).sum()
+}
+
 #[test]
 fn height_turns_into_speed() {
     let s = format!("{HILL}let trip = coast(line, 0m, start: 3m, roll: 0, air: 0)\nlet v = coast_speed(trip, coast_time(trip) - 0.1)\nshow box(1m,1m,1m) |> move(v, 0m, 0m)");
     let text = serde_json::to_string(&compile(&s, &[]).unwrap()).unwrap();
     // 10 m down from 3 m a second
     let want = (9.0f64 + 2.0 * 9.81 * 10.0).sqrt();
-    let near = text.split(|c: char| !(c.is_ascii_digit() || c == '.')).filter_map(|n| n.parse::<f64>().ok()).any(|n| (n - want).abs() < 0.05);
-    assert!(near, "no {want} in {text}");
+    assert!((moved_x(&text) - want).abs() < 0.05, "no {want} in {text}");
 }
 
 #[test]
@@ -131,11 +135,7 @@ fn m24_reg_coast_rejects_end_of_open_line_conserves_open_ramp_energy_and_caps_em
     );
     let text = serde_json::to_string(&compile(&s, &[]).unwrap()).unwrap();
     let want = (4.0f64 + 2.0 * 9.81 * 10.0).sqrt();
-    let near = text
-        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .filter_map(|n| n.parse::<f64>().ok())
-        .any(|n| (n - want).abs() < 0.08);
-    assert!(near, "expected final speed ~{want:.3} m/s in {text}");
+    assert!((moved_x(&text) - want).abs() < 0.08, "expected final speed ~{want:.3} m/s in {text}");
 
     // A 4th point element with length unit (`0m` instead of `0deg` or plain `0`) must be rejected.
     assert!(error("let line = route([0m,1m,0m,0m], [0m,1m,10m,0m])\nshow rail(line, 5cm)").contains("no point"));

@@ -22,6 +22,34 @@ pub struct BakeMeshParams<'a> {
     pub seed: u64,
 }
 
+/// Start with fresh file hashes at the first texture read of a live request.
+/// A whole script acts as one request, even without ahead-of-time preparation.
+#[derive(Clone, Copy, Default)]
+pub(super) struct TextureInputs {
+    script: bool,
+    started: bool,
+}
+
+impl TextureInputs {
+    pub(super) fn script() -> Self {
+        Self { script: true, started: false }
+    }
+
+    pub(super) fn next_request(&mut self) {
+        if !self.script {
+            self.started = false;
+        }
+    }
+
+    fn begin(&mut self, recipe: &TextureRecipe) {
+        if !self.started && reze_tex::reads_images(recipe) {
+            // A replacement can have the same timestamp and length.
+            reze_files::new_build();
+            self.started = true;
+        }
+    }
+}
+
 pub(crate) fn handle_create_texture(
     store: &mut SceneStore,
     id: &str,
@@ -35,9 +63,9 @@ pub(crate) fn handle_create_texture(
     if store.state.textures.contains_key(id) {
         return Err(RezeError::duplicate(format!("duplicate texture id '{id}'")));
     }
-    if !size.is_power_of_two() || !(64..=4096).contains(&size) {
+    if !reze_tex::valid_texture_size(size) {
         return Err(RezeError::texture(format!(
-            "texture '{id}' size {size} must be a power of two in [64, 4096]"
+            "texture '{id}' size {size} must be a power of two in [64, {}]", reze_tex::MAX_TEXTURE_SIZE
         )));
     }
     let def = TextureDef {
@@ -45,6 +73,7 @@ pub(crate) fn handle_create_texture(
         size,
         recipe: recipe.clone(),
     };
+    store.texture_inputs.begin(recipe);
     let (maps, hit) = store.texture_cache.get_or_generate_tracked(&def)?;
     if hit {
         store.cache_hits += 1;
@@ -77,9 +106,9 @@ pub(crate) fn handle_update_texture(
         .map(|(_, def, _)| def.size)
         .ok_or_else(|| RezeError::not_found(format!("texture '{id}' not found")))?;
     let target_size = size.unwrap_or(existing_size);
-    if !target_size.is_power_of_two() || !(64..=4096).contains(&target_size) {
+    if !reze_tex::valid_texture_size(target_size) {
         return Err(RezeError::texture(format!(
-            "texture '{id}' size {target_size} must be a power of two in [64, 4096]"
+            "texture '{id}' size {target_size} must be a power of two in [64, {}]", reze_tex::MAX_TEXTURE_SIZE
         )));
     }
     let new_def = TextureDef {
@@ -87,6 +116,7 @@ pub(crate) fn handle_update_texture(
         size: target_size,
         recipe: recipe.clone(),
     };
+    store.texture_inputs.begin(recipe);
     let (maps, hit) = store.texture_cache.get_or_generate_tracked(&new_def)?;
     if hit {
         store.cache_hits += 1;
@@ -161,10 +191,10 @@ pub fn handle_bake_mesh_textures_ex(
     }
 
     let target_size = params.size.unwrap_or(512);
-    if !target_size.is_power_of_two() || !(64..=4096).contains(&target_size) {
+    if !reze_tex::valid_texture_size(target_size) {
         return Err(RezeError::texture(format!(
-            "bake texture '{}' size {target_size} must be a power of two in [64, 4096]",
-            params.out_texture_id
+            "bake texture '{}' size {target_size} must be a power of two in [64, {}]",
+            params.out_texture_id, reze_tex::MAX_TEXTURE_SIZE
         )));
     }
 
@@ -226,6 +256,7 @@ pub fn handle_bake_mesh_textures_ex(
         }
     };
 
+    store.texture_inputs.begin(&base_recipe);
     let opts = bake_options(params, base_recipe.clone());
     let maps = store.ahead.baked(params.out_texture_id, &mesh_data, &opts)?;
     store.cache_misses += 1;

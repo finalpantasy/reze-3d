@@ -81,27 +81,38 @@ pub(super) fn dirt(at: At<'_>, n: V, hollow: f32, low: f32, ao: f32, scanned: bo
     (k, fine)
 }
 
-/// Narrow columns under an edge or a rusty spot. A farther spot has a
-/// smaller maximum contribution than a nearer one.
-pub(super) fn run_down(out: &Edges, at: At<'_>, n: V, a: f32, seed: u64) -> f32 {
-    if n[1].abs() > 0.7 { return 0.0; }
-    let column = at.project(Projection::Run(0.05), 0.011, 3, seed);
+/// Rust drains down narrow, irregular paths. Fix potential sources in world
+/// space so a spot stays put as we move along a run. Sliding the sample grid
+/// with the shading point would stamp the same spot at every step.
+pub(super) fn run_down(out: &Edges, at: At<'_>, n: V, a: f32, seed: u64, top: f32) -> f32 {
+    if n[1].abs() > 0.7 || at.p[1] >= top { return 0.0; }
+    let column = at.project(Projection::Run(0.05), 0.011, 3, seed + 2);
     let thread = sm(0.5, 0.68, column);
     if thread <= 0.0 { return 0.0; }
-    let long = 0.08 + 0.45 * at.project(Projection::Run(0.0), 0.05, 2, seed + 1);
+    let drift = at.project(Projection::Run(0.0), 0.05, 2, seed + 3);
+    let long = 0.08 + 0.45 * drift;
+    // Sixteen 35 mm intervals cover even the longest 530 mm run. Offset
+    // neighboring columns smoothly and include the upper rim exactly once.
+    let first = (at.p[1] / 0.035 - drift).floor() + 1.0;
+    let source = |i: usize| ((first + i as f32 + drift) * 0.035).min(top);
+    let column = at.column(source, seed);
     let mut best = 0.0f32;
     let bias = (a - 0.5) * 0.12;
-    let column = at.column(long, seed + 2);
-    for i in 1..=10 {
-        let t = i as f32 / 10.5;
+    for i in 0..16 {
+        let y = source(i);
+        let h = y - at.p[1];
+        let t = h / long;
         let weight = 1.0 - t * t;
-        if best > weight + 0.00001 { break; }
-        let o = [at.p[0], at.p[1] + long * t, at.p[2]];
-        let cloud = column.as_ref().map_or_else(|| fbm3(o, 0.035, 3, seed + 2), |v| v[i - 1]);
-        // Even a point right on the edge adds at most 0.16.
-        if cloud + 0.16 + bias <= 0.66 { continue; }
-        let spot = cloud + out.near(o).max(0.0) * 0.16 + bias;
-        best = best.max(sm(0.66, 0.76, spot) * weight);
+        if best >= weight { break; }
+        let o = [at.p[0], y, at.p[2]];
+        // The same first three octaves as the broad rust patches. Fade in
+        // below the source so crossing its height cannot introduce a seam.
+        let cloud = column.as_ref().map_or_else(|| fbm3(o, 0.11, 3, seed), |v| v[i]);
+        if cloud + 0.16 + bias > 0.65 {
+            let spot = cloud + out.near(o).max(0.0) * 0.16 + bias;
+            best = best.max(sm(0.65, 0.75, spot) * weight * sm(0.0, 0.01, h));
+        }
+        if y >= top { break; }
     }
     best * thread
 }
@@ -121,19 +132,49 @@ mod tests {
         if solid { rim } else { rim.max(face).max(scratch * a * 0.7) }
     }
 
-    fn run_all(out: &Edges, p: V, n: V, a: f32, seed: u64) -> f32 {
-        if n[1].abs() > 0.7 { return 0.0; }
-        let column = fbm3([p[0], p[1] * 0.05, p[2]], 0.011, 3, seed);
+    fn run_all(out: &Edges, p: V, n: V, a: f32, seed: u64, top: f32) -> f32 {
+        if n[1].abs() > 0.7 || p[1] >= top { return 0.0; }
+        let column = fbm3([p[0], p[1] * 0.05, p[2]], 0.011, 3, seed + 2);
         let thread = sm(0.5, 0.68, column);
-        let long = 0.08 + 0.45 * fbm3([p[0], 0.0, p[2]], 0.05, 2, seed + 1);
+        let drift = fbm3([p[0], 0.0, p[2]], 0.05, 2, seed + 3);
+        let long = 0.08 + 0.45 * drift;
+        let below = (p[1] / 0.035 - drift).floor();
         let mut best = 0.0f32;
-        for i in 1..=10 {
-            let t = i as f32 / 10.5;
-            let o = [p[0], p[1] + long * t, p[2]];
-            let spot = fbm3(o, 0.035, 3, seed + 2) + out.near(o).max(0.0) * 0.16 + (a - 0.5) * 0.12;
-            best = best.max(sm(0.66, 0.76, spot) * (1.0 - t * t));
+        for i in 1..=16 {
+            let y = ((below + i as f32 + drift) * 0.035).min(top);
+            let h = y - p[1];
+            let t = h / long;
+            let o = [p[0], y, p[2]];
+            let spot = fbm3(o, 0.11, 3, seed) + out.near(o).max(0.0) * 0.16 + (a - 0.5) * 0.12;
+            best = best.max(sm(0.65, 0.75, spot) * (1.0 - t * t).max(0.0) * sm(0.0, 0.01, h));
         }
         best * thread
+    }
+
+    #[test]
+    fn rust_flows_down_a_panel_instead_of_repeating_short_dashes() {
+        let rim = Edges::new(vec![([0., 1., 0.], [1., 1., 0.])], 0.03);
+        let (mut wet, mut starts, mut trains) = (0, 0, 0);
+        for x in 0..128 {
+            let mut recent = [-512, -512];
+            let mut inside = false;
+            for row in 0..512 {
+                let p = [(x as f32 + 0.5) / 128., 1. - (row as f32 + 0.5) / 512., 0.];
+                let stain = run_down(&rim, At::single(p), [0., 0., 1.], 0.43, 7000, 1.);
+                if stain > 0.18 {
+                    wet += 1;
+                    if !inside {
+                        starts += 1;
+                        // Three separate marks in under 10 cm of vertical travel.
+                        if row - recent[0] < 51 { trains += 1; }
+                        recent = [recent[1], row];
+                    }
+                }
+                inside = stain > 0.18;
+            }
+        }
+        assert!((3000..20000).contains(&wet), "stain coverage: {wet}/65536");
+        assert!(trains * 10 < starts, "{trains} repeated marks among {starts} starts");
     }
 
     #[test]
@@ -161,8 +202,8 @@ mod tests {
             let wanted = sm(0.85 - 0.8 * a, 1.35 - 0.8 * a, value) * (0.55 + 0.45 * sm(0.3, 0.7, reference));
             assert_eq!(k.to_bits(), wanted.to_bits());
             if k != 0.0 { assert_eq!(fine.to_bits(), reference.to_bits()); }
-            let stain = run_down(&out, At::single(p), n, a, seed);
-            assert_eq!(stain.to_bits(), run_all(&out, p, n, a, seed).to_bits());
+            let stain = run_down(&out, At::single(p), n, a, seed, 0.25);
+            assert_eq!(stain.to_bits(), run_all(&out, p, n, a, seed, 0.25).to_bits());
             for (count, value) in mixed.iter_mut().zip([chipped, k, stain]) {
                 if value > 0.0 && value < 1.0 { *count += 1; }
             }

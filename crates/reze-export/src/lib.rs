@@ -7,6 +7,7 @@ mod imported;
 mod imported_material;
 pub mod stream;
 mod material_ext;
+mod texture_attributes;
 pub mod textures;
 pub mod usda;
 
@@ -354,7 +355,13 @@ pub(crate) struct MeshAccessors {
     fit: Option<pack::Fit>,
 }
 
-fn push_mesh_data<'a>(bin: &mut BinBuilder<'a>, data: &'a MeshData, needs_tangents: bool) -> MeshAccessors {
+fn push_mesh_data<'a>(
+    bin: &mut BinBuilder<'a>,
+    data: &'a MeshData,
+    needs_tangents: bool,
+    shared: &mut texture_attributes::Shared<'a>,
+) -> MeshAccessors {
+    use texture_attributes::Kind;
     use stream::Seg;
     let pos_acc = bin.push_late(Seg::Floats(data.positions.as_flattened()), 5126, "VEC3", 12);
     if !data.positions.is_empty() {
@@ -363,9 +370,9 @@ fn push_mesh_data<'a>(bin: &mut BinBuilder<'a>, data: &'a MeshData, needs_tangen
         bin.accessors[pos_acc]["max"] = json!(hi.map(norm_f32));
     }
     let norm_acc = bin.push_late(Seg::Floats(data.normals.as_flattened()), 5126, "VEC3", 12);
-    let uv_acc = bin.push_late(Seg::Floats(data.uvs.as_flattened()), 5126, "VEC2", 8);
-    let uv1_acc = (!data.uvs1.is_empty()).then(|| bin.push_late(Seg::Floats(data.uvs1.as_flattened()),5126,"VEC2",8));
-    let tangent_acc = textures::push_tangent_accessor(bin, data, needs_tangents);
+    let uv_acc = shared.push(bin, Kind::Uv0, &data.uvs);
+    let uv1_acc = (!data.uvs1.is_empty()).then(|| shared.push(bin, Kind::Uv1, &data.uvs1));
+    let tangent_acc = textures::push_tangent_accessor(bin, data, needs_tangents, shared);
     let (joints_acc, weights_acc) = skinning::push_skin_vertex_accessors(bin, data);
     let color_acc = bin.push_colors(&data.colors);
     let idx_acc = bin.push_late(Seg::Ints(data.indices.as_flattened()), 5125, "SCALAR", 4);
@@ -443,7 +450,7 @@ fn material_to_gltf(
             "clearcoatRoughnessFactor": norm_f32(cc.roughness),
         });
     }
-    textures::apply_material_textures(mat, &mut obj, tex_res)?;
+    textures::apply_material_textures(mat, &mut obj, tex_res, used)?;
     if let Some(b) = mat.texture_id.as_ref().and_then(|t| tex_res.bindings_by_id.get(t)) {
         used.extend(material_ext::apply(&b.extensions, &mut obj));
     }
@@ -516,12 +523,21 @@ pub fn layout_glb<'a>(
         FastMap::with_capacity_and_hasher(mat_list.len(), Default::default());
     let mut mat_has_texture: FastMap<&str, bool> =
         FastMap::with_capacity_and_hasher(mat_list.len(), Default::default());
-    let mut mat_imported: FastMap<&str, &reze_types::ImportedMaterial> = FastMap::default();
+    // Imported material ID -> whether its effective sampling needs UV1.
+    let mut mat_imported: FastMap<&str, bool> = FastMap::default();
     for (_mid, m) in &mat_list {
         let idx = gltf_materials.len();
         mat_index_by_name.insert(m.id.as_str(), idx);
         mat_has_texture.insert(m.id.as_str(), m.imported.is_none() && m.texture_id.is_some());
-        if let Some(imported) = &m.imported { mat_imported.insert(m.id.as_str(), imported); }
+        if let Some(imported) = &m.imported {
+            let needs_uv1 = imported.textures.values().any(|b| b.effective_tex_coord() == 1);
+            mat_imported.insert(m.id.as_str(), needs_uv1);
+        } else if let Some(slots) = m.texture_id.as_ref().and_then(|id| tex_res.imported.get(id)) {
+            // Like typed imports, a file normal on UV1 must not get UV0 tangents.
+            if slots.iter().any(|s| s.transform.and_then(|t| t.tex_coord).unwrap_or(s.tex_coord) == 1) {
+                mat_imported.insert(m.id.as_str(), true);
+            }
+        }
         gltf_materials.push(material_to_gltf(m, &mut uses_clearcoat, &mut used_extensions, &mut tex_res, &mut bin, &mut imported_state)?);
     }
 
@@ -536,9 +552,9 @@ pub fn layout_glb<'a>(
     let mut mesh_has_imported: FastSet<&str> = FastSet::default();
     let mut mesh_requires_uv1: FastMap<&str, &str> = FastMap::default();
     let mut note_imported = |mesh_id, material_name| {
-        if let Some(im) = mat_imported.get(material_name) {
+        if let Some(&needs_uv1) = mat_imported.get(material_name) {
             mesh_has_imported.insert(mesh_id);
-            if im.textures.values().any(|b| b.transform.as_ref().and_then(|t| t.tex_coord).unwrap_or(b.tex_coord) == 1) {
+            if needs_uv1 {
                 mesh_requires_uv1.insert(mesh_id, material_name);
             }
         }
@@ -571,6 +587,7 @@ pub fn layout_glb<'a>(
     let levels = |id: &str| options.lods.and_then(|l| l.get(id)).map_or(&[][..], Vec::as_slice);
     let special = options.quantize || options.compress || options.lods.is_some();
     let mut jobs: Vec<pack::Job> = Vec::new();
+    let mut shared = texture_attributes::Shared::new(mesh_list.len());
     for mdef in &mesh_list {
         mdef.data.validate_uv1()?;
         for level in levels(mdef.id) {
@@ -595,9 +612,10 @@ pub fn layout_glb<'a>(
             jobs.extend(levels(mdef.id).iter().map(|m| (m, fit, needs_t)));
             continue;
         }
-        let acc = push_mesh_data(&mut bin, mdef.data, needs_t);
+        let acc = push_mesh_data(&mut bin, mdef.data, needs_t, &mut shared);
         mesh_accessors_by_name.insert(mdef.id, (acc, mdef.material_id));
     }
+    drop(shared);
     let mut lod_accessors: FastMap<&str, Vec<MeshAccessors>> = FastMap::default();
     let mut packed = pack::push_all(&mut bin, &jobs, options)?.into_iter();
     for mdef in mesh_list.iter().filter(|_| special) {

@@ -4,6 +4,10 @@ use super::{arrays, list, Doc, Model, Node, Use, Value};
 pub(super) const EXT: &str = "EXT_mesh_gpu_instancing";
 
 pub(super) fn place(doc: &Doc, model: &mut Model, usage: Use) -> Result<(), String> {
+    place_with_budget(doc, model, usage, 512 << 20)
+}
+
+fn place_with_budget(doc: &Doc, model: &mut Model, usage: Use, mut budget: usize) -> Result<(), String> {
     for (i, source) in list(&doc.root, "nodes").iter().enumerate() {
         let Some(ext) = source["extensions"].get(EXT) else {
             continue;
@@ -11,14 +15,15 @@ pub(super) fn place(doc: &Doc, model: &mut Model, usage: Use) -> Result<(), Stri
         if source["mesh"].as_u64().is_none() {
             return Err(format!("{EXT} node {i} has no mesh"));
         }
-        // Scene selection may have cleared the mesh of an inactive node.
-        let Some(mesh) = model.nodes[i].mesh.take() else {
+        if !model.in_scene(i) {
             continue;
-        };
+        }
+        let mesh = model.nodes[i].mesh.take().ok_or_else(|| format!("{EXT} node {i} has no mesh"))?;
         if mesh >= model.meshes.len() {
             return Err(format!("{EXT} node {i} has no mesh {mesh}"));
         }
-        expand(doc, model, i, mesh, ext, usage).map_err(|e| format!("{EXT} node {i}: {e}"))?;
+        expand(doc, model, i, mesh, ext, usage, &mut budget)
+            .map_err(|e| format!("{EXT} node {i}: {e}"))?;
     }
     Ok(())
 }
@@ -30,6 +35,7 @@ fn expand(
     mesh: usize,
     ext: &Value,
     usage: Use,
+    budget: &mut usize,
 ) -> Result<(), String> {
     let carrier = &model.nodes[parent];
     // A lossless repack only needs the placement count for its summary.
@@ -74,7 +80,15 @@ fn expand(
             return Err(format!("invalid {key} accessor"));
         }
     }
-    let n = count.ok_or("empty attributes")? as usize;
+    // Even a custom-only stream creates one Node and its name per copy.
+    // Count the numeric suffix and up to ten decoded TRS floats. Charge
+    // each carrier before reading streams, even if it reuses an accessor.
+    let bytes = std::mem::size_of::<Node>() + carrier.name.len() + 24 + std::mem::size_of::<[f32; 10]>();
+    let n = usize::try_from(count.ok_or("empty attributes")?).map_err(|_| "too many instances")?;
+    *budget = n
+        .checked_mul(bytes)
+        .and_then(|used| budget.checked_sub(used))
+        .ok_or("instance data exceeds the placement budget. Split the model or shorten node names")?;
     let t = attrs
         .get("TRANSLATION")
         .map(|a| arrays::<3>(doc, a))
@@ -109,4 +123,43 @@ fn expand(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn placement_budget_counts_repeated_names_and_custom_only_streams() {
+        let name = "pin".repeat(1024);
+        let group = json!({"name":name,"mesh":0,"extensions":{(EXT):{"attributes":{"_ID":0}}}});
+        let mut doc = Doc {
+            root: json!({
+                "nodes":[group,group], "meshes":[{"primitives":[]}],
+                "accessors":[{"count":2,"componentType":5121,"type":"SCALAR"}]
+            }),
+            buffers: Vec::new(),
+            unpacked: Vec::new(),
+        };
+        let input = Model {
+            nodes: vec![Node { name, mesh: Some(0), ..Default::default() }; 2],
+            meshes: vec![crate::Mesh::default()],
+            ..Default::default()
+        };
+        // Both carriers reuse the same stream. The first group's two nodes
+        // fit in 10 KiB, but their copies for the second group do not.
+        let mut model = input.clone();
+        let err = place_with_budget(&doc, &mut model, Use::Geometry, 10 << 10).unwrap_err();
+        assert!(err.contains("node 1") && err.contains("placement budget"), "{err}");
+        let mut model = input.clone();
+        place_with_budget(&doc, &mut model, Use::Geometry, 16 << 10).unwrap();
+        assert_eq!(model.nodes.len(), 6);
+
+        // A transform stream must fit before the reader tries to decode it.
+        doc.root["nodes"][0]["extensions"][EXT]["attributes"] = json!({"SCALE":0});
+        doc.root["accessors"][0] = json!({"count":4,"componentType":5126,"type":"VEC3","bufferView":0});
+        let err = place_with_budget(&doc, &mut input.clone(), Use::Geometry, 10 << 10).unwrap_err();
+        assert!(err.contains("placement budget"), "{err}");
+    }
 }

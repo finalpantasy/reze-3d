@@ -283,3 +283,23 @@ fn a_sum_after_a_piped_step_in_brackets_says_where_brackets_go() {
     let text = faults("show (box(1m,1m,1m) |> bevel(2cm, 2)")[0].to_string();
     assert!(!text.contains(hint), "{text}");
 }
+
+#[test]
+fn edit_verification_stops_only_after_an_earlier_error() {
+    let given: Given = (&[], std::path::Path::new("."), (crate::Share::Off, false, false));
+    let bad = "show box(1m, 1m, 1m) |> texture(wood, 20cm)\n";
+    let source = bad.repeat(4);
+    let shown = inspect(&source, given).unwrap_err();
+    assert_eq!(shown.iter().map(|d| d.line).collect::<Vec<_>>(), [1, 2, 3, 4]);
+    let later = inspect_edit(&source, given, 3).unwrap_err();
+    assert_eq!(later.len(), 1);
+    assert_eq!(later[0].line, 1);
+    assert_eq!(inspect_edit(&source, given, 1).unwrap_err(), shown);
+
+    // The parser can encounter a later syntax problem before evaluation
+    // reaches the bad material. Keep looking until a prior error is known.
+    let syntax = format!("{bad}show box(1m, 1m, 1m)\nshow sphere(1m\n");
+    let earlier = inspect_edit(&syntax, given, 2).unwrap_err();
+    assert_eq!(earlier[0].line, 1, "{earlier:?}");
+    assert!(inspect_edit("show box(1m, 1m, 1m)\n", given, 1).is_ok());
+}

@@ -5,7 +5,7 @@ use std::{path::Path, time::Instant};
 use reze_io::{Options, Up};
 use serde_json::json;
 
-const USAGE: &str = "reze convert IN -o OUT.glb|.fbx|.stl|.3mf [--unit mm|cm|m|in|NUMBER] [--up y|z]\nreze info IN [--unit ..] [--up ..]";
+const USAGE: &str = "reze convert IN -o OUT.glb|.fbx|.obj|.stl|.3mf [--unit mm|cm|m|in|NUMBER] [--up y|z]\nreze info IN [--unit ..] [--up ..]";
 
 /// True when `info` should treat the argument as a model file.
 pub fn is_model(path: &str) -> bool {
@@ -86,7 +86,7 @@ pub fn cmd_convert(args: &[String]) -> i32 {
 
 pub(super) fn convert(args: &[String]) -> Result<String, String> {
     parse(args).and_then(|a| {
-        let out = a.output.ok_or(format!("convert needs -o OUT.glb, .fbx, .stl or .3mf\n{USAGE}"))?;
+        let out = a.output.ok_or(format!("convert needs -o OUT.glb, .fbx, .obj, .stl or .3mf\n{USAGE}"))?;
         reze_files::used(a.input);
         reze_files::check(out).map_err(|e| e.to_string())?;
         let start = Instant::now();

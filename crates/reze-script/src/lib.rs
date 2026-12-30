@@ -159,6 +159,10 @@ fn build_here(
 ) -> Result<Compiled, String> {
     let program = parse::program(source)?;
     let scene = eval::run(&program, settings, dir, detail, mask)?;
+    finish_scene(scene, how, detail)
+}
+
+fn finish_scene(scene: eval::Scene, how: (Share, bool, bool), detail: Option<f64>) -> Result<Compiled, String> {
     let (mut commands, mut plan, sharing, models) = emit::commands(&scene, how)?;
     if !scene.held.is_empty() {
         commands.iter_mut().chain([&mut plan]).for_each(|c| eval::paint::fill(c, &scene.held));

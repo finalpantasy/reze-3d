@@ -76,3 +76,26 @@ fn chosen_faces_wear_a_texture_at_its_own_size() {
     let long = commands(&ends.replace("60cm", "6m"), Share::Auto);
     assert_eq!(long.iter().find(|c| c["op"] == "create_texture").unwrap()["recipe"]["repeat"], 0.3);
 }
+
+#[test]
+fn fitting_the_longer_tile_cannot_override_an_explicit_size() {
+    let sizes = |script: &str| {
+        let mut sizes: Vec<_> = commands(script, Share::Auto).iter().filter(|c| c["op"] == "create_texture").map(|c| {
+            assert!(c.get("fit").is_none() && c.get("keep_size").is_none(), "{c}");
+            c["size"].as_u64().unwrap()
+        }).collect();
+        sizes.sort_unstable();
+        sizes
+    };
+    let little = r#"box(10cm,10cm,5cm) |> texture("rust", 30cm)"#;
+    let big = r#"box(2m,1m,5cm) |> texture("rust", 30cm) |> move(3m,0m,0m)"#;
+    let ordinary = sizes(&format!("show ({little}) + ({big})"));
+    assert_eq!(ordinary.len(), 1, "automatic sharing should remain available");
+    let mut want = vec![ordinary[0], 4096];
+    want.sort_unstable();
+    assert_eq!(sizes(&format!("show ({little} |> res(4096)) + ({big})")), want);
+    let mut capped = sizes(&format!("show {little}"));
+    capped.push(256);
+    capped.sort_unstable();
+    assert_eq!(sizes(&format!("show ({little}) + ({big} |> res(256))")), capped);
+}

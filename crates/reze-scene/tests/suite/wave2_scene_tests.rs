@@ -174,7 +174,28 @@ fn skinning_rejects_zero_negative_oob_weights_and_exports_valid_auto_skin() {
     });
     assert!(!r_len.ok);
 
-    // 5. Valid AutoDistance skin binds & exports valid GLB
+    // 5. Explicit weights are relative. Tiny and very large finite pairs
+    // both normalize, and only a zero-weight lane can ignore a missing joint.
+    let bind = |joints, weights| Request::BindSkin {
+        node_id: "bar".into(),
+        mesh_id: None,
+        skeleton_id: "rig".into(),
+        mode: SkinBindMode::Explicit {
+            joints: vec![joints; vcount],
+            weights: vec![weights; vcount],
+        },
+    };
+    let tiny = 2f32.powi(-20);
+    assert!(!store.apply(bind([0, 7, 0, 0], [1.0 - tiny, tiny, 0.0, 0.0])).ok);
+    for size in [1e-12, f32::MAX] {
+        let response = store.apply(bind([0, 1, 7, 0], [size, size, 0.0, 0.0]));
+        assert!(response.ok, "{:?}", response.message);
+        let bound = &store.state.meshes["bar_m"].data;
+        assert_eq!(bound.joints[0], [0, 1, 0, 0]);
+        assert_eq!(bound.weights[0], [0.5, 0.5, 0.0, 0.0]);
+    }
+
+    // 6. Valid AutoDistance skin binds & exports valid GLB
     let r_auto = store.apply(Request::BindSkin {
         node_id: "bar".into(),
         mesh_id: None,

@@ -103,7 +103,7 @@ fn bare(s: &[Piece]) -> Shape {
     s.iter().filter(|p| is_mount(p).is_none()).cloned().collect::<Vec<_>>().into()
 }
 
-fn marker(what: Value, place: Mat) -> Piece {
+pub(super) fn marker(what: Value, place: Mat) -> Piece {
     Piece { place, extra: Some(what.into()), ..Piece::new(Value::Null, [0.0; 3], [0.0; 3]) }
 }
 

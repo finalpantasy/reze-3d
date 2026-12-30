@@ -31,5 +31,5 @@ pub fn bare(commands: &mut [Value]) {
 fn sound(c: &Value) -> bool {
     let size = c["size"].as_u64().unwrap_or(256) as u32;
     let Ok(recipe) = serde_json::from_value::<TextureRecipe>(c["recipe"].clone()) else { return false };
-    size.is_power_of_two() && (64..=4096).contains(&size) && !recipe.contains_card_atlas() && reze_tex::hash_sources(&recipe, &mut Sha256::new()).is_ok()
+    reze_tex::valid_texture_size(size) && !recipe.contains_card_atlas() && reze_tex::hash_sources(&recipe, &mut Sha256::new()).is_ok()
 }

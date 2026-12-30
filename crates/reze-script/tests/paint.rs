@@ -16,6 +16,24 @@ fn wrong(s: &str) -> String {
 }
 
 #[test]
+fn eight_k_is_local_to_the_selected_finish_and_its_unwrap() {
+    let script = r#"let cloth = box(1m,1m,1m) |> finish("seat_cloth")"#;
+    let tile = made(&format!("{script}\nshow cloth + (cloth |> res(8192) |> move(2m,0m,0m))"));
+    let mut sizes: Vec<_> = tile.iter().filter(|c| c["op"] == "create_texture")
+        .map(|c| c["size"].as_u64().unwrap()).collect();
+    sizes.sort_unstable();
+    assert_eq!(sizes.len(), 2);
+    assert!(sizes[0] <= 4096);
+    assert_eq!(sizes[1], 8192);
+    let baked = made(&format!("{script}\nshow cloth |> seamless() |> res(8192)"));
+    assert!(baked.iter().any(|c| c["op"] == "bake_mesh_textures" && c["size"] == 8192));
+    assert!(baked.iter().any(|c| c["op"] == "create_mesh" && c["recipe"]["tex_size"] == 8192));
+    for bad in [8191.0, 8192.5, 16384.0] {
+        assert!(wrong(&format!("{script}\nshow cloth |> res({bad})")).contains("8192"));
+    }
+}
+
+#[test]
 fn any_look_goes_through_a_mask() {
     for look in [
         "paint(\"#c02020\", 0.3)", "lacquer(\"#c02020\")", "texture(\"rust\", 30cm)", "dirt(0.7)", "shade(0.7)", "grime(0.4)", "wear(0.5)", "rust(0.5, \"#803010\")",
@@ -292,4 +310,52 @@ fn a_tint_in_lacquer_leaves_its_clear_coat_alone() {
     // other paint is made as it was
     let (r, _) = looks_of("show box(20cm,20cm,20cm) |> paint(\"#151a24\", 0.22) |> coat(noise(7cm) * 0.35, paint(\"#2a303a\", 0.45))");
     assert_eq!(r["base"]["name"], "paint");
+}
+
+#[test]
+fn denim_accepts_a_physical_repeat_and_two_yarn_colors() {
+    let all = made(r##"show box(8cm,8cm,1cm) |> texture("denim",8cm,"#134063","#d5ceb2")"##);
+    let tex = all.iter().find(|c| c["op"] == "create_texture").unwrap();
+    assert_eq!(tex["recipe"]["name"], "denim");
+    assert_eq!(tex["recipe"]["colors"].as_array().unwrap().len(), 2);
+    assert!((tex["recipe"]["repeat"].as_f64().unwrap() - 0.08).abs() < 1.0e-6);
+}
+
+#[test]
+fn resolution_survives_finish_layers_and_sets_the_uv_margin() {
+    let check = |script: &str, size: u32| {
+        let commands = made(script);
+        let bake = commands.iter().find(|c| c["op"] == "bake_mesh_textures").unwrap();
+        let mesh = commands.iter().find(|c| c["op"] == "create_mesh" && c["id"] == bake["mesh_id"]).unwrap();
+        assert_eq!(bake["size"], size, "{script}");
+        assert_eq!(mesh["recipe"]["tex_size"], size, "{script}");
+    };
+    let small = r##"show box(12cm,10cm,1cm) |> enamel_paint("#2f6f73")"##;
+    check(&format!("{small} |> res(4096) |> wear(0.46)"), 4096);
+    check(&format!("{small} |> wear(0.46) |> res(1024) |> dirt() |> grime()"), 1024);
+    check(&format!("{small} |> res(4096) |> wear(0.46) |> res(512) |> grime()"), 512);
+    check(&format!(r#"{small} |> res(4096) |> dirt() |> res(512) |> text("A", 1cm)"#), 512);
+    check(&format!("{small} |> res(4096) |> dirt(0.0) |> wear(0.0)"), 4096);
+    check(&format!("{small} |> wear(0.46)"), 256);
+    check(r#"show box(2m,1m,5cm) |> texture("rust", 30cm) |> res(256) |> dirt()"#, 256);
+}
+
+#[test]
+fn the_word_index_shows_a_working_coat_in_mask_then_look_order() {
+    let index = include_str!("../../../docs/words.md");
+    let row = index.lines().find(|l| l.starts_with("**Paint by place:**")).unwrap();
+    let example = row.split('`').find(|s| s.starts_with("coat(")).expect("an example coat");
+    let steps = layers(&format!("show box(20cm,20cm,20cm) |> paint(\"#356864\") |> {example}"));
+    assert_eq!(steps.len(), 1);
+    assert!(steps[0]["coat"]["mask"].is_object());
+}
+
+#[test]
+fn a_reversed_coat_points_to_the_argument_order() {
+    for look in ["paint(\"#f2c243\")", "lacquer(\"#abcd12\")", "texture(\"wood\", 3cm)"] {
+        let e = wrong(&format!("show box(20cm,20cm,20cm) |> paint(\"#356864\") |> coat({look}, facing(\"up\", 50deg))"));
+        assert!(e.contains("mask first") && e.contains("coat(mask, paint("), "{e}");
+    }
+    let e = wrong("show box(20cm,20cm,20cm) |> paint(\"#356864\") |> coat(missing_mask, dirt())");
+    assert!(e.contains("missing_mask") && !e.contains("mask first"), "{e}");
 }

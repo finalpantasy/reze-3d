@@ -506,6 +506,9 @@ pub enum TextureRecipe {
     /// A tiled base with layers and marks, baked onto one unwrapped mesh.
     Finish {
         base: Box<TextureRecipe>,
+        /// Physical tile length for a base without its own scale, in metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repeat_m: Option<f32>,
         #[serde(default)]
         layers: Vec<crate::finish::Layer>,
         #[serde(default)]
@@ -535,6 +538,20 @@ fn push_optional(out: &mut Vec<u8>, v: Option<f32>) {
 }
 
 impl TextureRecipe {
+    /// Metres covered by one tile when projecting a finish onto a mesh.
+    /// Recipes written before finishes carried a repeat use the base's scale.
+    pub fn tile_repeat_m(&self) -> f32 {
+        match self {
+            Self::Finish { base, repeat_m, .. } => repeat_m
+                .filter(|m| m.is_finite() && *m > 0.0)
+                .unwrap_or_else(|| base.tile_repeat_m()),
+            Self::Composite { base, .. } => base.tile_repeat_m(),
+            Self::Mat { repeat, .. } => repeat.clamp(0.005, 50.0),
+            Self::Surface { scale, .. } => scale.unwrap_or(1.0).clamp(0.005, 50.0),
+            _ => 1.0,
+        }
+    }
+
     pub fn contains_card_atlas(&self)->bool {match self {Self::CardAtlas{..}=>true,Self::Composite{base,..}=>base.contains_card_atlas(),_=>false}}
     pub fn canonical_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
@@ -759,8 +776,13 @@ impl TextureRecipe {
                 // left out when not set, so older looks keep their names
                 out.extend_from_slice(format!("{self:?}").replace(", relief: None", "").as_bytes());
             }
-            TextureRecipe::Finish { base, layers, marks } => {
-                out.push(16);
+            TextureRecipe::Finish { base, repeat_m, layers, marks } => {
+                if let Some(m) = repeat_m {
+                    out.push(17);
+                    out.extend_from_slice(&m.to_bits().to_le_bytes());
+                } else {
+                    out.push(16);
+                }
                 out.extend_from_slice(&base.canonical_bytes());
                 out.extend_from_slice(format!("{layers:?}{marks:?}").as_bytes());
             }
@@ -906,6 +928,34 @@ mod tests {
     use super::*;
     use serde::de::value::{Error as DeError, MapDeserializer};
     use serde::de::{IntoDeserializer, Visitor};
+
+    #[test]
+    fn finish_scale_is_optional_and_part_of_the_bake_key() {
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let mut look = json!({"kind":"finish","base":{"kind":"woven_fabric"},"layers":[{"kind":"coat","coat":{
+            "mask":{"ramp":{"dir":[0,1,0],"from":0.2,"to":0.4}},
+            "look":{"kind":"finish","base":{"kind":"woven_fabric"}}
+        }}]});
+        let parse = |v: &serde_json::Value| serde_json::from_value::<TextureRecipe>(v.clone()).unwrap();
+        let old = parse(&look);
+        assert_eq!(old.tile_repeat_m(), 1.0);
+        assert!(!serde_json::to_string(&old).unwrap().contains("repeat_m"));
+        // Recorded before repeat_m was added. Includes a finish inside a mask.
+        let key = old.canonical_bytes();
+        assert_eq!(format!("{:x}", Sha256::digest(&key)),
+            "7a7cc93b829b4601c05ccff8857c5e10b446aff4d9e0085965ed62219d8d72fe");
+
+        look["layers"][0]["coat"]["look"]["repeat_m"] = json!(0.02);
+        let coated = parse(&look).canonical_bytes();
+        assert_ne!(key, coated);
+        look["repeat_m"] = json!(0.2);
+        let scaled = parse(&look);
+        assert_eq!(scaled.tile_repeat_m(), 0.2);
+        assert_ne!(coated, scaled.canonical_bytes());
+        assert_eq!(scaled, parse(&serde_json::to_value(&scaled).unwrap()));
+    }
 
     #[derive(Clone, Copy)]
     enum TestVal {

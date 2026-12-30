@@ -1,56 +1,88 @@
 //! Writes `.stl` and `.3mf` for 3D printing: millimeters, Z up.
 
-use std::{collections::HashMap, fs::File, io::{BufWriter, Write}, path::Path};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufWriter, Seek, SeekFrom, Write},
+    path::Path,
+};
 
-use glam::DVec3;
+use glam::{DMat4, DVec3};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::Model;
 
-/// One printed piece: corners in tenths of a micron, joined where they meet.
+mod points;
+
+/// One printed piece, in millimetres.
 #[derive(Default)]
 struct Solid {
     name: String,
-    corners: Vec<[i64; 3]>,
+    corners: Vec<[f64; 3]>,
     /// three corners and a material
     faces: Vec<([u32; 3], Option<usize>)>,
 }
 
 const STEPS: f64 = 1e4;
 
-fn mm(v: i64) -> f64 {
-    v as f64 / STEPS
-}
-
 impl Solid {
-    /// Edges that do not have exactly one face on each side.
-    fn open_edges(&self) -> usize {
-        // Opposite windings also cancel when four faces meet along one edge.
-        // Count each direction separately. Only a count of one can pass.
-        let mut sides: HashMap<(u32, u32), [u8; 2]> = HashMap::with_capacity(self.faces.len() * 3 / 2);
-        for (f, _) in &self.faces {
-            for (a, b) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
-                let counts = sides.entry((a.min(b), a.max(b))).or_default();
-                let count = &mut counts[usize::from(a > b)];
-                *count = count.saturating_add(1);
+    /// Visit each edge without exactly one face on either side. Group by
+    /// smaller corner first, so only neighbours of one vertex need sorting.
+    fn open_sides(&self, mut visit: impl FnMut(u32, u32)) -> usize {
+        let directed = || self.faces.iter().flat_map(|&([a, b, c], _)| [(a, b), (b, c), (c, a)]);
+        let mut starts = vec![0usize; self.corners.len() + 1];
+        for (a, b) in directed() {
+            starts[a.min(b) as usize] += 1;
+        }
+        let mut end = 0;
+        for offset in &mut starts {
+            end += *offset;
+            *offset = end;
+        }
+        // Fill each range backwards. Its end cursor becomes its start.
+        let mut sides = vec![0u64; end];
+        for (a, b) in directed() {
+            let cursor = &mut starts[a.min(b) as usize];
+            *cursor -= 1;
+            sides[*cursor] = (u64::from(a.max(b)) << 1) | u64::from(a > b);
+        }
+        let mut count = 0;
+        for (a, range) in starts.windows(2).enumerate() {
+            let group = &mut sides[range[0]..range[1]];
+            group.sort_unstable();
+            for pair in group.chunk_by(|x, y| x >> 1 == y >> 1) {
+                // Count a four-way edge once even when its windings cancel.
+                if pair.len() != 2 || pair[0] == pair[1] {
+                    visit(a as u32, (pair[0] >> 1) as u32);
+                    count += 1;
+                }
             }
         }
-        sides.values().filter(|n| **n != [1, 1]).count()
+        count
+    }
+
+    fn open_edges(&self) -> usize {
+        self.open_sides(|_, _| {})
     }
 }
 
-/// The parts of the model as they stand. Pieces a part was split into for its paints are one solid again.
-fn solids(model: &Model) -> Result<Vec<Solid>, String> {
-    let mut out: Vec<Solid> = Vec::new();
-    let mut place: HashMap<usize, usize> = HashMap::new();
-    let mut known: Vec<HashMap<[i64; 3], u32>> = Vec::new();
-    let nodes: Vec<Option<usize>> = if model.nodes.is_empty() {
-        vec![None; model.meshes.len()]
-    } else {
-        (0..model.nodes.len()).filter(|i| model.nodes[*i].mesh.is_some()).map(Some).collect()
-    };
-    for (k, ((m, matrix), node)) in model.placed().into_iter().zip(nodes).enumerate() {
+struct Part {
+    name: String,
+    first: usize,
+    others: Vec<usize>,
+}
+
+/// Group by placement index. Painted pieces from the same part must share
+/// corners, even when other nodes come between them.
+fn parts(model: &Model, placed: &[(usize, DMat4)]) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    let mut place: Vec<Option<usize>> =
+        vec![None; model.nodes.len().max(placed.len())];
+    let mut nodes =
+        (0..model.nodes.len()).filter(|i| model.in_scene(*i) && model.nodes[*i].mesh.is_some());
+    for (k, &(m, _)) in placed.iter().enumerate() {
         let mesh = &model.meshes[m];
+        let node = nodes.next();
         let (key, name) = match node {
             Some(i) => {
                 let n = &model.nodes[i];
@@ -64,64 +96,116 @@ fn solids(model: &Model) -> Result<Vec<Solid>, String> {
             }
             None => (k, mesh.name.clone()),
         };
-        let at = *place.entry(key).or_insert_with(|| {
-            out.push(Solid { name, ..Default::default() });
-            known.push(HashMap::new());
-            out.len() - 1
-        });
-        let (solid, seen) = (&mut out[at], &mut known[at]);
-        let mirrored = matrix.determinant() < 0.0;
-        for p in &mesh.prims {
-            let mut ids = Vec::with_capacity(p.positions.len());
-            for v in &p.positions {
-                let w = matrix.transform_point3(DVec3::from(v.map(f64::from))) * 1000.0 * STEPS;
-                let v = [w.x, -w.z, w.y];
-                if !v.iter().all(|c| c.abs() < 1e15) {
-                    return Err(format!("'{}' is too large to print", solid.name));
+        if let Some(at) = place[key] {
+            out[at].others.push(k);
+        } else {
+            place[key] = Some(out.len());
+            out.push(Part { name, first: k, others: Vec::new() });
+        }
+    }
+    out
+}
+
+struct Summary {
+    count: usize,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    open: Vec<String>,
+    more: usize,
+}
+
+/// Hold the welded vertices and triangles of just one printable part. Both
+/// formats write to a temporary file until all parts have succeeded.
+fn each_solid(model: &Model, mut write: impl FnMut(usize, &Solid) -> Result<(), String>) -> Result<Summary, String> {
+    let mut summary = Summary { count: 0, lo: [f64::MAX; 3], hi: [f64::MIN; 3], open: Vec::new(), more: 0 };
+    let mut solid = Solid::default();
+    let placed = model.placed();
+    let mut ids = Vec::new();
+    let mut checked = None;
+    let mut checked_ids = Vec::new();
+    let mut checked_edges = 0;
+    for part in parts(model, &placed) {
+        solid.name = part.name;
+        solid.corners.clear();
+        solid.faces.clear();
+        let first = placed[part.first].0;
+        let single = part.others.is_empty() && model.meshes[first].prims.len() == 1;
+        let mut seen = points::Points::default();
+        for index in std::iter::once(part.first).chain(part.others) {
+            let (m, matrix) = placed[index];
+            let mesh = &model.meshes[m];
+            let mirrored = matrix.determinant() < 0.0;
+            for p in &mesh.prims {
+                if single { seen.cells.reserve(p.positions.len()); }
+                ids.clear();
+                ids.reserve(p.positions.len());
+                for v in &p.positions {
+                    let w = matrix.transform_point3(DVec3::from(v.map(f64::from))) * 1000.0;
+                    let v = [w.x, -w.z, w.y].map(|x| x + 0.0);
+                    if !v.iter().all(|c| c.abs() * STEPS < 1e15) {
+                        return Err(format!("'{}' is too large to print", solid.name));
+                    }
+                    ids.push(seen.insert(&mut solid, v));
                 }
-                let v = v.map(|c| c.round() as i64);
-                ids.push(*seen.entry(v).or_insert_with(|| {
-                    solid.corners.push(v);
-                    solid.corners.len() as u32 - 1
-                }));
-            }
-            for t in p.indices.chunks_exact(3) {
-                let mut f = [ids[t[0] as usize], ids[t[1] as usize], ids[t[2] as usize]];
-                if mirrored {
-                    f.swap(1, 2);
-                }
-                // a sliver thinner than a tenth of a micron is gone, and its neighbors now meet
-                if f[0] != f[1] && f[1] != f[2] && f[2] != f[0] {
-                    solid.faces.push((f, p.material));
+                for t in p.indices.chunks_exact(3) {
+                    let mut f = [ids[t[0] as usize], ids[t[1] as usize], ids[t[2] as usize]];
+                    if mirrored {
+                        f.swap(1, 2);
+                    }
+                    if f[0] != f[1] && f[1] != f[2] && f[2] != f[0] {
+                        solid.faces.push((f, p.material));
+                    }
                 }
             }
         }
+        // Release the position map before counting edges on dense meshes.
+        let joined = seen.finish(&mut solid);
+        if solid.faces.is_empty() {
+            continue;
+        }
+        // Repeated instances have the same edge counts only if the print
+        // grid joined exactly the same corners. A reflection reverses all
+        // edges together and cannot change the number that are open.
+        let open = if single && !joined {
+            if checked != Some(first) || checked_ids != ids {
+                checked_edges = solid.open_edges();
+                checked = Some(first);
+                std::mem::swap(&mut checked_ids, &mut ids);
+            }
+            checked_edges
+        } else {
+            solid.open_edges()
+        };
+        if open > 0 {
+            if summary.open.len() < 5 {
+                let unit = if open == 1 { "edge" } else { "edges" };
+                summary.open.push(format!("{} ({open} {unit})", solid.name));
+            } else {
+                summary.more += 1;
+            }
+        }
+        for c in &solid.corners {
+            for i in 0..3 {
+                summary.lo[i] = summary.lo[i].min(c[i]);
+                summary.hi[i] = summary.hi[i].max(c[i]);
+            }
+        }
+        write(summary.count, &solid)?;
+        summary.count += 1;
     }
-    out.retain(|s| !s.faces.is_empty());
-    if out.is_empty() {
+    if summary.count == 0 {
         return Err("there is nothing solid in it to print".into());
     }
-    Ok(out)
+    Ok(summary)
 }
 
 /// What a printer should know: size, open parts and what the file cannot hold.
-fn remarks(model: &Model, parts: &[Solid], color: bool) -> Vec<String> {
-    let (mut lo, mut hi) = ([i64::MAX; 3], [i64::MIN; 3]);
-    for c in parts.iter().flat_map(|p| &p.corners) {
-        for i in 0..3 {
-            (lo[i], hi[i]) = (lo[i].min(c[i]), hi[i].max(c[i]));
-        }
-    }
-    let size = [0, 1, 2].map(|i| format!("{:.1}", mm(hi[i] - lo[i])));
+fn remarks(model: &Model, parts: &Summary, color: bool) -> Vec<String> {
+    let size = [0, 1, 2].map(|i| format!("{:.1}", parts.hi[i] - parts.lo[i]));
     let mut out = vec![format!("prints at {} mm (wide, deep, high)", size.join(" x "))];
-    let open: Vec<_> = parts.iter().map(|p| (p.name.as_str(), p.open_edges())).filter(|p| p.1 > 0).collect();
-    if !open.is_empty() {
-        let named: Vec<_> = open.iter().take(5).map(|(n, e)| {
-            let unit = if *e == 1 { "edge" } else { "edges" };
-            format!("{n} ({e} {unit})")
-        }).collect();
-        let more = if open.len() > 5 { format!(" and {} more", open.len() - 5) } else { String::new() };
-        out.push(format!("not closed or non-manifold, so the slicer may repair or refuse them: {}{more}", named.join(", ")));
+    if !parts.open.is_empty() {
+        let more = if parts.more > 0 { format!(" and {} more", parts.more) } else { String::new() };
+        out.push(format!("not closed or non-manifold, so the slicer may repair or refuse them: {}{more}", parts.open.join(", ")));
     }
     if !model.clips.is_empty() || !model.skins.is_empty() {
         out.push("movement is left out; parts stand as they are at rest".into());
@@ -134,26 +218,47 @@ fn remarks(model: &Model, parts: &[Solid], color: bool) -> Vec<String> {
     out
 }
 
-/// Binary STL. Returns remarks for the reader.
+fn add_faces(count: u32, p: &Solid) -> Result<u32, String> {
+    u32::try_from(p.faces.len()).ok().and_then(|n| count.checked_add(n))
+        .ok_or_else(|| "too many triangles for one STL file".into())
+}
+
+/// Welding can remove triangles. Fill in the count after writing the final
+/// part, or count first for pipes and devices that cannot seek.
 pub(crate) fn write_stl(model: &Model, path: &Path) -> Result<Vec<String>, String> {
-    let parts = solids(model)?;
-    let count: usize = parts.iter().map(|p| p.faces.len()).sum();
-    let count = u32::try_from(count).map_err(|_| "too many triangles for one STL file")?;
-    let mut data = Vec::with_capacity(84 + count as usize * 50);
-    // a header that starts with "solid" would be taken for a text file
-    data.extend_from_slice(format!("{:<80}", "binary STL, millimeters, Z up").as_bytes());
-    data.extend_from_slice(&count.to_le_bytes());
-    for p in &parts {
-        for (f, _) in &p.faces {
-            let [a, b, c] = f.map(|i| DVec3::from(p.corners[i as usize].map(mm)));
-            let n = (b - a).cross(c - a).normalize_or_zero();
-            for v in [n, a, b, c] {
-                v.to_array().iter().for_each(|x| data.extend_from_slice(&(*x as f32).to_le_bytes()));
+    let fail = |e: std::io::Error| format!("cannot write '{}': {e}", path.display());
+    let output = reze_files::Out::new(path).map_err(fail)?;
+    let file = File::create(output.path()).map_err(fail)?;
+    let regular = file.metadata().map_err(fail)?.is_file();
+    let mut header = 0u32;
+    if !regular {
+        each_solid(model, |_, p| {
+            header = add_faces(header, p)?;
+            for (f, _) in &p.faces {
+                p.stl_face(*f)?;
             }
-            data.extend_from_slice(&[0, 0]);
-        }
+            Ok(())
+        })?;
     }
-    reze_files::write(path, data).map_err(|e| format!("cannot write '{}': {e}", path.display()))?;
+    let mut w = BufWriter::with_capacity(1 << 16, file);
+    write!(w, "{:<80}", "binary STL, millimeters, Z up").map_err(fail)?;
+    w.write_all(&header.to_le_bytes()).map_err(fail)?;
+    let mut count = 0u32;
+    let parts = each_solid(model, |_, p| {
+        count = add_faces(count, p)?;
+        for (f, _) in &p.faces {
+            w.write_all(&p.stl_face(*f)?).map_err(fail)?;
+        }
+        Ok(())
+    })?;
+    let mut file = w.into_inner().map_err(|e| fail(e.into_error()))?;
+    if regular {
+        file.seek(SeekFrom::Start(80)).map_err(fail)?;
+        file.write_all(&count.to_le_bytes()).map_err(fail)?;
+        file.sync_all().map_err(fail)?;
+    }
+    drop(file);
+    output.done().map_err(fail)?;
     Ok(remarks(model, &parts, false))
 }
 
@@ -182,15 +287,18 @@ fn hex(c: [f32; 4]) -> String {
 
 /// 3MF: every part by name and color, held together as one model. Returns remarks for the reader.
 pub(crate) fn write_3mf(model: &Model, path: &Path) -> Result<Vec<String>, String> {
-    let parts = solids(model)?;
     let fail = |e: std::io::Error| format!("cannot write '{}': {e}", path.display());
     let output = reze_files::Out::new(path).map_err(fail)?;
-    pack(model, &parts, output.path()).map_err(fail)?;
+    let (mut w, first) = start_pack(model, output.path()).map_err(fail)?;
+    let parts = each_solid(model, |i, p| pack_part(&mut w, first + i, p).map_err(fail))?;
+    finish_pack(w, first, &parts).map_err(fail)?;
     output.done().map_err(fail)?;
     Ok(remarks(model, &parts, true))
 }
 
-fn pack(model: &Model, parts: &[Solid], path: &Path) -> std::io::Result<()> {
+type ModelWriter = BufWriter<ZipWriter<BufWriter<File>>>;
+
+fn start_pack(model: &Model, path: &Path) -> std::io::Result<(ModelWriter, usize)> {
     let mut zip = ZipWriter::new(BufWriter::new(File::create(path)?));
     // a fixed date, so the same model gives the same file
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).last_modified_time(zip::DateTime::default()).large_file(true);
@@ -210,38 +318,89 @@ fn pack(model: &Model, parts: &[Solid], path: &Path) -> std::io::Result<()> {
         }
         writeln!(w, "</basematerials>")?;
     }
-    for (i, p) in parts.iter().enumerate() {
-        // the part's own color is its most used one; other faces name theirs
-        let mut used: HashMap<usize, usize> = HashMap::new();
-        p.faces.iter().filter_map(|f| f.1).for_each(|m| *used.entry(m).or_default() += 1);
-        let main = used.into_iter().max_by_key(|(m, n)| (*n, usize::MAX - m)).map(|u| u.0);
-        let paint = main.map_or(String::new(), |m| format!(r#" pid="1" pindex="{m}""#));
-        writeln!(w, r#"<object id="{}" type="model" name="{}"{paint}><mesh><vertices>"#, first + i, text(&p.name))?;
-        for c in &p.corners {
-            writeln!(w, r#"<vertex x="{}" y="{}" z="{}"/>"#, mm(c[0]), mm(c[1]), mm(c[2]))?;
-        }
-        writeln!(w, "</vertices><triangles>")?;
-        for ([a, b, c], m) in &p.faces {
-            match m.filter(|_| *m != main) {
-                Some(m) => writeln!(w, r#"<triangle v1="{a}" v2="{b}" v3="{c}" pid="1" p1="{m}"/>"#)?,
-                None => writeln!(w, r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#)?,
-            }
-        }
-        writeln!(w, "</triangles></mesh></object>")?;
+    Ok((w, first))
+}
+
+fn pack_part(w: &mut ModelWriter, id: usize, p: &Solid) -> std::io::Result<()> {
+    // the part's own color is its most used one; other faces name theirs
+    let mut used: HashMap<usize, usize> = HashMap::new();
+    p.faces.iter().filter_map(|f| f.1).for_each(|m| *used.entry(m).or_default() += 1);
+    let main = used.into_iter().max_by_key(|(m, n)| (*n, usize::MAX - m)).map(|u| u.0);
+    let paint = main.map_or(String::new(), |m| format!(r#" pid="1" pindex="{m}""#));
+    writeln!(w, r#"<object id="{}" type="model" name="{}"{paint}><mesh><vertices>"#, id, text(&p.name))?;
+    for c in &p.corners {
+        writeln!(w, r#"<vertex x="{}" y="{}" z="{}"/>"#, c[0], c[1], c[2])?;
     }
+    writeln!(w, "</vertices><triangles>")?;
+    for ([a, b, c], m) in &p.faces {
+        match m.filter(|_| *m != main) {
+            Some(m) => writeln!(w, r#"<triangle v1="{a}" v2="{b}" v3="{c}" pid="1" p1="{m}"/>"#)?,
+            None => writeln!(w, r#"<triangle v1="{a}" v2="{b}" v3="{c}"/>"#)?,
+        }
+    }
+    writeln!(w, "</triangles></mesh></object>")?;
+    Ok(())
+}
+
+fn finish_pack(mut w: ModelWriter, first: usize, parts: &Summary) -> std::io::Result<()> {
     let mut item = first;
-    if parts.len() > 1 {
+    if parts.count > 1 {
         // one object made of the parts, so a slicer does not spread them over the plate
-        item = first + parts.len();
+        item = first + parts.count;
         writeln!(w, r#"<object id="{item}" type="model"><components>"#)?;
-        for i in 0..parts.len() {
+        for i in 0..parts.count {
             writeln!(w, r#"<component objectid="{}"/>"#, first + i)?;
         }
         writeln!(w, "</components></object>")?;
     }
     // onto the plate: nothing below zero
-    let low = [0, 1, 2].map(|i| parts.iter().flat_map(|p| &p.corners).map(|c| c[i]).min().unwrap_or(0));
-    writeln!(w, r#"</resources><build><item objectid="{item}" transform="1 0 0 0 1 0 0 0 1 {} {} {}"/></build></model>"#, mm(-low[0]), mm(-low[1]), mm(-low[2]))?;
+    let low = parts.lo;
+    writeln!(w, r#"</resources><build><item objectid="{item}" transform="1 0 0 0 1 0 0 0 1 {} {} {}"/></build></model>"#, 0.0 - low[0], 0.0 - low[1], 0.0 - low[2])?;
     let zip = w.into_inner().map_err(|e| e.into_error())?;
     zip.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    // Reference implementation counts the two directed windings separately.
+    fn compare(solid: &Solid) {
+        let mut counts = BTreeMap::<_, [usize; 2]>::new();
+        for &([a, b, c], _) in &solid.faces {
+            for (i, j) in [(a, b), (b, c), (c, a)] {
+                counts.entry((i.min(j), i.max(j))).or_default()[usize::from(i > j)] += 1;
+            }
+        }
+        let expected: Vec<_> = counts.into_iter()
+            .filter_map(|(e, count)| (count != [1, 1]).then_some(e))
+            .collect();
+        let mut seen = Vec::new();
+        assert_eq!(solid.open_sides(|a, b| seen.push((a, b))), expected.len());
+        seen.sort_unstable();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn edge_groups_match_directed_counts_on_fans_and_duplicate_faces() {
+        let mut solid = Solid::default();
+        compare(&solid);
+        solid.corners.resize(4099, [0.; 3]);
+        // A fan with a high-valence centre, gaps between used vertices, and
+        // both a valid shared edge and two faces with the same winding.
+        for i in (1..4095).step_by(2) {
+            solid.faces.push(([0, i, i + 2], None));
+        }
+        solid.faces.push(([0, 1, 4095], None));
+        compare(&solid);
+        // Even balanced four-face edges are non-manifold. Repeating the
+        // pair more than 255 times must never wrap back to a valid edge.
+        for _ in 0..257 {
+            solid.faces.push(([1, 2, 3], None));
+            solid.faces.push(([1, 3, 2], None));
+        }
+        solid.faces.reverse();
+        compare(&solid);
+    }
 }

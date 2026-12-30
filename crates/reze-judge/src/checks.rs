@@ -6,6 +6,7 @@ use crate::spec::{expand, expand_all, RotationMotionRule, Spec};
 use glam::{DMat3, DMat4, DQuat, DVec3};
 use rayon::prelude::*;
 use serde::Serialize;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -816,17 +817,67 @@ fn moves(c: &Ctx, clip: &Clip, part: &str) -> bool {
     c.parts.get(part).into_iter().flatten().any(|&n| animated(n) || c.m.nodes[n].skin.is_some_and(|s| c.m.skins[s].joints.iter().any(|&j| animated(j))))
 }
 
-fn pick<'a>(moved: &'a Option<Mesh>, rest: &'a Mesh) -> &'a Mesh {
-    moved.as_ref().unwrap_or(rest)
+/// Most samples in a sweep stay far apart. Keep all vertices for the motion
+/// bound, but only refit a triangle tree for an exact distance or overlap.
+struct SweepPart<'a> {
+    rest: &'a Mesh,
+    positions: Option<Vec<DVec3>>,
+    bounds: Aabb,
+    tree: OnceCell<Mesh>,
+}
+
+impl<'a> SweepPart<'a> {
+    fn new(rest: &'a Mesh, positions: Option<Vec<DVec3>>) -> Self {
+        // Unreferenced vertices can only enlarge the box. When that makes
+        // the bound inconclusive, the exact test still uses indexed faces.
+        let bounds = match &positions {
+            Some(v) => {
+                let mut bb = Aabb::EMPTY;
+                for &p in v {
+                    bb.add(p);
+                }
+                bb
+            }
+            None => rest.bb(),
+        };
+        Self { rest, positions, bounds, tree: OnceCell::new() }
+    }
+
+    fn vertices(&self) -> &[DVec3] {
+        self.positions.as_deref().unwrap_or(&self.rest.v)
+    }
+
+    /// Try a vertex on the side facing the other box. A single real
+    /// point pair can prove we need another step. Failure proves nothing.
+    fn within(&self, other: &Self, limit: f64) -> bool {
+        let a = self.bounds;
+        let b = other.bounds;
+        let Some(axis) = (0..3).find(|&i| a.max[i] < b.min[i] || b.max[i] < a.min[i]) else {
+            return false;
+        };
+        let side = if a.max[axis] < b.min[axis] { a.max[axis] } else { a.min[axis] };
+        let v = self.vertices();
+        // Unreferenced vertices do not belong to the surface.
+        self.rest.t.iter().flatten().map(|&k| v[k as usize])
+            .find(|p| p[axis] == side)
+            .is_some_and(|p| other.mesh().distance_to_point(p, limit) < limit)
+    }
+
+    fn mesh(&self) -> &Mesh {
+        match &self.positions {
+            Some(v) => self.tree.get_or_init(|| self.rest.moved(v.clone())),
+            None => self.rest,
+        }
+    }
 }
 
 /// Deepest overlap of two parts over one clip, checked between the samples too.
 fn sweep(c: &Ctx, clip: &Clip, a: &str, b: &str) -> Option<(f64, f64, DVec3)> {
     const LIMIT: f64 = 0.001;
-    struct At {
+    struct At<'a> {
         t: f64,
-        a: Option<Mesh>,
-        b: Option<Mesh>,
+        a: SweepPart<'a>,
+        b: SweepPart<'a>,
         /// Undo each part's own motion, so shared motion does not count.
         inv_a: DMat4,
         inv_b: DMat4,
@@ -839,12 +890,16 @@ fn sweep(c: &Ctx, clip: &Clip, a: &str, b: &str) -> Option<(f64, f64, DVec3)> {
     let (frame_a, frame_b) = (frame(a), frame(b));
     let at = |t: f64| {
         let w = c.m.pose(Some(clip), t);
-        let (a_now, b_now) = (ma.then(|| c.posed(a, &w)), mb.then(|| c.posed(b, &w)));
+        let a_now = SweepPart::new(rest_a, ma.then(|| c.posed_vertices(a, &w)));
+        let b_now = SweepPart::new(rest_b, mb.then(|| c.posed_vertices(b, &w)));
         let inv = |n: Option<usize>| n.map_or(DMat4::IDENTITY, |n| w[n].inverse());
         Rc::new(At { t, a: a_now, b: b_now, inv_a: inv(frame_a), inv_b: inv(frame_b) })
     };
     let check = |s: &At| {
-        let (d, p) = pick(&s.a, rest_a).overlap(pick(&s.b, rest_b), LIMIT);
+        if s.a.bounds.dist(&s.b.bounds) > 0.0 {
+            return None;
+        }
+        let (d, p) = s.a.mesh().overlap(s.b.mesh(), LIMIT);
         (d > LIMIT).then_some((d, s.t, p))
     };
     if !ma && !mb {
@@ -867,9 +922,9 @@ fn sweep(c: &Ctx, clip: &Clip, a: &str, b: &str) -> Option<(f64, f64, DVec3)> {
         let mut stack = vec![(prev, end.clone(), 0u32)];
         while let Some((s0, s1, depth)) = stack.pop() {
             let step = |x: &At, y: &At| {
-                let far = |p: &[DVec3], q: &[DVec3]| p.iter().zip(q).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max);
-                let (ax, ay) = (&pick(&x.a, rest_a).v, &pick(&y.a, rest_a).v);
-                let (bx, by) = (&pick(&x.b, rest_b).v, &pick(&y.b, rest_b).v);
+                let far = |p: &[DVec3], q: &[DVec3]| p.iter().zip(q).map(|(p, q)| p.distance_squared(*q)).fold(0.0, f64::max).sqrt();
+                let (ax, ay) = (x.a.vertices(), y.a.vertices());
+                let (bx, by) = (x.b.vertices(), y.b.vertices());
                 if skinned {
                     far(ax, ay) + far(bx, by)
                 } else if !mb {
@@ -878,7 +933,7 @@ fn sweep(c: &Ctx, clip: &Clip, a: &str, b: &str) -> Option<(f64, f64, DVec3)> {
                     far(bx, by)
                 } else {
                     // Both move: whichever part's frame shows less motion bounds the approach.
-                    let seen = |p: &[DVec3], mx: &DMat4, q: &[DVec3], my: &DMat4| p.iter().zip(q).map(|(p, q)| mx.transform_point3(*p).distance(my.transform_point3(*q))).fold(0.0, f64::max);
+                    let seen = |p: &[DVec3], mx: &DMat4, q: &[DVec3], my: &DMat4| p.iter().zip(q).map(|(p, q)| mx.transform_point3(*p).distance_squared(my.transform_point3(*q))).fold(0.0, f64::max).sqrt();
                     seen(bx, &x.inv_a, by, &y.inv_a).min(seen(ax, &x.inv_b, ay, &y.inv_b))
                 }
             };
@@ -887,13 +942,12 @@ fn sweep(c: &Ctx, clip: &Clip, a: &str, b: &str) -> Option<(f64, f64, DVec3)> {
             let motion = step(&s0, &mid) + step(&mid, &s1);
             let done = motion <= 2.0 * LIMIT || depth >= 9 || evals > 1500 || {
                 let need = motion * 1.1;
-                let apart = |s: &At| {
-                    let (x, y) = (pick(&s.a, rest_a), pick(&s.b, rest_b));
-                    x.distance(y, 0.0, need).0
-                };
-                // Box distances are a free lower bound; exact ones only if they do not settle it.
-                let boxes = |s: &At| pick(&s.a, rest_a).bb().dist(&pick(&s.b, rest_b).bb());
-                boxes(&s0) + boxes(&s1) >= need || apart(&s0) + apart(&s1) >= need
+                let boxes = |s: &At| s.a.bounds.dist(&s.b.bounds);
+                let close = |s: &At| if ma { s.a.within(&s.b, need * 0.5) } else { s.b.within(&s.a, need * 0.5) };
+                let apart = |s: &At| s.a.mesh().distance(s.b.mesh(), 0.0, need).0;
+                // Box gaps are lower bounds. Two witnesses below half the
+                // threshold force another split. Resolve the rest exactly.
+                boxes(&s0) + boxes(&s1) >= need || (!(close(&s0) && close(&s1)) && apart(&s0) + apart(&s1) >= need)
             };
             if let Some(hit) = check(&mid) {
                 return Some(hit);

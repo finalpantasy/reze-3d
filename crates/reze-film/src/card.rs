@@ -119,6 +119,12 @@ impl Door {
     }
 }
 
+// Keep the general path for ground, direct sun, punctual lamps and any material
+// that may transmit light. Mesh emitters are still sampled in both programs.
+fn opaque_studio(opaque: bool, lamps: u32, ground: u32, sun_half: f32) -> bool {
+    opaque && lamps == 0 && ground == 0 && sun_half == 0.0
+}
+
 pub struct Card {
     pub door: Door,
     pub name: String,
@@ -127,7 +133,7 @@ pub struct Card {
     sky: wgpu::Sampler,
     module: wgpu::ShaderModule,
     plan: wgpu::PipelineLayout,
-    draw: std::cell::RefCell<std::collections::HashMap<(&'static str, bool, bool, bool), wgpu::ComputePipeline>>,
+    draw: std::cell::RefCell<std::collections::HashMap<(&'static str, [bool; 4]), wgpu::ComputePipeline>>,
     kept: Option<(wgpu::PipelineCache, Kept)>,
     prepare: wgpu::ComputePipeline,
     uniforms: wgpu::Buffer,
@@ -153,7 +159,7 @@ fn needed() -> wgpu::Features {
 }
 
 // The software path uses our own tree. Its layouts bind nine scene buffers,
-// the environment alias table and five film buffers in the same compute stage.
+// the environment sampling table and five film buffers in the same compute stage.
 fn software_limits(limits: &wgpu::Limits) -> Res<()> {
     if limits.max_storage_buffers_per_shader_stage < 15 {
         return Err(format!("film needs 15 storage buffers per compute stage. This software Vulkan driver offers {}",
@@ -311,7 +317,7 @@ impl Card {
         self.make_film(u.size[0], u.size[1])?;
         let film = self.film.as_ref().unwrap();
         self.queue.write_buffer(&film.tally, 0, &[0; 16]);
-        let reach = self.drawing("reach", scene);
+        let reach = self.drawing("reach", scene, false);
         self.step(scene, &Uniforms { first: (x * 65535.0) as u32, count: (y * 65535.0) as u32, ..*u }, &reach, (1, 1))?;
         let mut enc = self.device.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&film.tally, 0, &film.back, 0, 16);
@@ -330,12 +336,12 @@ impl Card {
     }
 
     /// A program that follows rays, made for what this scene has.
-    fn drawing(&self, entry: &'static str, scene: &Stage) -> wgpu::ComputePipeline {
+    fn drawing(&self, entry: &'static str, scene: &Stage, studio: bool) -> wgpu::ComputePipeline {
         let (lights, sheen, flat) = (scene.lights(), scene.sheen, scene.flat);
-        let all = [("FLAT", flat as u8 as f64), ("LIGHTS", lights as u8 as f64), ("SHEEN", sheen as u8 as f64)];
-        // Only the rays of our own tree know FLAT, and only drawing the other two.
-        let constants = &all[if self.rays == Rays::Cores { 1 } else { 0 }..if entry == "draw" { 3 } else { 1 }];
-        self.draw.borrow_mut().entry((entry, lights, sheen, flat)).or_insert_with(|| program(&self.device, &self.plan, &self.module, entry, constants, self.kept.as_ref().map(|k| &k.0))).clone()
+        let all = [("FLAT", flat as u8 as f64), ("LIGHTS", lights as u8 as f64), ("SHEEN", sheen as u8 as f64), ("OPAQUE_STUDIO", studio as u8 as f64)];
+        // Only the rays of our own tree know FLAT, and only drawing uses the other switches.
+        let constants = &all[if self.rays == Rays::Cores { 1 } else { 0 }..if entry == "draw" { all.len() } else { 1 }];
+        self.draw.borrow_mut().entry((entry, [flat, lights, sheen, studio])).or_insert_with(|| program(&self.device, &self.plan, &self.module, entry, constants, self.kept.as_ref().map(|k| &k.0))).clone()
     }
 
     /// Adds samples `first..first + count` to the film. `until`: stop there once 32 samples are in. Gives how many it holds.
@@ -344,7 +350,8 @@ impl Card {
         self.make_film(w, h)?;
         if first == 0 { self.queue.write_buffer(&self.film.as_ref().unwrap().tally, 0, &[0; 16]); }
         let mut u = Uniforms { pdf_size: self.env.as_ref().ok_or("there is no sky")?.1, glow_count: scene.glow_count, glow_total: scene.glow_total, lamp_count: scene.lamp_count, ..*u };
-        let draw = self.drawing("draw", scene);
+        let studio = opaque_studio(scene.opaque, scene.lamp_count, u.ground_kind, u.sun_half);
+        let draw = self.drawing("draw", scene, studio);
         self.check()?;
         let fresh = self.pace.get() == 0.0;
         if fresh { self.tell("program ready"); }
@@ -442,6 +449,18 @@ fn program(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::
 #[cfg(test)]
 mod tests {
     use wgpu::naga::{front::wgsl, valid::{Capabilities, ValidationFlags, Validator}};
+
+    #[test]
+    fn studio_shortcut_requires_opaque_shapes_and_no_other_sources_or_ground() {
+        use super::opaque_studio;
+        assert!(opaque_studio(true, 0, 0, 0.0));
+        assert!(!opaque_studio(false, 0, 0, 0.0));
+        assert!(!opaque_studio(true, 1, 0, 0.0));
+        for ground in 1..=4 {
+            assert!(!opaque_studio(true, 0, ground, 0.0));
+        }
+        assert!(!opaque_studio(true, 0, 0, 0.001));
+    }
 
     #[test]
     fn software_vulkan_explains_incompatible_requests_before_drawing() {

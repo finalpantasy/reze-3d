@@ -6,14 +6,63 @@ Stripes, bands or a pale belly on a curved body: draw one flat side view as a sc
 --views 90:0 --ortho 0.4 --no-ground`, then put it on with `decal`, once for each side.
 `shape |> texture("bark", 40cm, "#color", "#color2")` (colors optional). The length is the metres one tile covers;
 left out, it is the usual one of the material (wood 60 cm, brick 1 m, leather 20 cm). `checker` and `image` need it.
-bark leaf grass soil sand gravel asphalt marble granite leather knit cloth carbon scales skin fur feathers cork
-foam_grip galvanized cast_iron rust chipped_paint glazed_tile corrugated water brushed_steel clear_glass loose_gravel
+bark leaf grass soil sand gravel asphalt marble granite leather knit cloth canvas denim carbon scales skin fur feathers cork
+foam_grip galvanized aged_brass cast_iron rust cracked_paint chipped_paint glazed_tile corrugated water brushed_steel clear_glass loose_gravel
 (plus wood end_grain planks brick stone concrete checker plaster roof_tile as before).
+`texture("cracked_paint", 30cm, "#2f6f73", "#888782")` shows a dry film lifting at the edges of fine cracks.
+The first color sets the paint and the second colors the metal showing through missing flakes.
+Omit the length for a 30 cm tile. Use a shorter tile or a larger map for a close view.
+
 Fur, feathers and bark run down the face. `leaf` is one leaf per tile with the midrib up the middle.
+
+`shape |> texture("denim", 8cm, "#21436c", "#c4baa4")` makes a diagonal cotton twill.
+The first color dyes the long warp threads and the second colors the crosswise weft.
+At the default 8 cm repeat, the tile has 200 warp threads and 160 weft threads.
+For close-ups use `|> res(4096)` on the part. At lower resolutions Reze fades the
+fine fibers and then the individual threads as they become too small for the map.
+
+For heavy cotton webbing, tool rolls and old hoses, use
+`texture("canvas", 20cm, "#934933", "#e2cba7")`. The first color is the dyed
+cloth. The second is the exposed fiber in worn patches. Both directions use
+the same dye. At low resolution the fine threads fade out to avoid a grid.
+Use two similar colors for a newer surface.
+
+For handled metal, try `texture("aged_brass", 30cm, "#d8b56f", "#4e5740")`.
+Rub marks reveal the brighter metal underneath the thin tarnish. The second
+color controls patches of thicker oxide, where the finish becomes rougher
+and stops reflecting like bare metal.
 
 Automatic: a part bigger than the length gets a longer tile (up to 4 repeats or 4 m) so nothing visibly repeats;
 a small part gets a 512 or 256 px texture (new material names only; checker, concrete, wood, brick and
 roof_tile keep their old size unless the tile grows). `reze make` prints `texture_sets` and `texture_memory_mb`.
+
+## Follow a mesh's existing UVs
+
+Use `texture_uv` to put a material on a part with usable UV0
+(`TEXCOORD_0`). On a sweep, one tile wraps around the outline. Give its
+perimeter as the physical tile length. The belt below is 60 mm wide and
+4 mm thick, so one repeat covers 128 mm. The weave follows the bend.
+
+```text
+let bend = route([0m,0m,0m], [0m,0m,15cm], [3cm,0m,24cm], [14cm,0m,30cm])
+let belt = sweep(bend, [[-3cm,-2mm], [3cm,-2mm], [3cm,2mm], [-3cm,2mm]])
+show belt |> texture_uv("cloth", 128mm, "#863125", "#704238") |> res(512)
+```
+
+The length guides generators that model physical scale. It leaves UVs
+unchanged, including existing seams and stretching. Long and short belts
+can share the same tile. Use `texture` for parts without UV0. Applying
+`texture_uv` replaces the material on every selected piece. Later wear,
+lettering, `seamless()` or an atlas can remap it.
+
+`texture_uv("image", 128mm, "weave.png")` fits one full picture in each UV
+square. Account for the original aspect ratio in the UVs. A matching
+square picture keeps its sRGB bytes. Resizing averages color in linear
+light and clamps at the edges, so fine stripes survive reduction. The
+tile itself repeats at render time. Match opposite edges for a continuous
+pattern. This tile uses opaque RGB. Use a decal for a transparent overlay.
+A failed image decode stops the tile export. Fix the file and build again
+with the same cache.
 
 ## One picture set for many paints
 `paint("#1f8a8a", 0.35) |> grain("leather", 20cm)` keeps the paint color and gloss and adds a named material's relief
@@ -23,6 +72,11 @@ gloss and fine relief over the flat color (2 pictures).
 A `create_material` with both a color and a `texture_id` now keeps the color (it tints the picture).
 
 `box(60cm,40cm,2cm) |> texture("image", 60cm, "art.png")` (PNG or JPEG; the path starts where reze runs, or else beside the script).
+
+For a transparent label, use `texture("image", 60cm, "label.png", "blend")`.
+This keeps the PNG opacity, including partially transparent pixels. Without
+`"blend"`, the image stays opaque. A blended tile keeps its own texture
+when packing an atlas. To print a label onto a painted surface, use `decal`.
 
 ## Real finishes in one word
 `shape |> finish("car_paint", "#ffae00")` sets the paint, clear coat, gloss, metal and a relief at its true size. The color,
@@ -77,8 +131,7 @@ Glass dirt (`scan("fingerprints007")`, `scan("surfaceimperfections003")`) is a s
 pane a few mm in front of the glass. It takes a tint but no wear/dirt/wet layers.
 A map that nothing changes goes into the `.glb` as the original JPEG, byte for byte; recoloured, resized or repacked colour
 and AO/rough/metal maps are written as quality-92 JPEG; resized normal maps stay PNG. Identical images are stored once.
-Every layer goes on top. A scan is 4096, layered or not; `|> res(1024)` or `reze make --textures 1k|2k` makes a smaller one from
-the master for drafts.
+Every layer goes on top. Scans default to at most 4096 pixels. Use `|> res(1024)` or `reze make --textures 1k` for a draft.
 `reze scans [search]` lists names, real sizes and licences.
 The library is not in git: `REZE_SCANS`, or a `scans` folder beside the tool or one level up, holding `manifest.json`
 (name, word, source_url, licence, size_m, maps) and one folder of maps per material. Normal maps are OpenGL (green up).
@@ -88,7 +141,31 @@ the colors; `--class wood` (or concrete, soil, fabric, painted_metal, bare_metal
 `scans` folder where you run it (`--lib` picks another). A script looks for the exact name in `scans` beside itself, then in the
 library, so run it beside your scripts. A name in use is refused without `--replace`. Take the photo straight on, in even light, with
 several repeats in it: big shadows stay, and dark marks become hollows.
-`texture("wood"|"planks"|"brick"|"concrete"|"plaster", 1m, a?, b?)` are close-up materials with real sizes; add
-Close-ups: `|> res(4096)` sets one shape's texture size; `|> seamless()` bakes it onto the unwrapped mesh (no box
-seams on round shapes). `reze make ... --textures 4k` computes every map at a true 4096x4096 (256 MB of video memory
-per set, printed); 512, 1k and 2k cap sizes; without 4k the output says "draft textures".
+## Texture detail for close-ups
+
+Put the resolution on the part that needs it. For example, this makes an 8192 × 8192 tile for the cloth
+while other materials keep their usual sizes.
+
+```text
+show box(1m,1m,1m) |> finish("seat_cloth") |> res(8192)
+```
+
+For a layered or curved surface, use `|> seamless() |> res(8192)` to unwrap and bake the part.
+The unwrap's pixel padding follows the final bake size. The same texture can look much softer
+if the UVs spread a small part of the image across a large surface. Inspect the model at the
+intended camera distance and check the physical repeat length before raising the resolution.
+
+| Setting | Effect on generated maps | Three RGBA8 maps with mip levels |
+| --- | --- | ---: |
+| `--textures 512`, `1k` or `2k` | Cap existing sizes for a quick build | Up to 4, 16 or 64 MiB per set |
+| `--textures 4k` | Generate 4096² masters | 256 MiB per set |
+| `--textures 8k` | Generate 8192² masters | 1 GiB per set |
+
+An 8K master uses four times the pixels of a 4K master. The build can need additional CPU memory.
+Use `--texture-budget-mb` with a selected `res()` to let Reze reduce sizes to fit. The budget is
+incompatible with fixed 4K and 8K master settings. The build report lists actual edges under
+`render.texture_sizes` and estimates residency in `texture_memory_mb`.
+
+Procedural surfaces are evaluated at the requested size. A larger output cannot recover fine
+detail missing in an input photograph. Check `stretched_pictures` for narrow source files.
+Imported materials keep their source images. Viewer and renderer texture limits apply separately.

@@ -458,6 +458,35 @@ impl Server {
                 return Err(format!("{} would overwrite an input to another model. Choose a different output", path.display()));
             }
         }
+        // A secondary export never takes ownership of an earlier model.
+        // Check this before replacing the source or retaining a backup.
+        if let Some((_, small, _)) = outputs.iter().find(|(field, _, _)| *field == "small") {
+            let files = self.ship_paths();
+            if conflict(files.iter().map(PathBuf::as_path), std::iter::once(small.to_path_buf())).is_some() {
+                return Err(format!("small '{}' would overwrite an input or model file. Choose another small path", small.display()));
+            }
+        }
+        if tool == "make" || (tool == "edit" && args["undo"].is_u64()) {
+            // A model can keep publishing its own part even when another
+            // model imports it. New destinations must not claim peer inputs.
+            let new_files = outputs.iter().filter_map(|(field, path, key)| {
+                let owned = match *field {
+                    "out" => current.and_then(|s| s.history.export.as_ref()).map(|e| e.out.as_path()),
+                    "save" => current.and_then(|s| s.history.live.as_deref()),
+                    _ => return None,
+                };
+                if owned.is_some_and(|p| p == *path || output_key(p) == *key) {
+                    return None;
+                }
+                Some(path.to_path_buf())
+            });
+            let inputs = std::iter::once(self).chain(&self.several.others)
+                .filter(|s| s.source.is_some() && s.several.name != name)
+                .flat_map(|s| s.history.inputs()).map(PathBuf::as_path);
+            if let Some(path) = conflict(inputs, new_files) {
+                return Err(format!("{} would overwrite an input to another model. Choose a different output", path.display()));
+            }
+        }
         Ok(())
     }
 
@@ -489,7 +518,7 @@ impl Server {
 
     /// A successful replacement may retire an older automatic backup. A failed
     /// request must not take any existing slot, even if the old name matches.
-    pub(crate) fn retain_previous(&mut self, kept: Server, success: bool) -> String {
+    pub(crate) fn retain_previous(&mut self, kept: Server, success: bool, short: bool) -> String {
         let draft = !success && !self.current_was_kept();
         let name = kept.several.name.clone();
         let others = &mut self.several.others;
@@ -509,6 +538,7 @@ impl Server {
             }
         }
         others.push(kept);
+        if success && short { return format!("\nKept model '{name}'."); }
         format!("The model before this one is kept as model '{name}'. Working on several at once? Give each its own model name in every call.\n")
     }
 
@@ -838,14 +868,14 @@ mod tests {
             old
         };
         let full = server.say();
-        let note = server.retain_previous(backup("old"), true);
+        let note = server.retain_previous(backup("old"), true, false);
         assert!(note.contains("not retained"), "{note}");
         assert_eq!(server.say(), full);
         server.several.others[1].several.aside = true;
-        let note = server.retain_previous(backup("held0"), true);
+        let note = server.retain_previous(backup("held0"), true, false);
         assert!(note.contains("already exists"), "{note}");
         assert_eq!(server.say(), full);
-        server.retain_previous(backup("old"), true);
+        server.retain_previous(backup("old"), true, false);
         assert_eq!(server.several.others.len(), KEPT);
         assert_eq!(server.say(), format!("{}, old", full.replacen("held1, ", "", 1)));
 

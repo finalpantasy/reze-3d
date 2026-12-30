@@ -80,9 +80,16 @@ fn part_pivot(store: &SceneStore, name: &str) -> DVec3 {
     world(store, name).transform_point3(pivot)
 }
 
+pub(crate) fn world_meshes(store: &SceneStore) -> impl Iterator<Item = (&str, &reze_types::MeshData, DMat4)> {
+    store.state.nodes.values().filter_map(move |node| {
+        let mesh = store.state.meshes.get(node.mesh_id.as_ref()?)?;
+        Some((owner(node), mesh.data.as_ref(), world(store, &node.id)))
+    })
+}
+
 /// A reflection reverses triangle winding. Keep the outside facing out
 /// so ray crossings of overlapping instances count in the same direction.
-fn placed(data: &reze_types::MeshData, m: DMat4) -> impl Iterator<Item = Tri> + '_ {
+pub(crate) fn placed(data: &reze_types::MeshData, m: DMat4) -> impl Iterator<Item = Tri> + '_ {
     let reflected = m.determinant() < 0.;
     data.indices.iter().map(move |t| {
         let mut tri = t.map(|i| m.transform_point3(DVec3::from(data.positions[i as usize].map(f64::from))));
@@ -125,21 +132,41 @@ fn selected_parts(store: &SceneStore, include: impl Fn(&str) -> bool) -> Vec<Par
     out
 }
 
-fn n(x: f64) -> f64 {
-    let r = (x * 1e4).round() / 1e4;
-    if r == 0.0 {
-        0.0
-    } else {
-        r
-    }
+/// Keep micrometer clearances visible and retain half-thicknesses for
+/// thin sheets. Round only the displayed number, after measuring in meters.
+fn shown(m: f64, units_per_m: f64) -> f64 {
+    let scale = if m.abs() < 0.001 { 1e7 } else { 1e6 };
+    let ticks = (m * scale).round();
+    if ticks == 0.0 { 0.0 } else { ticks / (scale / units_per_m) }
+}
+
+pub(crate) fn mm(m: f64) -> f64 {
+    shown(m, 1000.)
+}
+
+pub(crate) fn meters(m: f64) -> f64 {
+    shown(m, 1.)
 }
 
 fn point(p: DVec3) -> String {
-    format!("({}, {}, {})", n(p.x), n(p.y), n(p.z))
+    format!("({}, {}, {})", meters(p.x), meters(p.y), meters(p.z))
 }
 
 fn whole(parts: &[Part]) -> Aabb {
     parts.iter().map(|p| Aabb::of(&p.tris)).fold(Aabb::EMPTY, Aabb::join)
+}
+
+/// The same size and part order as an expanded build report.
+pub(crate) fn shape_summary(shapes: &crate::changes::Shapes) -> (String, String) {
+    let mut whole = Aabb::EMPTY;
+    let mut names = Vec::with_capacity(shapes.len());
+    let body = shapes.get_key_value("body");
+    for (name, shape) in body.into_iter().chain(shapes.iter().filter(|(name, _)| *name != "body")) {
+        let (lo, hi, _) = shape.bounds();
+        whole = whole.join(Aabb { lo: lo.into(), hi: hi.into() });
+        names.push(name.as_str());
+    }
+    (box_size(whole), names.join(", "))
 }
 
 pub fn size_text(parts: &[Part]) -> String {
@@ -151,7 +178,7 @@ fn box_size(b: Aabb) -> String {
         return "0 0 0".into();
     }
     let s = b.hi - b.lo;
-    format!("{} {} {}", n(s.x), n(s.y), n(s.z))
+    format!("{} {} {}", meters(s.x), meters(s.y), meters(s.z))
 }
 
 /// The size of everything and where it lies, as x y z in meters: ("2 1 1", "from -1 0 0 to 1 1 1").
@@ -166,7 +193,7 @@ pub fn extent_text_with(store: &SceneStore, more: &[([f64; 3], [f64; 3])]) -> (S
     if b.lo.x > b.hi.x {
         return ("0 0 0".into(), "nothing".into());
     }
-    let three = |p: DVec3| format!("{} {} {}", n(p.x), n(p.y), n(p.z));
+    let three = |p: DVec3| format!("{} {} {}", meters(p.x), meters(p.y), meters(p.z));
     (three(b.hi - b.lo), format!("from {} to {}", three(b.lo), three(b.hi)))
 }
 
@@ -338,7 +365,7 @@ fn describe_bounds(name: &str, b: Aabb, pivot: DVec3, count: usize) -> String {
     let s = b.hi - b.lo;
     format!(
         "{}: size {} {} {}; from {} to {}; pivot {}; {} triangles",
-        name, n(s.x), n(s.y), n(s.z), point(b.lo), point(b.hi), point(pivot), count
+        name, meters(s.x), meters(s.y), meters(s.z), point(b.lo), point(b.hi), point(pivot), count
     )
 }
 
@@ -350,7 +377,7 @@ fn indexed_bounds(data: &reze_types::MeshData, transform: impl Fn(DVec3) -> DVec
 }
 
 /// Measure every instance, retaining only the 40 owners printed in the report.
-fn scene_summary(store: &SceneStore) -> String {
+fn scene_summary(store: &SceneStore, compact: bool) -> String {
     const LIMIT: usize = 40;
     let mut shown = std::collections::BTreeMap::new();
     let mut whole = Aabb::EMPTY;
@@ -382,6 +409,7 @@ fn scene_summary(store: &SceneStore) -> String {
             indexed_bounds(data, |p| m.transform_point3(p))
         };
         whole = whole.join(b);
+        if compact { continue; }
         let name = owner(node);
         let key = (name != "body", name);
         // A late child may introduce an earlier owner. Once displaced, a
@@ -396,6 +424,7 @@ fn scene_summary(store: &SceneStore) -> String {
             shown.pop_last();
         }
     }
+    if compact { return format!("whole: {} m", box_size(whole)); }
     let mut out = vec![format!(
         "whole: size {}; from {} to {}",
         box_size(whole),
@@ -748,16 +777,16 @@ fn gap(a: &Part, b: &Part) -> String {
     let axis = |k: usize| {
         let space = (y.lo[k] - x.hi[k]).max(x.lo[k] - y.hi[k]);
         if space >= 0.0 {
-            format!("{} apart", n(space))
+            format!("{} apart", meters(space))
         } else {
-            format!("{} overlap", n(-space))
+            format!("{} overlap", meters(-space))
         }
     };
     let verdict = match relation {
         Relation::TouchOrCross => "they touch or cross".to_string(),
-        Relation::FirstInside => format!("{} is inside {}, {} m from its surface", a.name, b.name, n(d)),
-        Relation::SecondInside => format!("{} is inside {}, {} m from its surface", b.name, a.name, n(d)),
-        Relation::Apart => format!("gap {} m, from {} to {}", n(d), point(p), point(q)),
+        Relation::FirstInside => format!("{} is inside {}, {} m from its surface", a.name, b.name, meters(d)),
+        Relation::SecondInside => format!("{} is inside {}, {} m from its surface", b.name, a.name, meters(d)),
+        Relation::Apart => format!("gap {} m, from {} to {}", meters(d), point(p), point(q)),
     };
     format!(
         "{} - {}: {verdict}\nboxes: x {}, y {}, z {}",
@@ -794,7 +823,7 @@ fn nearest(parts: &[Part], p: DVec3) -> Vec<Hit<'_>> {
 fn at(parts: &[Part], p: DVec3) -> String {
     let lines = nearest(parts, p).into_iter().map(|hit| {
         let what = if hit.inside { "inside" } else { "outside" };
-        format!("{}: {what}, {} m from its surface at {}", hit.name, n(hit.distance), point(hit.near))
+        format!("{}: {what}, {} m from its surface at {}", hit.name, meters(hit.distance), point(hit.near))
     });
     let head = format!("at {}, nearest first:", point(p));
     std::iter::once(head).chain(lines).collect::<Vec<_>>().join("\n")
@@ -806,6 +835,12 @@ pub fn measure(store: &SceneStore, args: &Value) -> Result<String, String> {
 
 pub(crate) fn measure_built(
     store: &SceneStore, args: &Value, shapes: Option<&crate::changes::Shapes>,
+) -> Result<String, String> {
+    measure_with(store, args, shapes, crate::Reply::Full)
+}
+
+pub(crate) fn measure_with(
+    store: &SceneStore, args: &Value, shapes: Option<&crate::changes::Shapes>, reply: crate::Reply,
 ) -> Result<String, String> {
     if let Some(names) = args["gap"].as_array() {
         let names: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
@@ -827,12 +862,16 @@ pub(crate) fn measure_built(
     }
     if let Some(name) = args["part"].as_str() {
         if let Some((bounds, count)) = built_bounds(shapes, name) {
+            if reply == crate::Reply::Author { return Ok(box_size(bounds)); }
+            if reply.short() { return Ok(format!("{name}: {} m", box_size(bounds))); }
             return Ok(describe_bounds(name, bounds, part_pivot(store, name), count));
         }
         let (b, pivot, count, _) = named_bounds(store, name)?;
+        if reply == crate::Reply::Author { return Ok(box_size(b)); }
+        if reply.short() { return Ok(format!("{name}: {} m", box_size(b))); }
         return Ok(describe_bounds(name, b, pivot, count));
     }
-    Ok(scene_summary(store))
+    Ok(scene_summary(store, reply.short()))
 }
 
 #[cfg(test)]
@@ -1337,6 +1376,63 @@ mod tests {
         compare("part", |c| super::measure_built(&store, &args, c.then_some(&shapes)).unwrap());
         compare("focus", |c| super::focus_for_look(&store, "grid1", c.then_some(&shapes)).unwrap());
         compare("batch", |c| super::batch::answer(&store, &queries, c.then_some(&shapes)).unwrap());
+        compare("shape index, separate vertices", |stream| {
+            if stream {
+                crate::changes::shapes(&store)
+            } else {
+                crate::changes::shapes_from_parts(&super::parts(&store))
+            }
+        });
+        let mesh = store.state.meshes.get_mut("shared_box").unwrap();
+        let data = std::sync::Arc::make_mut(&mut mesh.data);
+        data.positions = (0..=200).flat_map(|y| {
+            (0..=250).map(move |x| [x as f32, y as f32, 0.])
+        }).collect();
+        data.indices.clear();
+        for y in 0..200 {
+            for x in 0..250 {
+                let a = y * 251 + x;
+                let b = a + 251;
+                data.indices.extend([[a, a + 1, b], [b, a + 1, b + 1]]);
+            }
+        }
+        data.normals.resize(data.positions.len(), [0., 0., 1.]);
+        data.uvs.resize(data.positions.len(), [0.; 2]);
+        data.validate().unwrap();
+        compare("shape index, shared vertices", |stream| {
+            if stream {
+                crate::changes::shapes(&store)
+            } else {
+                crate::changes::shapes_from_parts(&super::parts(&store))
+            }
+        });
+    }
+
+    #[test]
+    fn streamed_changes_keep_the_same_bits_as_expanded_world_triangles() {
+        let mut store = flow_fixture();
+        let a = store.state.nodes.get_mut("arm_copy").unwrap();
+        a.rotation = [0., 0., 0.6, 0.8];
+        a.scale = [-1., 0.125, 2.];
+        add_node(&mut store, "arm_more", Some("arm"), [0.; 3], [1.; 3], [-1., 1., 1.], Some("shared_box"));
+        let check = |store: &SceneStore| {
+            let expanded = super::parts(store);
+            let reference = crate::changes::shapes_from_parts(&expanded);
+            let streamed = crate::changes::shapes(store);
+            assert_eq!(crate::changes::keep(&reference), crate::changes::keep(&streamed));
+            let names = expanded.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(", ");
+            assert_eq!(super::shape_summary(&streamed), (super::size_text(&expanded), names));
+        };
+        check(&store);
+        // The unused point must not affect either side of the hash-buffer cutoff.
+        shared_triangle(&mut store, vec![[0.; 3], [3., 0., 0.], [0., 2., 0.], [1e9; 3]]);
+        for count in [1, 63, 64, 65, 0] {
+            let data = std::sync::Arc::make_mut(&mut store.state.meshes.get_mut("shared_box").unwrap().data);
+            data.indices = vec![[0, 1, 2]; count];
+            data.validate().unwrap();
+            check(&store);
+        }
+        check(&SceneStore::new());
     }
 
     fn flow_fixture() -> SceneStore {
@@ -1506,12 +1602,12 @@ mod tests {
         add_node(&mut store, "middle", None, [0.; 3], [0.; 3], [1.; 3], Some("other"));
         add_node(&mut store, "tip", None, [0.; 3], [0.; 3], [1.; 3], Some("shared_box"));
         shared_triangle(&mut store, vec![[0.; 3], [3e11, 0., 0.], [0., 2e11, 0.]]);
-        assert_eq!(super::scene_summary(&store), summary_reference(&parts_reference(&store)));
+        assert_eq!(super::scene_summary(&store, false), summary_reference(&parts_reference(&store)));
         store.state.nodes.get_mut("tip").unwrap().rotation = [0., 0., 2e-13, 1.];
-        assert_eq!(super::scene_summary(&store), summary_reference(&parts_reference(&store)));
+        assert_eq!(super::scene_summary(&store, false), summary_reference(&parts_reference(&store)));
         let data = std::sync::Arc::make_mut(&mut store.state.meshes.get_mut("shared_box").unwrap().data);
         data.indices.clear();
-        assert_eq!(super::scene_summary(&store), summary_reference(&parts_reference(&store)));
+        assert_eq!(super::scene_summary(&store, false), summary_reference(&parts_reference(&store)));
     }
 
     #[test]
@@ -1622,7 +1718,7 @@ mod tests {
         let expanded = summary_reference(&parts(&store));
         let old_elapsed = old_start.elapsed();
         let new_start = std::time::Instant::now();
-        let summary = super::scene_summary(&store);
+        let summary = super::scene_summary(&store, false);
         let new_elapsed = new_start.elapsed();
         assert_eq!(summary, expanded);
         eprintln!("measure whole scene: expanded={old_elapsed:?}; streamed={new_elapsed:?}");

@@ -17,7 +17,7 @@ struct Walk { t: f32, tri: u32, shape: u32, bary: vec2f, through: vec3f }
 
 /// Some direction square to d.
 fn beside(d: vec3f) -> vec3f { return select(vec3f(0.0, -d.z, d.y), vec3f(-d.z, 0.0, d.x), abs(d.x) > abs(d.y)); }
-fn grounded(o: vec3f, d: vec3f) -> bool { return u.ground_kind != 0u && o.y > u.ground && d.y < 0.0; }
+fn grounded(o: vec3f, d: vec3f) -> bool { return !OPAQUE_STUDIO && u.ground_kind != 0u && o.y > u.ground && d.y < 0.0; }
 fn turned_over(d: vec3f) -> vec3f { return 1.0 / select(d, select(vec3f(1e-20), vec3f(-1e-20), d < vec3f(0.0)), abs(d) < vec3f(1e-20)); }
 fn octant(d: vec3f) -> u32 { let k = select(vec3u(0x04040404u, 0x02020202u, 0x01010101u), vec3u(0u), d < vec3f(0.0)); return k.x | k.y | k.z; }
 
@@ -93,7 +93,7 @@ fn walk(o0: vec3f, d0: vec3f, far: f32, shade: bool, sun: bool) -> Walk {
       if sum == 0.0 || !(t > 0.0 && t < w.t) { continue; }
       let tri = la.w;
       if FLAT { shape = lb.w; solid = placed[shape].at.z == 1u; }
-      if !solid {
+      if !OPAQUE_STUDIO && !solid {
         let part = placed[shape].at.x;
         var way = d;
         if FLAT { way = vec3f(dot(placed[shape].in0.xyz, d0), dot(placed[shape].in1.xyz, d0), dot(placed[shape].in2.xyz, d0)); }

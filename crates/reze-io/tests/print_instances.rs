@@ -68,7 +68,18 @@ fn nested_instances_keep_winding_and_ordinary_children_in_both_print_formats() {
             xml.iter().filter(|l| l.starts_with("<triangle ")).count(),
             3
         );
-        (fs::read(stl).unwrap(), xml)
+        let obj = dir.join("test.obj");
+        reze_io::convert(&input, &obj, Default::default()).unwrap();
+        let back = reze_io::load(&obj, Default::default()).unwrap();
+        assert_eq!(back.triangles(), 3);
+        assert_eq!(back.bounds(), m.bounds());
+        let geometry: Vec<_> = fs::read_to_string(obj)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("v ") || l.starts_with("f "))
+            .map(String::from)
+            .collect();
+        (fs::read(stl).unwrap(), xml, geometry)
     };
     let instances = convert(&doc);
     doc.as_object_mut().unwrap().remove("extensionsUsed");
@@ -89,7 +100,7 @@ fn invalid_instances_do_not_touch_the_destination() {
     let mut doc = write_scene(&dir);
     let reject = |doc: &Value, why: &str| {
         fs::write(&input, doc.to_string()).unwrap();
-        for ext in ["stl", "3mf", "fbx"] {
+        for ext in ["stl", "3mf", "fbx", "obj"] {
             let out = dir.join(format!("old.{ext}"));
             fs::write(&out, b"original").unwrap();
             let err = reze_io::convert(&input, &out, Default::default())
@@ -241,5 +252,33 @@ fn quantized_copies_on_mirrored_carriers_match_plain_positions() {
             assert_eq!(determinants.iter().filter(|&&d| d > 0.).count(), 2);
         }
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repack_keeps_morph_targets_and_instance_streams_together() {
+    let dir = std::env::temp_dir().join(format!("reze-instance-morph-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let mut doc = write_scene(&dir);
+    doc["extensionsRequired"] = doc["extensionsUsed"].clone();
+    doc["meshes"][0]["primitives"][0]["targets"] = json!([{"POSITION":0}]);
+    doc["meshes"][0]["weights"] = json!([0.25]);
+    doc["nodes"][1]["weights"] = json!([0.5]);
+    let source = dir.join("morph.gltf");
+    let glb = dir.join("morph.glb");
+    let copy = dir.join("identity.glb");
+    fs::write(&source, doc.to_string()).unwrap();
+    let summary = reze_io::convert(&source, &glb, Default::default()).unwrap();
+    assert_eq!(summary.triangles(), 3);
+    let bytes = fs::read(&glb).unwrap();
+    let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let packed: Value = serde_json::from_slice(&bytes[20..20 + len]).unwrap();
+    for field in ["nodes", "meshes", "accessors", "extensionsRequired"] {
+        assert_eq!(packed[field], doc[field], "{field}");
+    }
+    reze_io::convert(&glb, &copy, Default::default()).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), bytes);
+    let err = reze_io::load(&glb, Default::default()).unwrap_err();
+    assert!(err.contains("EXT_mesh_gpu_instancing") && err.contains("morph"), "{err}");
     fs::remove_dir_all(dir).unwrap();
 }

@@ -5,6 +5,42 @@ the 2026-07-28 revision (`server/discover`, version in `_meta`) and the older `i
 handshake. It keeps the last script and scene in memory. Start it from the client that uses it,
 with command `reze` and argument `mcp`. Meters, y up, +z forward.
 
+## Short replies for repeated work
+
+A client can send `"reze.dev/compact":true` in `params._meta` on any one request.
+For example, a client that already knows these tools can ask for just their
+schemas, build a panel and read its dimensions.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"reze.dev/tools":["make","measure","edit","check"],"reze.dev/compact":true}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":{"reze.dev/compact":true},"name":"make","arguments":{"script":"part panel = box(30cm,20cm,24mm)","out":"panel.glb"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":{"reze.dev/compact":true},"name":"measure","arguments":{"part":"panel"}}}
+```
+
+- `initialize` and `server/discover` give shorter instructions. `tools/list` omits descriptions and keeps the input types and constraints.
+- `make` and `edit` return the export path, whether it changed, counts of findings and any checks skipped. They run the same validation. Request `picture:true` or a `preview` to include an image. Failures keep their explanations.
+- `measure` gives the X, Y and Z sizes in meters for a named part or the whole model. A gap, point, photograph or batch keeps its usual answer.
+- Call `check` for the findings, or send an ordinary `make` with `picture:false` for the full build report. The setting does not carry over to the next request.
+
+## One tool for scripted authoring
+
+Use `reze mcp --author` for a client that already writes .rz and only needs text replies. The same profile can be selected on one request to the ordinary server with `"reze.dev/author":true` in `params._meta`. Use this option on its own.
+
+The one tool is `model`. These example arguments use the same operations as `make`, `measure` and `check` on the current model.
+
+| Task | Arguments |
+|---|---|
+| Build | `{"script":"let depth=24mm\npart panel=box(30cm,20cm,depth)","out":"panel.glb"}` |
+| Read X, Y and Z dimensions in meters | `{"size":"panel"}` |
+| Read whole-model dimensions | `{"size":""}` |
+| Set parameters using .rz expressions | `{"set":{"depth":"30mm"}}` |
+| Write to a new destination | `{"out":"final.glb"}` |
+| Inspect findings | `{"check":true}` |
+
+Hex colors such as `{"set":{"paint":"#ff8800"}}` can be sent as JSON strings. Other string values still need .rz quotes inside the JSON string. Numbers and unit expressions work as in `make`.
+
+Send `size` or `check:true` alone. Build replies confirm a successful write with `ok` or verified reuse with `unchanged`. Automatically named outputs include their paths. The reply also reports validation findings, failed expectations and skipped checks. A rejected call keeps its detailed message. For the full catalog, including named model selection, paged checks, previews and undo, start the ordinary `reze mcp` server.
+
 ## Tools
 
 | tool | arguments | example |
@@ -33,8 +69,10 @@ An argument a tool does not know is refused, with the nearest one it does. `"640
 - `make` answers with the .glb path, size, triangles, parts, clips, warnings, problems and a
   picture (front-right and back-left). With no `script` or `file` it rebuilds the current script;
   `set` then changes parameters (`{"set":{"height":"1.2m"}}`). Default `out`: beside `file`, else a
-  temporary folder. A folder that is not there is made. `textures` (`512`, `1k`, `2k`, `4k`) sets the size of every
-  texture for this build, as `reze make --textures` does; the next edit is a draft again.
+  temporary folder. A folder that is not there is made. For this build, `textures` can cap generated
+  maps at `512`, `1k` or `2k`, or make `4k` or `8k` masters. A complete 8K set costs about 1 GiB with
+  mip levels. The next edit uses the script's sizes again. Use `|> res(8192)` on one surface to keep
+  its detail through edits without enlarging other materials.
   With `save`, Reze writes the selected values into the first matching file-level `let` bindings.
   The saved script, `excerpt`, edits and undo all use that version. To keep a template, choose
   a different filename in its folder. Relative `use` files must remain beside the saved script.

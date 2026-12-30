@@ -299,16 +299,45 @@ fn png(b: &[u8]) -> Res<(u32, u32, Vec<u8>)> {
     let mut d = png::Decoder::new(std::io::Cursor::new(b));
     d.set_transformations(png::Transformations::normalize_to_color8());
     let mut r = d.read_info().map_err(|e| e.to_string())?;
-    let mut raw = vec![0; r.output_buffer_size().ok_or("too large")?];
+    let info = r.info();
+    let (w, h) = info.size();
+    let (kind, depth) = r.output_color_type();
+    let mut px = Vec::new();
+
+    // An 8K RGB map otherwise holds a 192 MiB decoded frame alongside
+    // the 256 MiB upload image. Expand one complete scanline at a time.
+    // Adam7 passes and animated subframes need the decoder's frame layout.
+    if !info.interlaced && info.animation_control.is_none() && info.frame_control.is_none()
+        && kind != png::ColorType::Rgba && depth == png::BitDepth::Eight
+    {
+        let len = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)).ok_or("too large")?;
+        px.try_reserve_exact(len).map_err(|_| "not enough memory for PNG pixels")?;
+        while let Some(row) = r.next_row().map_err(|e| e.to_string())? {
+            expand_png(&mut px, row.data(), kind);
+        }
+        if px.len() != len { return Err("unexpected PNG row count".into()); }
+        return Ok((w, h, px));
+    }
+
+    let len = r.output_buffer_size().ok_or("too large")?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(len).map_err(|_| "not enough memory for PNG frame")?;
+    raw.resize(len, 0);
     let i = r.next_frame(&mut raw).map_err(|e| e.to_string())?;
     raw.truncate(i.buffer_size());
-    let px = match i.color_type {
-        png::ColorType::Rgba => raw,
-        png::ColorType::Rgb => raw.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => raw.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
-        _ => raw.iter().flat_map(|p| [*p, *p, *p, 255]).collect(),
-    };
+    if i.color_type == png::ColorType::Rgba {
+        return Ok((i.width, i.height, raw));
+    }
+    expand_png(&mut px, &raw, i.color_type);
     Ok((i.width, i.height, px))
+}
+
+fn expand_png(out: &mut Vec<u8>, src: &[u8], kind: png::ColorType) {
+    match kind {
+        png::ColorType::Rgb => out.extend(src.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])),
+        png::ColorType::GrayscaleAlpha => out.extend(src.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]])),
+        _ => out.extend(src.iter().flat_map(|p| [*p, *p, *p, 255])),
+    }
 }
 
 fn jpeg(b: &[u8]) -> Res<(u32, u32, Vec<u8>)> {
@@ -404,8 +433,32 @@ fn half_odd(px: &[u8], w: u32, h: u32, role: Role, to: &[f32; 256], from: &[u8])
     (nw, nh, out)
 }
 
+// Each even grid reduces to disjoint 2 × 2 blocks. Normal and data
+// channels are stored values, so they need neither gamma nor alpha weighting.
+fn half_channels(px: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let stride = 4 * w as usize;
+    let mut out = vec![0; w as usize * h as usize];
+    out.par_chunks_exact_mut(stride / 2)
+        .zip(px.par_chunks_exact(stride * 2))
+        .for_each(|(dst, src)| {
+            let (top, bottom) = src.split_at(stride);
+            let pairs = top.chunks_exact(8).zip(bottom.chunks_exact(8));
+            for (out, (a, b)) in dst.chunks_exact_mut(4).zip(pairs) {
+                for c in 0..4 {
+                    let sum = u16::from(a[c]) + u16::from(a[c + 4])
+                        + u16::from(b[c]) + u16::from(b[c + 4]);
+                    out[c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        });
+    (w / 2, h / 2, out)
+}
+
 /// Half the size. Colors are averaged as light, not as stored numbers.
 fn half(px: &[u8], w: u32, h: u32, role: Role) -> (u32, u32, Vec<u8>) {
+    if !role.is_color() && w % 2 == 0 && h % 2 == 0 {
+        return half_channels(px, w, h);
+    }
     static LIGHT: std::sync::OnceLock<([f32; 256], Vec<u8>)> = std::sync::OnceLock::new();
     let (to, from) = LIGHT.get_or_init(|| {
         let to = std::array::from_fn(|i| {
@@ -682,6 +735,63 @@ mod tests {
                 match case%4{0=>p,1=>[p[0],128,255,p[3]],2=>[if i%2==0{0}else{255},p[1]&1,0,p[3]],_=>[p[0]&3,p[1]&3,p[2]&3,p[3]]}});check(&b);
         }
     }
+    #[test]
+    fn png_rows_keep_the_high_byte_and_alpha_and_check_the_last_chunk() {
+        use png::ColorType::{Grayscale, GrayscaleAlpha, Rgb, Rgba};
+        for (kind, src, expected) in [
+            (Grayscale, &[10, 70][..], [[10, 10, 10, 255], [70, 70, 70, 255]]),
+            (GrayscaleAlpha, &[10, 0, 70, 21], [[10, 10, 10, 0], [70, 70, 70, 21]]),
+            (Rgb, &[10, 20, 30, 40, 50, 60], [[10, 20, 30, 255], [40, 50, 60, 255]]),
+            (Rgba, &[1, 2, 3, 4, 5, 6, 7, 8], [[1, 2, 3, 4], [5, 6, 7, 8]]),
+        ] {
+            let mut data = Vec::new();
+            let mut enc = png::Encoder::new(&mut data, 1, 2);
+            enc.set_color(kind);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let words: Vec<u8> = src.iter().flat_map(|&v| [v, 239]).collect();
+            enc.write_header().unwrap().write_image_data(&words).unwrap();
+            assert_eq!(png(&data).unwrap(), (1, 2, expected.as_flattened().to_vec()));
+            let pos = data.windows(4).position(|s| s == b"IDAT").unwrap();
+            let len = u32::from_be_bytes(data[pos - 4..pos].try_into().unwrap()) as usize;
+            let crc = pos + 4 + len;
+            assert!(png(&data[..crc - 1]).is_err());
+            data[crc] ^= 1;
+            assert!(png(&data).is_err());
+        }
+    }
+
+    #[test]
+    fn interlaced_png_passes_still_form_complete_rows() {
+        let mut info = png::Info::with_size(3, 3);
+        info.interlaced = true;
+        info.color_type = png::ColorType::Grayscale;
+        info.bit_depth = png::BitDepth::Eight;
+        let mut data = Vec::new();
+        let mut writer = png::Encoder::with_info(&mut data, info).unwrap().write_header().unwrap();
+        // One stored zlib block. Gray values 1 to 9 in Adam7 pass order
+        // with filter 0 at the start of each nonempty scanline.
+        let block = [120, 1, 1, 15, 0, 240, 255, 0, 1, 0, 3, 0, 7, 9, 0, 2, 0, 8, 0, 4, 5, 6, 1, 42, 0, 46];
+        writer.write_chunk(png::chunk::IDAT, &block).unwrap();
+        writer.finish().unwrap();
+        let pixels: Vec<u8> = (1..=9).flat_map(|v| [v, v, v, 255]).collect();
+        assert_eq!(png(&data).unwrap(), (3, 3, pixels));
+    }
+
+    #[test]
+    fn animated_png_uses_the_default_frame() {
+        let mut data = Vec::new();
+        let mut enc = png::Encoder::new(&mut data, 2, 1);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_animated(2, 0).unwrap();
+        let mut writer = enc.write_header().unwrap();
+        writer.write_image_data(&[1, 2, 3, 4, 5, 6]).unwrap();
+        writer.set_frame_dimension(1, 1).unwrap();
+        writer.set_frame_position(1, 0).unwrap();
+        writer.write_image_data(&[7, 8, 9]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(png(&data).unwrap(), (2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255]));
+    }
+
     fn png_fixture(w:u32,h:u32)->Vec<u8>{
         let mut data=Vec::new();
         let mut enc=png::Encoder::new(&mut data,w,h);
@@ -879,6 +989,27 @@ mod tests {
         }
     }
     #[test]
+    fn high_resolution_strips_keep_real_pixels_within_budget() {
+        for width in [8192, 16384] {
+            let doc = image_document(png_fixture(width, 8));
+            let load = |edge, bytes| load_all(&doc, Path::new(""), &[(0, Role::Color)],
+                Limits { texture_pixels: edge, texture_bytes: bytes, model_bytes: u64::MAX }).unwrap();
+            let full = planned_image_bytes(width, 8, width, Role::Color, false);
+            let (native, notes) = load(16384, full);
+            assert_eq!((native[0].width, native[0].height), (width, 8));
+            assert_eq!(native[0].bytes(), full);
+            assert_eq!(native[0].form, Form::Rgba8);
+            assert!(notes.iter().any(|n| n.contains("native-resolution")));
+            let (capped, notes) = load(4096, full);
+            assert_eq!(capped[0].width, 4096);
+            assert!(notes.iter().any(|n| n.contains("cap-reduction")));
+            let (small, notes) = load(width, 16 << 10);
+            assert!(small[0].bytes() <= 16 << 10);
+            assert!(small[0].width < width);
+            assert!(notes.iter().any(|n| n.contains("budget-shrink")));
+        }
+    }
+    #[test]
     fn real_cap_reduction_is_named_even_without_budget_pressure(){
         let doc=image_document(png_fixture(8,8));
         let (tex,notes)=load_all(&doc,Path::new(""),&[(0,Role::Color)],Limits{texture_pixels:4,texture_bytes:1<<20,model_bytes:u64::MAX}).unwrap();
@@ -1001,6 +1132,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn data_mips_round_every_channel_sum_once() {
+        // Both rows of every block contribute. Cover all sums 0..=4*255
+        // in every channel, including ties and fully transparent pixels.
+        let width: usize = 2 * 1021;
+        let mut src = vec![0; width * 4 * 4];
+        let mut expected = Vec::new();
+        for y in 0..2 {
+            for x in 0..1021 {
+                for c in 0..4 {
+                    let sum: usize = (x + c * 101 + y * 7) % 1021;
+                    expected.push(((sum + 2) / 4) as u8);
+                    for k in 0..4 {
+                        let i = (2 * y + k / 2) * width + 2 * x + k % 2;
+                        src[4 * i + c] = sum.saturating_sub(255 * k).min(255) as u8;
+                    }
+                }
+            }
+        }
+        for role in [Role::Normal, Role::Data] {
+            let (w, h, bytes) = half(&src, width as u32, 4, role);
+            assert_eq!((w, h), (1021, 2));
+            assert_eq!(bytes, expected);
         }
     }
 

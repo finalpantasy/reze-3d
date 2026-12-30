@@ -586,3 +586,63 @@ fn all_repo_rz_scripts_have_zero_false_alarms() {
         false_alarms.join("\n")
     );
 }
+
+#[test]
+fn scene_models_are_checked_in_memory_relative_to_each_parent() {
+    let dir = std::env::temp_dir().join(format!("reze-lsp-scene-{}", std::process::id()));
+    let parts = dir.join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    let panel = parts.join("panel.rz");
+    let assembly = dir.join("assembly.rz");
+    std::fs::write(&panel, "show box(30cm, 1m, 10cm)\n").unwrap();
+    std::fs::write(&assembly, "part a = model(\"parts/panel.rz\") |> move(1m, 0m, 0m)\n").unwrap();
+    let text = r#"let post = model("assembly.rz")
+let span = width(post)
+let ok = if span < 299mm then refuse("too small") else post
+show if span > 301mm then refuse("too large") else ok
+show model("assembly.rz") |> move(2m, 0m, 0m)
+"#;
+    let errors = |s: &str| check_script_in(&dir, s).into_iter()
+        .filter(|d| d.severity == "error").map(|d| (d.line, d.message)).collect::<Vec<_>>();
+    assert_eq!(errors(text), vec![]);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&parts).unwrap().count(), 1);
+
+    let bad = errors("show model(\"assembly.rz\") |> bevel(2mm, 2)\n");
+    assert!(bad.iter().any(|(n, m)| *n == 1 && m.contains("whole")), "{bad:?}");
+    let invalid = errors("show model(\"assembly.rz\")\nshow box(2m, 4m, 9ohm)\n");
+    assert_eq!(invalid.first().map(|d| d.0), Some(2), "{invalid:?}");
+
+    std::fs::write(&panel, "show box(4cm, 2cm, 1m)\n").unwrap();
+    assert!(errors(text).iter().any(|(_, m)| m.contains("too small")));
+    std::fs::write(&panel, "show missing_shape()\n").unwrap();
+    let bad = errors(text);
+    assert!(bad.iter().any(|(n, m)| *n == 1 && m.contains("panel.rz") && m.contains("missing_shape")), "{bad:?}");
+    std::fs::write(&panel, "show model(\"../assembly.rz\")\n").unwrap();
+    let cycle = errors(text);
+    assert!(cycle.iter().any(|(_, m)| m.contains("circle")), "{cycle:?}");
+    std::fs::remove_file(&panel).unwrap();
+    let missing = errors(text);
+    assert!(missing.iter().any(|(_, m)| m.contains("panel.rz") && m.contains("cannot open")), "{missing:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fixes_after_a_placed_model_still_have_to_advance_the_first_error() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/scenefile");
+    let text = "part post = model(\"bollard.rz\")\nshow box(1m, 1m, 1m) |> texture(wood, 20cm)\n\
+                show box(2m, 1m, 1m) |> texture(wood, 20cm)\n";
+    let errors = |s: &str| check_script_in(&dir, s).into_iter()
+        .filter(|d| d.severity == "error").collect::<Vec<_>>();
+    let found = errors(text);
+    assert_eq!(found.iter().map(|d| d.line).collect::<Vec<_>>(), [2, 3]);
+    let first = found[0].fix.as_ref().unwrap();
+    assert!(first.verified);
+    assert!(!found[1].fix.as_ref().unwrap().verified);
+    let fixed = apply_fix(text, first);
+    let remaining = errors(&fixed);
+    assert_eq!(remaining.len(), 1);
+    let last = remaining[0].fix.as_ref().unwrap();
+    assert!(last.verified);
+    assert!(errors(&apply_fix(&fixed, last)).is_empty());
+}

@@ -37,20 +37,52 @@ fn about() -> Value {
 
 const INSTRUCTIONS: &str = "Makes .glb 3D models from short .rz scripts. Meters, y up, +z forward. Call guide once (and examples for a start), then make; fix with edit; inspect with look and measure; compare with a photo; vary to choose sizes; ship makes game files. Working on several models at once, or helpers beside you: pass model, a name of your own, in every call.";
 
+/// Response preferences belong to one request, never to a model or the next client.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    Full,
+    Compact,
+    Author,
+}
+
+impl Reply {
+    fn requested(params: &Value, author: bool) -> Result<Self, &'static str> {
+        let flag = |key: &str| match params.get("_meta").and_then(|m| m.get(key)) {
+            None => Ok(false),
+            Some(Value::Bool(value)) => Ok(*value),
+            _ => Err("reze.dev/compact and reze.dev/author must be booleans"),
+        };
+        let compact = flag("reze.dev/compact")?;
+        if flag("reze.dev/author")? || author {
+            if compact || params["_meta"].get("reze.dev/tools").is_some() {
+                return Err("reze.dev/author selects its own catalog and replies; use it alone");
+            }
+            return Ok(Self::Author);
+        }
+        Ok(if compact { Self::Compact } else { Self::Full })
+    }
+
+    fn short(self) -> bool { self != Self::Full }
+}
+
 impl Server {
     /// The answer to one line, or None when none is due (notifications, blank lines).
     pub fn handle_line(&mut self, line: &str) -> Option<String> {
+        self.handle_line_as(line, false)
+    }
+
+    fn handle_line_as(&mut self, line: &str, author: bool) -> Option<String> {
         if line.trim().is_empty() {
             return None;
         }
         let answer = match serde_json::from_str::<Value>(line) {
-            Ok(m) => self.handle(&m)?,
+            Ok(m) => self.handle(&m, author)?,
             Err(e) => error(Value::Null, -32700, &format!("not JSON: {e}"), None),
         };
         Some(answer.to_string())
     }
 
-    fn handle(&mut self, m: &Value) -> Option<Value> {
+    fn handle(&mut self, m: &Value, author: bool) -> Option<Value> {
         let id = m.get("id").filter(|v| !v.is_null()).cloned();
         let Some(method) = m["method"].as_str() else {
             return id.map(|id| error(id, -32600, "a request needs a method", None));
@@ -65,27 +97,44 @@ impl Server {
                 return Some(error(id, -32022, "Unsupported protocol version", Some(data)));
             }
         }
+        // Like tool discovery, the response style is scoped to this one request.
+        // Reject malformed options before dispatching a call that could write files.
+        let reply = match Reply::requested(params, author) {
+            Ok(reply) => reply,
+            Err(message) => return Some(error(id, -32602, message, None)),
+        };
+        let instructions = match reply {
+            Reply::Full => INSTRUCTIONS,
+            Reply::Compact => "Reze .rz to .glb. XYZ meters, Y up. Compact make/edit are text only unless picture requested. Call check for details.",
+            Reply::Author => "Use .rz. XYZ meters. Check findings.",
+        };
         let result = match method {
             "initialize" => {
                 let asked = params["protocolVersion"].as_str().unwrap_or_default();
                 let version = if LEGACY.contains(&asked) { asked } else { LEGACY[0] };
-                json!({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": about(), "instructions": INSTRUCTIONS})
+                json!({"protocolVersion": version, "capabilities": {"tools": {}}, "serverInfo": about(), "instructions": instructions})
             }
-            "server/discover" => json!({
-                "supportedVersions": std::iter::once(MODERN).chain(LEGACY).collect::<Vec<_>>(),
-                "capabilities": {"tools": {}},
-                "instructions": INSTRUCTIONS,
-                "ttlMs": 3_600_000, "cacheScope": "public",
-            }),
+            "server/discover" => {
+                let mut info = json!({
+                    "supportedVersions": std::iter::once(MODERN).chain(LEGACY).collect::<Vec<_>>(),
+                    "capabilities": {"tools": {}}, "instructions": instructions,
+                });
+                if !reply.short() {
+                    info["ttlMs"] = json!(3_600_000);
+                    info["cacheScope"] = json!("public");
+                }
+                info
+            }
             "ping" => json!({}),
-            "tools/list" => match listed_tools(params, tools::list()) {
+            "tools/list" if reply == Reply::Author => json!({"tools": [tools::author_schema()]}),
+            "tools/list" => match listed_tools(params, tools::list(), reply.short()) {
                 Ok(Some(selected)) => json!({"tools": selected}),
                 Ok(None) => json!({"tools": tools::list(), "ttlMs": 3_600_000, "cacheScope": "public"}),
                 Err(message) => return Some(error(id, -32602, &message, None)),
             },
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
-                match self.call(name, &params["arguments"]) {
+                match self.call_with(name, &params["arguments"], reply) {
                     Some(result) => result,
                     None => return Some(error(id, -32602, &format!("Unknown tool: {name}"), None)),
                 }
@@ -101,18 +150,13 @@ impl Server {
 
 /// Applies the optional namespaced tool selector without changing an ordinary tools/list reply.
 /// The source catalog is already in canonical order, so caller order cannot reorder schemas.
-fn listed_tools(params: &Value, all: &[Value]) -> Result<Option<Vec<Value>>, String> {
+fn listed_tools(params: &Value, all: &[Value], compact: bool) -> Result<Option<Vec<Value>>, String> {
     let Some(meta) = params.get("_meta") else {
         return Ok(None);
     };
     let meta = meta
         .as_object()
         .ok_or_else(|| "params._meta must be an object".to_owned())?;
-    let compact = match meta.get("reze.dev/compact") {
-        None => false,
-        Some(Value::Bool(value)) => *value,
-        _ => return Err("params._meta[\"reze.dev/compact\"] must be a boolean".into()),
-    };
     // Compact replies are request-specific. Keep them out of the public cache
     // and never mutate the authoritative schemas used for argument validation.
     let project = |tool: &Value| {
@@ -172,11 +216,20 @@ fn error(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
 
 /// Serves stdin to stdout until the input ends.
 pub fn serve() -> i32 {
+    serve_with(false)
+}
+
+/// Serve the single model tool to clients without metadata support.
+pub fn serve_author() -> i32 {
+    serve_with(true)
+}
+
+fn serve_with(author: bool) -> i32 {
     let mut server = Server::default();
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { return 1 };
-        if let Some(answer) = server.handle_line(&line) {
+        if let Some(answer) = server.handle_line_as(&line, author) {
             if writeln!(out, "{answer}").and_then(|()| out.flush()).is_err() {
                 return 1;
             }
@@ -192,6 +245,17 @@ pub fn serve() -> i32 {
 mod flow_wire_tests {
     use super::Server;
     use serde_json::{json, Value};
+
+    #[test]
+    fn author_launcher_uses_the_same_catalog_without_injected_fields() {
+        let mut server = Server::default();
+        let plain = request(json!({}));
+        let normal = server.handle_line(&plain);
+        let selected = server.handle_line(&request(json!({"_meta":{"reze.dev/author":true}})));
+        assert_ne!(normal, selected);
+        assert_eq!(server.handle_line_as(&plain, true), selected);
+        assert_eq!(server.handle_line(&plain), normal);
+    }
 
     fn request(params: Value) -> String {
         json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params}).to_string()

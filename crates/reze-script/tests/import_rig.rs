@@ -356,6 +356,94 @@ fn drape_must_not_silently_strip_an_imported_skin() {
     assert!(doc.get("skins").is_none() && doc.get("animations").is_none());
 }
 
+fn write_small_influences(path: &Path, second_joint: u16) {
+    build_2bone_rig_glb(path, false);
+    let bytes = fs::read(path).unwrap();
+    let (doc, bin) = inspect_glb(&bytes);
+    let mut data = bin.to_vec();
+    let j = doc["bufferViews"][3]["byteOffset"].as_u64().unwrap() as usize;
+    let w = doc["bufferViews"][4]["byteOffset"].as_u64().unwrap() as usize;
+    for (i, small) in [2f32.powi(-20), 1e-6, 2f32.powi(-24)].into_iter().enumerate() {
+        data[j + i * 8 + 2..j + i * 8 + 4].copy_from_slice(&second_joint.to_le_bytes());
+        data[w + i * 16..w + i * 16 + 4].copy_from_slice(&(1.0 - small).to_le_bytes());
+        data[w + i * 16 + 4..w + i * 16 + 8].copy_from_slice(&small.to_le_bytes());
+    }
+    write_glb(path, &doc, &data);
+}
+
+#[test]
+fn imported_skin_retains_small_positive_influences() {
+    let t = Temp::new();
+    write_small_influences(&t.0.join("hero.glb"), 1);
+    let (_, bytes) = run_and_export(r#"show import("hero.glb")"#, &t.0, None);
+    let (doc, bin) = inspect_glb(&bytes);
+    let attrs = &doc["meshes"][0]["primitives"][0]["attributes"];
+    let joints = read_u16_vec4(&doc, bin, attrs["JOINTS_0"].as_u64().unwrap() as usize);
+    let weights = read_f32_vec4(&doc, bin, attrs["WEIGHTS_0"].as_u64().unwrap() as usize);
+    for (i, small) in [2f32.powi(-20), 1e-6, 2f32.powi(-24)].into_iter().enumerate() {
+        assert_eq!(joints[i], [0, 1, 0, 0]);
+        assert_eq!(weights[i], [1.0 - small, small, 0.0, 0.0]);
+    }
+}
+
+#[test]
+fn even_a_small_positive_influence_must_reference_a_real_joint() {
+    let t = Temp::new();
+    write_small_influences(&t.0.join("hero.glb"), 17);
+    let err = compile_in(r#"show import("hero.glb")"#, &[], &t.0).err().expect("invalid joint");
+    assert!(err.contains("joint 17"), "{err}");
+}
+
+fn alternate_scene(dir: &Path, lod: bool) {
+    let path = dir.join("hero.glb");
+    build_2bone_rig_glb(&path, false);
+    let bytes = fs::read(&path).unwrap();
+    let (mut doc, bin) = inspect_glb(&bytes);
+    doc["nodes"].as_array_mut().unwrap().push(json!({
+        "name": "Offstage", "mesh": 0, "translation": [80,0,0]
+    }));
+    if lod {
+        doc["extensionsUsed"] = json!(["MSFT_lod"]);
+        doc["nodes"][1]["extensions"] = json!({"MSFT_lod":{"ids":[4]}});
+    } else {
+        doc["scenes"].as_array_mut().unwrap().push(json!({"nodes":[4]}));
+    }
+    let mut hidden = doc["animations"][1].clone();
+    hidden["name"] = json!("OffstageOnly");
+    hidden["channels"][0]["target"]["node"] = json!(4);
+    doc["animations"].as_array_mut().unwrap().push(hidden);
+    write_glb(&path, &doc, bin);
+}
+
+#[test]
+fn rig_import_only_emits_active_placements_and_motion() {
+    for lod in [false, true] {
+        let t = Temp::new();
+        alternate_scene(&t.0, lod);
+        let (doc, _) = run_and_export(r#"show import("hero.glb")"#, &t.0, None);
+        let nodes = doc["nodes"].as_array().unwrap();
+        assert_eq!(nodes.iter().filter(|n| n.get("mesh").is_some()).count(), 1);
+        assert!(nodes.iter().all(|n| !n["name"].as_str().unwrap_or("").contains("Offstage")));
+        assert_eq!(doc["skins"][0]["name"], "HeroRig");
+        assert_eq!(doc["animations"].as_array().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn rig_opt_out_and_still_do_not_flatten_inactive_geometry() {
+    let t = Temp::new();
+    alternate_scene(&t.0, false);
+    for script in [r#"show import("hero.glb",rig:false)"#, r#"show import("hero.glb") |> still()"#] {
+        let (doc, _) = run_and_export(script, &t.0, None);
+        let placed: usize = doc["nodes"].as_array().unwrap().iter().filter_map(|n| n["mesh"].as_u64())
+            .map(|mesh| {
+                let p = &doc["meshes"][mesh as usize]["primitives"][0];
+                doc["accessors"][p["indices"].as_u64().unwrap() as usize]["count"].as_u64().unwrap() as usize / 3
+            }).sum();
+        assert_eq!(placed, 2, "{script}");
+    }
+}
+
 #[test]
 fn import_preserves_skin_and_clips_from_glb() {
     let t = Temp::new();

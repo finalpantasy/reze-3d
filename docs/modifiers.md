@@ -37,5 +37,14 @@ The full set of rules and steps is in `edit.md`. All solids of `a + b` are edite
 ## Looks
 `remesh`, `wireframe` lay new uv at 1 m: put `texture(...)` after them. `paint` works before or after.
 
+Use `tile_uv(u, v)` to multiply existing UV0 coordinates by positive whole counts.
+`tile_uv(6, 1)` repeats a tile six times around a turned shape and once along its
+profile. This keeps both edges of a wrapped seam on the same part of a repeating
+texture. Apply it after any `texture(...)` projection. A later projection replaces UV0.
+
+`tile_uv(6, 1, 0.37, 0.12)` also shifts the pattern by fractions of a tile. Stagger
+these offsets across repeated parts to break up matching scuffs. The material,
+UV1 and tangent directions stay the same. A clamped sampler still clamps.
+
 ## JSONL
-`{"op":"modify","kind":K,"inner":RECIPE, ...}` with K and fields: along(points, count|spacing, on?), bend_along(points, on?), ring(count, radius), grid(count[3], spacing[3]), scatter(on, count, seed, scale[2], tilt), decimate(ratio|triangles), remesh(size), smooth(strength, times), displace(amount, size, seed), lattice(divisions[3], moves[{at,by}], bounds?), shrinkwrap(onto, offset), slice(point, normal), wireframe(thickness), faces(select:{direction:{toward,angle}}|{inside:{min,max}}, edits:[{push:d},{inset:w},{extrude:d}]).
+`{"op":"modify","kind":K,"inner":RECIPE, ...}` with K and fields: along(points, count|spacing, on?), bend_along(points, on?), ring(count, radius), grid(count[3], spacing[3]), scatter(on, count, seed, scale[2], tilt), decimate(ratio|triangles), remesh(size), smooth(strength, times), displace(amount, size, seed), lattice(divisions[3], moves[{at,by}], bounds?), shrinkwrap(onto, offset), slice(point, normal), wireframe(thickness), tile_uv(count[2], offset[2]?), faces(select:{direction:{toward,angle}}|{inside:{min,max}}, edits:[{push:d},{inset:w},{extrude:d}]).

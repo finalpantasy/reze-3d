@@ -53,7 +53,7 @@ Frames:
   --orbit DEG            the camera goes this far around over the frames
   --shutter 0.5          part of a frame the shutter is open; what moves blurs. 0 is sharp
   The last line has film.bad: frames with broken light, one flat color, or something there for one frame only
-  --draft                allows maps that are not 4096x4096 and labels the picture a draft
+  --draft                allows maps below 4096 pixels on either side and labels the picture a draft
   --card NAME           part of a GPU's name, or software for a CPU Vulkan driver (slow)
 Also: --rays auto|cores|tree|flat (how rays are followed; auto: by ray tracing cores, or our own tree without them), --times (where the time went), --no-cache (makes the card's programs and the sky again), --job FILE.json (camera and light, for other programs)";
 
@@ -283,10 +283,12 @@ fn film(args: &[String], compile: Compile, kit: &mut Option<Kit>, say: &mut dyn 
         let sky = s.spawn(|| { let s = Sky::new(&wish, reze_files::cache_folder().filter(|_| o.cache).as_deref()); tell("light ready"); s });
         let scene = (|| {
             let bytes = reze_view::read(&o.file, compile)?;
-            let small = maps::too_small(&bytes, o.file.parent().unwrap_or(Path::new("")));
-            if !small.is_empty() && !o.draft { return Err(format!("{}: {} of its maps are not 4096x4096 ({}{}); make them full size, or add --draft to call the picture a draft", o.file.display(), small.len(), small.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if small.len() > 4 { ", ..." } else { "" })); }
+            let dir = o.file.parent().unwrap_or(Path::new(""));
+            let doc = reze_view::gltf::Doc::parse(bytes, dir).map_err(|e| format!("{}: {e}", o.file.display()))?;
+            let small = maps::too_small(&doc, dir);
+            if !small.is_empty() && !o.draft { return Err(format!("{}: {} of its maps are below 4096 pixels on a side or of unknown size ({}{}); make them full size, or add --draft to call the picture a draft", o.file.display(), small.len(), small.iter().take(4).cloned().collect::<Vec<_>>().join(", "), if small.len() > 4 { ", ..." } else { "" })); }
             let limits = Limits { texture_pixels: 8192, texture_bytes: 3 << 30, model_bytes: u64::MAX };
-            Scene::read(bytes, o.file.parent().unwrap_or(Path::new("")), limits, o.glass).map_err(|e| format!("{}: {e}", o.file.display()))
+            Scene::from_doc(doc, dir, limits, o.glass).map_err(|e| format!("{}: {e}", o.file.display()))
         })();
         tell("model read");
         let (card, cleaner) = match (card, held) {

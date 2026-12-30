@@ -8,6 +8,7 @@ pub mod courses;
 pub mod csg;
 pub mod edit;
 pub mod extrude_lathe;
+mod arc_split;
 mod carry;
 mod coarse;
 mod flats;
@@ -541,17 +542,32 @@ fn eval_op(op: &GeomOp, warnings: &mut Vec<String>) -> RezeResult<MeshData> {
         GeomOp::File { path, material, unit, up, .. } => imported::load(path, *material, *unit, up.as_deref()),
         GeomOp::Organic { recipe } => reze_organic::build(recipe),
         GeomOp::Edit { of, steps, only } => {
-            let shapes: Vec<GeomOp> = of.iter().map(|s| s.shape.clone()).collect();
-            let mut meshes = Vec::with_capacity(of.len());
-            for (r, s) in eval_all(&shapes).into_iter().zip(of) {
-                let (m, mut notes) = r?;
+            // Edits need every source separately, including its skin and
+            // tangents. Evaluate each shape directly without a throwaway join.
+            if let [s] = of.as_slice() {
+                let mesh = eval_inner(&s.shape, warnings)?;
+                return edit::apply(&[(mesh, s.paint)], steps, only.as_ref());
+            }
+            use rayon::prelude::*;
+            let parts: Vec<_> = of.par_iter().map(|s| {
+                let mut notes = Vec::new();
+                eval_inner(&s.shape, &mut notes).map(|m| ((m, s.paint), notes))
+            }).collect();
+            let mut meshes = Vec::with_capacity(parts.len());
+            for part in parts {
+                let (mesh, mut notes) = part?;
                 warnings.append(&mut notes);
-                meshes.push((bulk::join(vec![m])?, s.paint));
+                meshes.push(mesh);
             }
             edit::apply(&meshes, steps, only.as_ref())
         }
         GeomOp::Modify { inner, with } => {
             let base = eval_inner(inner, warnings)?;
+            // UV-only changes consume the owned buffers without cloning the mesh
+            // or running another closedness check on the same triangles.
+            if let reze_ops::Modifier::TileUv { count, offset } = with {
+                return modify::tile_uv(base, *count, *offset);
+            }
             let other = with.other().map(|o| eval_inner(o, warnings)).transpose()?;
             let mut out = modify::apply(&base, other.as_ref(), with, warnings)?;
             // these build new triangles

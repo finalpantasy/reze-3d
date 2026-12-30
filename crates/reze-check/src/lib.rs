@@ -55,14 +55,29 @@ enum Rule {
 }
 
 pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
+    check_counted(glb, o).map(|(report, _)| report)
+}
+
+/// Return the same bounded report and the number of findings its rows
+/// represent. A single summary row can stand for many loose or fixed pieces.
+pub fn check_counted(glb: &[u8], o: &Options) -> Result<(Report, usize), String> {
     let start = std::time::Instant::now();
     // stored numbers are rounded: a part drawn exactly this far away still counts as attached
     let o = &Options { tol: o.tol, gap: o.gap + 5e-5, fixed_gap: o.fixed_gap + 5e-5, all: o.all };
-    let (model, root, bin) = load::with_shading(glb)?;
+    let (mut model, root, bin) = load::with_shading(glb)?;
     let loaded = start.elapsed();
+    // Only overlap::check and allowed_overlaps need to split triangles again
+    // in source order. Without part or contact notes, transfer all groups.
+    let owned = (model.notes.parts.is_empty() && model.notes.touch.is_empty())
+        .then(|| std::mem::take(&mut model.soups));
     // On one worker, free the header before building the acceleration structures.
-    let (shading, solids): (_, Vec<Solid>) =
-        rayon::join(|| shading::check(root, bin, &model), || model.soups.par_iter().map(Solid::new).collect());
+    let (shading, solids): (_, Vec<Solid>) = rayon::join(
+        || shading::check(root, bin, &model),
+        || match owned {
+            Some(soups) => soups.into_par_iter().map(Solid::new).collect(),
+            None => model.soups.par_iter().map(Solid::new).collect(),
+        },
+    );
     let trees = start.elapsed();
     let mut report = Report {
         triangles: solids.iter().map(|s| s.tris.len()).sum::<usize>() + model.skins.iter().map(|s| s.tris.len()).sum::<usize>(),
@@ -124,7 +139,6 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         pairs.push((a, b, Pair { a: &solids[a], b: &solids[b], allowed, tol: o.tol }));
     }
 
-    let who = |g: usize, p: DVec3| part_near(&model, &solids[g], g, p);
     let (rest, ((islands, joined), floating, cuts)) = rayon::join(
         || {
             pairs
@@ -140,7 +154,7 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         || {
             // a skin holds what sits on it, but is not judged itself
             let (mut found, joined) = loose::islands_of(&solids.iter().collect::<Vec<_>>(), o.gap);
-            let bodies: Vec<Solid> = skin::at_rest(&model).par_iter().map(Solid::new).collect();
+            let bodies: Vec<Solid> = skin::at_rest(&model).into_par_iter().map(Solid::new).collect();
             if !bodies.is_empty() && !found.is_empty() {
                 let all: Vec<&Solid> = solids.iter().chain(&bodies).collect();
                 let still_alone = loose::islands(&all, o.gap);
@@ -151,7 +165,10 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         },
     );
     report.depths = allowed_overlaps(&model, o);
+    model.soups.clear();
+    let who = |g: usize, p: DVec3| part_near(&model, &solids[g], g, p);
     report.depths.extend(cuts.depths);
+    let mut extra = floating.extra;
     report.findings.extend(floating.findings);
     report.findings.extend(cuts.findings);
     report.findings.extend(mesh_flaws(&model));
@@ -186,11 +203,13 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
             let (unresolved, show_crossing) = moving_report_choice(hit, unproven, rest[k]);
             let sized = moving.resized.first().map(|&m| model.movers[m].name.as_str());
             let unknown = unresolved.map(|t| {
-                let mut f = moving_unknown_finding(&clip.name, group_name(&model, *a), group_name(&model, *b), t, hit.is_some());
+                let mut f = moving_unknown_finding(
+                &clip.name, group_name(&model, *a, p.a), group_name(&model, *b, p.b), t, hit.is_some());
                 if let Some(part) = sized {
                     // a proof at the wrong size would prove nothing, so its end is no error either
                     f.warning = true;
-                    f.what = format!("{} and {} are not proven clear: {part} changes size, which was not followed, and the proof ran out even at the size it has at rest", f.a, f.b.as_deref().unwrap_or_default());
+                    f.what = format!("{} and {} are not proven clear: {part} changes size, which was not followed, and the proof ran out even at the size it has at rest", f.a, f.b.as_deref(
+            ).unwrap_or_default());
                 }
                 f.what += &posed_words(moving.posed.get().map_or(&[], Vec::as_slice));
                 f
@@ -243,7 +262,7 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         .collect();
     for &g in &alone {
         let i = islands.iter().find(|i| i.groups == [g]).expect("alone");
-        let name = group_name(&model, g);
+        let name = group_name(&model, g, &solids[g]);
         report.findings.push(Finding {
             kind: "floating",
             what: format!("{name} touches nothing, the nearest surface is {} mm away", report::mm(i.gap * 1e3, 1)),
@@ -261,6 +280,7 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         let name = model.part_names.get(solids[i.group].part[i.tri] as usize).cloned().unwrap_or_default();
         let size = (i.hi - i.lo) * 1e3;
         if k == 12 && !o.all {
+            extra += bits.len() - k - 1;
             report.findings.push(Finding {
                 kind: "loose",
                 warning: true,
@@ -288,7 +308,7 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
             ..Finding::default()
         });
     }
-    let unmeasured = almost(&model, &solids, &joined, o, &mut report.findings);
+    let unmeasured = almost(&model, &solids, &joined, o, &mut report.findings, &mut extra);
     if unmeasured > 0 {
         report.skipped.push(format!("{unmeasured} more pieces that stop short of what holds them were not measured"));
     }
@@ -297,12 +317,13 @@ pub fn check(glb: &[u8], o: &Options) -> Result<Report, String> {
         eprintln!("load {:?}, trees {:?}", loaded, trees);
     }
     report.ms = start.elapsed().as_secs_f64() * 1e3;
-    Ok(report)
+    let total = report.findings.len() + extra;
+    Ok((report, total))
 }
 
 /// Pieces that stop just short of what holds them. `--gap` is the room something that moves needs;
 /// inside a part and between fixed parts nothing moves, so there it is a slip that shows as a line of light.
-fn almost(model: &Model, solids: &[Solid], joined: &loose::Joined, o: &Options, out: &mut Vec<Finding>) -> usize {
+fn almost(model: &Model, solids: &[Solid], joined: &loose::Joined, o: &Options, out: &mut Vec<Finding>, extra: &mut usize) -> usize {
     let reach = loose::Reach { gap: o.gap, own: o.fixed_gap.min(o.gap) };
     if reach.own >= reach.gap {
         return 0;
@@ -327,6 +348,7 @@ fn almost(model: &Model, solids: &[Solid], joined: &loose::Joined, o: &Options, 
     for (k, i) in near.iter().enumerate() {
         let a = name(i.parts[0]).to_string();
         if k == SHOWN && !o.all {
+            *extra += near.len() - k - 1;
             out.push(Finding {
                 kind: "gap",
                 warning: true,
@@ -393,7 +415,7 @@ fn allowed_overlaps(model: &Model, o: &Options) -> Vec<Depth> {
                 s.part.push(p);
             }
             let parts = soups.into_iter().map(|(p, s)| {
-                let solid = Solid::new(&s);
+                let solid = Solid::new(s);
                 let (lo, hi) = (solid.nodes[0].mid - solid.nodes[0].half, solid.nodes[0].mid + solid.nodes[0].half);
                 (p, solid, lo, hi)
             });
@@ -1132,10 +1154,11 @@ fn posed_words(ranges: &[(f64, f64)]) -> String {
 /// Pairs that are fine as long as a part keeps the size it has at rest: one warning for each such part of a clip.
 fn resized_warnings(model: &Model, clip: &Clip, pairs: &[(usize, usize, Pair)], fine: &[bool]) -> Vec<Finding> {
     let mut with: Vec<Vec<String>> = vec![Vec::new(); model.movers.len()];
-    for ((a, b, _), _) in pairs.iter().zip(fine).filter(|((_, _, p), fine)| **fine && !p.a.is_empty() && !p.b.is_empty()) {
+    for ((a, b, p), _) in pairs.iter().zip(fine).filter(|((_, _, p), fine)| **fine && !p.a.is_empty() && !p.b.is_empty()) {
         let (ma, mb) = (a.checked_sub(1), b.checked_sub(1));
         for m in Moving::new(model, clip, ma, mb).resized {
-            with[m].push(group_name(model, if model.chain(ma).contains(&m) { *b } else { *a }));
+            let (g, solid) = if model.chain(ma).contains(&m) { (*b, p.b) } else { (*a, p.a) };
+            with[m].push(group_name(model, g, solid));
         }
     }
     let told = |(m, with): (usize, Vec<String>)| {
@@ -1246,11 +1269,11 @@ mod moving_uncertainty_reporting_tests {
 
 }
 
-fn group_name(model: &Model, g: usize) -> String {
+fn group_name(model: &Model, g: usize, solid: &Solid) -> String {
     match g.checked_sub(1) {
         Some(m) => model.movers[m].name.clone(),
         None if model.notes.parts.iter().any(|p| p.name == "body") => "body".into(),
-        None => model.soups[0].part.first().map_or("the fixed parts".into(), |&p| model.part_names[p as usize].clone()),
+        None => solid.source_first_part.map_or("the fixed parts".into(), |p| model.part_names[p as usize].clone()),
     }
 }
 
@@ -1258,13 +1281,44 @@ fn group_name(model: &Model, g: usize) -> String {
 fn part_near(model: &Model, s: &Solid, g: usize, p: DVec3) -> String {
     let same = s.part.windows(2).all(|w| w[0] == w[1]);
     if same {
-        return s.part.first().map_or_else(|| group_name(model, g), |&k| model.part_names[k as usize].clone());
+        return s.part.first().map_or_else(|| group_name(model, g, s), |&k| model.part_names[k as usize].clone());
     }
     let best = (0..s.tris.len()).min_by(|&a, &b| {
         let d = |k: usize| solid::closest(p, &s.tris[k]).distance_squared(p);
         d(a).total_cmp(&d(b))
     });
-    best.map_or_else(|| group_name(model, g), |k| model.part_names[s.part[k] as usize].clone())
+    best.map_or_else(|| group_name(model, g, s), |k| model.part_names[s.part[k] as usize].clone())
+}
+
+#[test]
+fn fixed_group_name_uses_input_order_after_releasing_soup() {
+    let model = Model {
+        notes: Default::default(),
+        part_names: vec!["left".into(), "right".into()],
+        movers: vec![],
+        soups: vec![],
+        clips: vec![],
+        skipped: vec![],
+        skins: vec![],
+        flaws: vec![],
+        shown: vec![],
+    };
+    let mut soup = load::Soup::default();
+    for i in (0..64).rev() {
+        let x = DVec3::X * i as f64;
+        soup.tris.push([x, x + DVec3::Y, x + DVec3::Z]);
+        soup.part.push(u32::from(i >= 32));
+    }
+    let borrowed = Solid::new(&soup);
+    let owned = Solid::new(soup);
+    assert_eq!(owned.tris, borrowed.tris);
+    assert_eq!(owned.part, borrowed.part);
+    assert_eq!(owned.part[0], 0, "fixture should reorder triangles");
+    for solid in [&owned, &borrowed] {
+        assert_eq!(group_name(&model, 0, solid), "right");
+        assert_eq!(part_near(&model, solid, 0, DVec3::ZERO), "left");
+    }
+    assert_eq!(group_name(&model, 0, &Solid::default()), "the fixed parts");
 }
 
 /// The joint point two groups share, if one hangs on the other.
@@ -1358,7 +1412,7 @@ fn contact_kept(model: &Model, solids: &[Solid], o: &Options, out: &mut Vec<Find
                     })
                 });
                 if let Some(t) = lost {
-                    let (a, b) = (group_name(model, g), group_name(model, held[0]));
+                    let (a, b) = (group_name(model, g, &solids[g]), group_name(model, held[0], &solids[held[0]]));
                     out.push(Finding {
                         kind: "floating",
                         what: format!("{a} comes off {b}"),

@@ -38,7 +38,7 @@ impl Fits {
         let mut counts = [0u32; 5];
         let mut max = 0;
         for s in sizes {
-            if !s.is_power_of_two() || !(64..=4096).contains(&s) { continue; }
+            if !crate::valid_texture_size(s) { continue; }
             max = max.max(s);
             if s <= 1024 { counts[(s.trailing_zeros() - 6) as usize] += 1; }
         }

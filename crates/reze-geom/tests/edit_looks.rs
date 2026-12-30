@@ -230,3 +230,54 @@ fn filter_keeps_all_mark_combinations_and_never_aliases_reads() {
         );
     }
 }
+
+#[test]
+fn a_selection_step_does_not_disable_the_final_look_filter() {
+    let choose = steps(Act::Faces(Pick::All));
+    let out = edit::apply(&[(sheet(), None)], &choose[..1], Some(&look(1))).unwrap();
+    out.validate().unwrap();
+    assert_eq!(out.indices.len(), 1);
+    assert_eq!(out.mat_slots, [0x8001]);
+    assert_eq!(out.positions.len(), 3);
+}
+
+#[test]
+fn only_uses_the_looks_left_after_the_last_paint() {
+    let of = [(sheet(), None)];
+    let paint = steps(Act::Paint(3));
+    let err = edit::apply(&of, &paint, Some(&look(1))).unwrap_err();
+    assert!(err.message.contains("no face"));
+    let out = edit::apply(&of, &paint, Some(&look(3))).unwrap();
+    out.validate().unwrap();
+    let mut tags = out.mat_slots;
+    tags.sort_unstable();
+    assert_eq!(tags, [0x0043, 0x8003]);
+}
+
+#[test]
+fn only_filters_all_sources_and_the_base_look() {
+    let mut right = sheet();
+    for p in &mut right.positions {
+        p[0] += 2.;
+    }
+    let of = [(sheet(), Some(5)), (right, Some(1))];
+    for (only, expected, x) in [
+        (look(5), 5, 0.),
+        (
+            OnlyLook {
+                paint: None,
+                others: vec![5],
+            },
+            1,
+            2.,
+        ),
+    ] {
+        let out = edit::apply(&of, &[], Some(&only)).unwrap();
+        out.validate().unwrap();
+        assert_eq!(out.indices.len(), 2);
+        assert!(out.mat_slots.iter().all(|s| s & PAINT_BITS == expected));
+        assert_eq!(out.bounds(), ([x, 0., 0.], [x + 1., 1., 0.]));
+    }
+    let err = edit::apply(&of, &[], Some(&look(7))).unwrap_err();
+    assert!(err.message.contains("no face"));
+}

@@ -367,7 +367,7 @@ fn viewer_labels_fit_high_dpi_and_bound_long_names() {
 fn run(args: &[String], compile: Compile) -> Res<()> {
     let start = Instant::now();
     let mut x = Extra { play: false, no_focus: false, close_after: None, save: None, keys: String::new() };
-    let o = shot::options(args, |a, value| {
+    let mut o = shot::options(args, |a, value| {
         match a {
             "--play" => x.play = true,
             "--no-focus" => x.no_focus = true,
@@ -383,6 +383,8 @@ fn run(args: &[String], compile: Compile) -> Res<()> {
         reze_files::check(to).map_err(|e| e.to_string())?;
     }
     let (mut gpu, mut scene, edge, limits) = shot::open(&o, compile)?;
+    // Manual reread and watcher reloads must use the same adapter cap.
+    o.texture_pixels = limits.texture_pixels;
     let mut moment = shot::moment(&scene.model, &o.clip, o.at)?;
     // Frame the same pose the viewer will first show, even for --play without --clip.
     if x.play && moment.is_none() {

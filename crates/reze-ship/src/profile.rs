@@ -166,6 +166,9 @@ pub fn parse(text: &str) -> Result<Profile, String> {
         return Err("normal_format = \"ktx2_bc5\" needs layout = \"kit\": BC5 pictures are not allowed inside a .glb".into());
     }
     for (name, k) in &p.kind {
+        if !k.max_error.is_finite() || k.max_error < 0.0 {
+            return Err(format!("kind.{name}.max_error must be finite and nonnegative"));
+        }
         if k.lods.first() != Some(&1.0) || k.lods.windows(2).any(|w| !(w[1] > 0.0 && w[1] < w[0])) {
             return Err(format!("kind.{name}.lods must start at 1.0 and fall, for example [1.0, 0.4, 0.1]"));
         }

@@ -150,6 +150,52 @@ pub(crate) fn rust(x: &Ctx, u: f32, v: f32) -> Px {
     }
 }
 
+/// A dry film pulls apart before flakes of paint come loose. The exposed
+/// steel and primer sit below the paint, with a raised lip on each side.
+pub(crate) fn cracked_paint(x: &Ctx, u: f32, v: f32) -> Px {
+    let [u, v] = [u, v].map(noise_coord);
+    let aged = sm(0.31, 0.66, x.f(u, v, 0.079, 4, 71));
+    let fleck = x.f(u, v, 0.0047, 3, 72);
+    let micro = grain(x, u, v, 0.0011, 73);
+    // Bend the crack network at two scales. Uneven adhesion leaves some
+    // patches unbroken while neighbouring ones split into smaller flakes.
+    let (u, v) = x.warp(u, v, 0.008, 0.0045, 74);
+    let (u, v) = x.warp(u, v, 0.0012, 0.00065, 76);
+    let plate = x.cells(u, v, 0.012, 0.010, 1.0, 78);
+    let distance = 0.5 * plate.edge * x.repeat / x.n(0.011) as f32;
+    let stress = aged * 0.65 + fleck * 0.35 + micro * 0.2;
+    let split = sm(0.28, 0.55, stress);
+    let lost = sm(0.735, 0.84, 0.40 * aged + 0.6 * fleck + 0.3 * micro + 0.37 * (plate.d1 - 0.5));
+    let width = 0.000075 + 0.00019 * stress + 0.00096 * lost * lost;
+    // Integrate a narrow line over a texel so sub-pixel fissures fade
+    // instead of turning into dotted black strokes at a distance.
+    let line = |d: f32, w: f32| {
+        let aa = x.texel_m.max(0.00004);
+        let end = 0.5 * (w + aa);
+        (1.0 - sm(0.5 * (w - aa).abs(), end, d)) * (w / aa).min(1.0)
+    };
+    let fine = if aged > 0.55 {
+        let sub = x.cells(u, v, 0.0041, 0.0056, 1.0, 79);
+        let d = 0.5 * sub.edge * x.repeat / x.n(0.0048) as f32;
+        line(d, 0.000073) * sm(0.55, 0.95, aged) * sm(0.33, 0.63, fleck)
+    } else { 0.0 };
+    let gap = line(distance, width) * split;
+    let bare = sm(0.32, 0.84, lost) * gap;
+    let primer = line(distance, width + 0.00032) * lost;
+    let lip = line(distance, width + 0.00087) * split * (1.0 - gap);
+    let paint = mix(x.a, [0.75, 0.74, 0.68], 0.18 * aged);
+    let paint = mul(paint, 1.0 + 0.12 * (fleck - 0.5) + 0.12 * micro);
+    let under = mix(mul(x.b, 0.56 + 0.32 * fleck), [0.46, 0.42, 0.33], 0.3);
+    let c = mix(mul(paint, 1.0 + 0.14 * lip), under, primer);
+    let c = mul(c, 1.0 - 0.72 * gap.max(fine * 0.7));
+    Px {
+        c: mix(c, mul(x.b, 0.46 + 0.35 * fleck + 0.35 * micro), bare),
+        h: (0.56 + 0.24 * lip + 0.06 * micro - 0.42 * gap - 0.19 * fine - 0.09 * primer).clamp(0.0, 1.0),
+        r: (0.29 + 0.22 * aged + 0.08 * micro + 0.31 * gap + 0.14 * fine - 0.36 * bare).clamp(0.1, 0.95),
+        m: bare,
+    }
+}
+
 pub(crate) fn chipped_paint(x: &Ctx, u: f32, v: f32) -> Px {
     let (wu, wv) = x.warp(u, v, 0.022, 0.016, 1);
     let (su, sv) = x.warp(wu, wv, 0.004, 0.0025, 30);
@@ -192,9 +238,64 @@ pub(crate) fn chipped_paint(x: &Ctx, u: f32, v: f32) -> Px {
     }
 }
 
+/// Handled brass with thin tarnish and occasional thicker, dull oxide.
+/// The first colour is the rubbed metal and the second the deposit.
+pub(crate) fn aged_brass(x: &Ctx, u: f32, v: f32) -> Px {
+    let touched = grain(x, u, v, 0.055, 1);
+    let bloom = grain(x, u, v, 0.012, 2);
+    let speckle = grain(x, u, v, 0.0016, 3);
+    let fine = x.streak(u, v, 0.012, 0.00055, 4) - 0.5;
+    // Short scoring reveals the metal again. A line below one texel is
+    // attenuated by strokes() so previews do not acquire heavy gouges.
+    let rubbed = strokes(x, u, v, 0.009, 1.1, 0.00018, 0.0, 0.72, 0.48, 5);
+    let age = touched + 0.74 * bloom + 0.5 * speckle - 0.35 * rubbed;
+    let film = sm(-0.18, 0.34, age);
+    let oxide = sm(0.29, 0.41, age);
+    let metal = mul(x.a, 1.0 - 0.40 * film + 0.22 * fine + 0.12 * rubbed);
+    Px {
+        c: mix(metal, mul(x.b, 0.9 + 0.45 * speckle), oxide),
+        h: (0.50 + 0.24 * fine + 0.18 * speckle - 0.32 * rubbed + 0.24 * oxide).clamp(0.0, 1.0),
+        r: (0.22 + 0.30 * film + 0.27 * oxide + 0.14 * fine - 0.08 * rubbed).clamp(0.14, 0.94),
+        m: 1.0 - oxide,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cracked_paint_keeps_lifted_edges_and_exposes_the_second_color_below_them() {
+        let info = crate::mat::info("cracked_paint").expect("named finish");
+        let x = Ctx {
+            a: [0.72, 0.12, 0.05], b: [0.1, 0.4, 0.8], repeat: info.repeat,
+            seed: 21, texel_m: info.repeat / 4096.0,
+        };
+        let (mut runs, mut exposed, mut raised, mut grooves) = (0, 0, 0, 0);
+        // Cross the film at the same sampling rate as a 4K bake.
+        for j in 0..8 {
+            let mut in_gap = false;
+            for i in 0..4096 {
+                let (u, v) = (i as f32 / 4096., (j as f32 + 0.25) / 8.);
+                let p = crate::mat::texel(info.name, &x, u, v);
+                for f in [p.c[0], p.c[1], p.c[2], p.h, p.r, p.m] {
+                    assert!((0.0..=1.0).contains(&f));
+                }
+                if p.m > 0.9 {
+                    assert!(p.h < 0.35 && p.c[2] > p.c[0]);
+                    exposed += 1;
+                }
+                if p.h > 0.68 && p.m < 0.1 { raised += 1; }
+                let gap = p.h < 0.38 && p.r > 0.55 && p.m < 0.1;
+                if gap && !in_gap { runs += 1; }
+                if gap { grooves += 1; }
+                in_gap = gap;
+            }
+        }
+        assert!(exposed > 20 && exposed < 4096, "{exposed} bare texels");
+        assert!(raised > 100 && runs > 24 && grooves < 4096,
+            "{raised} lifted texels, {runs} gaps over {grooves} texels");
+    }
 
     #[test]
     fn stroke_edges_match_the_original_at_both_cache_thresholds() {

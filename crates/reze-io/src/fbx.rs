@@ -60,9 +60,11 @@ fn material(model: &mut Model, m: &ufbx::Material, dir: &Path, files: &mut Textu
     out
 }
 
-/// One prim for each material part; vertices are shared where position, normal and uv agree.
+/// One prim for each material part. Only share vertices whose corner attributes agree.
 fn prims(m: &ufbx::Mesh, materials: &[usize]) -> Vec<Prim> {
     let skin = m.skin_deformers.iter().next();
+    let uv1 = m.uv_sets.iter().nth(1).map(|set| &set.vertex_uv).filter(|uv| uv.exists);
+    let uv = |t: &ufbx::Vec2| [t.x as f32, 1.0 - t.y as f32];
     m.material_parts
         .iter()
         .enumerate()
@@ -82,9 +84,19 @@ fn prims(m: &ufbx::Mesh, materials: &[usize]) -> Vec<Prim> {
                         if m.vertex_normal.exists { m.vertex_normal.indices[c] } else { 0 },
                         if m.vertex_uv.exists { m.vertex_uv.indices[c] } else { 0 },
                     ];
+                    // Compare values rather than indices for the optional layers.
+                    // Direct FBX data can repeat a value at each triangle corner.
+                    let chart = uv1.map(|layer| uv(&layer[c]));
+                    let paint = m.vertex_color.exists.then(|| {
+                        let v = m.vertex_color[c];
+                        [v.x, v.y, v.z, v.w].map(|x| x as f32)
+                    });
+                    let matches = |i: usize| keys[i] == key
+                        && chart.is_none_or(|t| p.uvs1[i] == t)
+                        && paint.is_none_or(|c| p.colors[i] == c);
                     let slot = key[0] as usize;
                     let mut at = head[slot];
-                    while at != u32::MAX && keys[at as usize] != key {
+                    while at != u32::MAX && !matches(at as usize) {
                         at = next[at as usize];
                     }
                     if at == u32::MAX {
@@ -100,8 +112,13 @@ fn prims(m: &ufbx::Mesh, materials: &[usize]) -> Vec<Prim> {
                             p.normals.push(if v == glam::DVec3::ZERO { [0.0, 1.0, 0.0] } else { v.as_vec3().to_array() });
                         }
                         if m.vertex_uv.exists {
-                            let t = m.vertex_uv.values[key[2] as usize];
-                            p.uvs.push([t.x as f32, 1.0 - t.y as f32]);
+                            p.uvs.push(uv(&m.vertex_uv.values[key[2] as usize]));
+                        }
+                        if let Some(t) = chart {
+                            p.uvs1.push(t);
+                        }
+                        if let Some(c) = paint {
+                            p.colors.push(c);
                         }
                         if let Some(skin) = skin {
                             let (mut joints, mut weights) = ([0u16; 4], [0.0f32; 4]);
@@ -204,8 +221,8 @@ pub fn load(path: &Path, options: Options) -> Result<Model, String> {
         (!scene.blend_deformers.is_empty(), "shape keys are not carried over"),
         (!scene.lights.is_empty(), "lights are not carried over"),
         (!scene.cameras.is_empty(), "cameras are not carried over"),
-        (scene.meshes.iter().any(|m| m.vertex_color.exists), "vertex colors are not carried over"),
-        (scene.meshes.iter().any(|m| m.uv_sets.len() > 1), "only the first UV map is carried over"),
+        (scene.meshes.iter().any(|m| m.color_sets.len() > 1), "only the first vertex color layer is carried over"),
+        (scene.meshes.iter().any(|m| m.uv_sets.len() > 2), "only the first two UV maps are carried over"),
         (scene.meshes.iter().any(|m| m.skin_deformers.iter().next().is_some_and(|s| s.max_weights_per_vertex > 4)), "skin weights beyond the 4 strongest are dropped"),
     ] {
         if lost {

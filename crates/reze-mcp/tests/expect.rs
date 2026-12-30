@@ -90,3 +90,34 @@ fn a_cut_that_misses_is_told() {
     let said = made("missed", "part a = box(40mm,40mm,40mm) - (cylinder(4mm,60mm) |> move(x: 100mm))\n");
     assert!(said.contains("this cut removes nothing"), "{said}");
 }
+
+#[test]
+fn a_thin_leaf_keeps_its_thickness_tolerance_and_edit_delta() {
+    let out = std::env::temp_dir().join(format!("reze-leaf-{}.glb", std::process::id()));
+    let mut s = Server::default();
+    let script = "# expect body: size z 0.04mm +-0.001mm\nlet thickness = 0.025mm\nshow box(20mm,10mm,thickness)";
+    let made = call(&mut s, "make", json!({"script":script, "out":out, "picture":false}));
+    let note = "measured 0.000025 m, want 0.00004 m (-0.015 mm, allowed 0.001 mm)";
+    assert!(made.contains("size x y z: 0.02 0.01 0.000025 m") && made.contains(note), "{made}");
+    let checked = call(&mut s, "check", json!({}));
+    assert!(checked.contains(note), "{checked}");
+    let part = call(&mut s, "measure", json!({"part":"body"}));
+    assert!(part.contains("from (-0.01, -0.005, -0.0000125) to (0.01, 0.005, 0.0000125)"), "{part}");
+    let edit = call(&mut s, "edit", json!({"name":"thickness", "code":"0.04mm", "picture":false}));
+    assert!(edit.contains("expect: 1 of 1 hold") && edit.contains("size z +0.015 mm"), "{edit}");
+    std::fs::remove_file(out).unwrap();
+}
+
+#[test]
+fn a_small_clearance_has_distinct_endpoints() {
+    let out = std::env::temp_dir().join(format!("reze-fit-{}.glb", std::process::id()));
+    let mut s = Server::default();
+    let script = "part left = box(1mm,1mm,1mm)\npart right = box(1mm,1mm,1mm) |> move(x:1.02mm)";
+    call(&mut s, "make", json!({"script":script, "out":out, "picture":false}));
+    let gap = call(&mut s, "measure", json!({"gap":["left","right"]}));
+    assert!(gap.contains("gap 0.00002 m, from (0.0005,") && gap.contains("to (0.00052,"), "{gap}");
+    assert!(gap.contains("x 0.00002 apart"), "{gap}");
+    let at = call(&mut s, "measure", json!({"at":[0.00051,0.,0.]}));
+    assert_eq!(at.matches("0.00001 m from its surface").count(), 2, "{at}");
+    std::fs::remove_file(out).unwrap();
+}

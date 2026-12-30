@@ -48,6 +48,10 @@ fn figure(x: &Ctx, u: f32, v: f32, across: f32, id: f32, knot: Option<(f32, f32)
 }
 
 pub(crate) fn wood(x: &Ctx, u: f32, v: f32) -> Px {
+    wood_at(x, u, v)(x)
+}
+
+pub(crate) fn wood_at(x: &Ctx, u: f32, v: f32) -> impl Fn(&Ctx) -> Px {
     let across = v * x.repeat;
     // a couple of knots to the tile
     let bands = x.n(0.33);
@@ -80,12 +84,14 @@ pub(crate) fn wood(x: &Ctx, u: f32, v: f32) -> Px {
     let fleck = x.streak(u, v, 0.05, 0.004, 2) - 0.5;
     let micro = grain(x, u, v, 0.0012, 3);
     let scratch = strokes(x, u, v, 0.045, 1.2, 0.00025, 0.2, PI, 0.4, 4);
-    let mut c = mix(x.a, x.b, (late * 0.8 + pore * 0.3).min(1.0));
-    c = mul(c, 1.0 + broad * 0.09 + fleck * 0.26 + micro * 0.22);
-    c = mix(c, mul(x.b, 0.5), core * 0.85);
-    c = mix(c, mul(x.a, 1.35), scratch * 0.45);
-    Px {
-        c,
+    let tone = (late * 0.8 + pore * 0.3).min(1.0);
+    let light = 1.0 + broad * 0.09 + fleck * 0.26 + micro * 0.22;
+    move |dye| Px {
+        c: {
+            let c = mul(mix(dye.a, dye.b, tone), light);
+            let c = mix(c, mul(dye.b, 0.5), core * 0.85);
+            mix(c, mul(dye.a, 1.35), scratch * 0.45)
+        },
         h: (0.6 + late * 0.22 - pore * 0.3 + micro * 0.2 - scratch * 0.25 - core * 0.1).clamp(0.0, 1.0),
         r: (0.5 - late * 0.14 + pore * 0.22 + broad * 0.08 + micro * 0.2 + scratch * 0.15 - core * 0.12)
             .clamp(0.2, 0.9),

@@ -129,3 +129,30 @@ fn the_folder_holds_eight_full_packs_of_large_models() {
     let limits = Limits { pack: 1 << 30, ..Default::default() };
     assert!(limits.folder >= 8 * limits.pack, "{} packs", limits.folder / limits.pack);
 }
+
+#[test]
+fn the_current_entry_limit_applies_to_local_and_borrowed_meshes() {
+    let d = folder("entry-limit");
+    let open = |name: &str, entry| {
+        DiskCache::open(&d, name.as_ref(), Limits { entry, ..Default::default() }).unwrap()
+    };
+    let (large, small) = ([1; 32], [2; 32]);
+    let original = open("original.rz", 1 << 20);
+    original.put(large, &mesh(1), &[], Duration::from_millis(5));
+    original.put(small, &MeshData::default(), &[], Duration::from_millis(5));
+    original.close();
+    drop(original);
+
+    for name in ["original.rz", "copy.rz"] {
+        let limited = open(name, 8 << 10);
+        assert!(limited.get(&large).is_none(), "{name}");
+        assert_eq!(limited.get(&small).unwrap().0, MeshData::default());
+        limited.close();
+    }
+    // A stricter budget must not invalidate the original record.
+    for name in ["original.rz", "copy.rz"] {
+        let restored = open(name, 1 << 20);
+        assert_eq!(restored.get(&large).unwrap().0, mesh(1), "{name}");
+    }
+    std::fs::remove_dir_all(d).unwrap();
+}

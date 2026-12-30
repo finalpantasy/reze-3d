@@ -542,6 +542,10 @@ impl Gpu {
     }
 
     pub(crate) fn check_texture_support(&self, model: &Model) -> Res<()> {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        if let Some(t) = model.textures.iter().find(|t| t.width.max(t.height) > limit) {
+            return Err(format!("{}x{} texture exceeds the {limit} pixel edge limit of card '{}'", t.width, t.height, self.name));
+        }
         check_texture_formats(&self.name, self.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC), &model.textures)
     }
 
@@ -573,7 +577,9 @@ impl Gpu {
         let shapes = self.upload(&shape_bytes(&model), U::STORAGE)?;
         let placed = self.upload(&vec![0; pose.placed.len() * std::mem::size_of::<Placed>()], U::STORAGE)?;
         let joints = self.upload(&vec![0; pose.joints.len() * 48], U::STORAGE)?;
-        let views: Vec<wgpu::TextureView> = model.textures.iter().map(|t| {
+        let texture_bytes: u64 = model.textures.iter().map(|t| t.bytes()).sum();
+        let mut pending = 0;
+        let views = model.textures.iter_mut().map(|t| {
             use wgpu::TextureFormat as T;
             let color = t.role.is_color();
             let format = match t.form {
@@ -583,11 +589,31 @@ impl Gpu {
                 Form::Bc5 => T::Bc5RgUnorm,
                 Form::Bc7 => if color { T::Bc7RgbaUnormSrgb } else { T::Bc7RgbaUnorm },
             };
-            let mut d = flat_texture(t.width, t.height, 1, format, wgpu::TextureUsages::TEXTURE_BINDING);
+            let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+            let mut d = flat_texture(t.width, t.height, 1, format, usage);
             d.mip_level_count = t.levels.len() as u32;
-            self.device.create_texture_with_data(&self.queue, &d, wgpu::util::TextureDataOrder::MipMajor, &t.levels.concat()).create_view(&Default::default())
-        }).collect();
-        let texture_bytes: u64 = model.textures.iter().map(|t| t.bytes()).sum();
+            let texture = self.device.create_texture(&d);
+            // Release each source mip as soon as it has been queued. An 8K
+            // RGBA8 chain alone would cost 341 MiB to concatenate.
+            for (i, data) in std::mem::take(&mut t.levels).into_iter().enumerate() {
+                let mip = i as u32;
+                let size = d.mip_level_size(mip).ok_or("invalid texture level")?;
+                texture_rows(format, size, &data, |y, part, layout, extent| {
+                    if pending + part.len() > TEXTURE_BATCH {
+                        self.queue.submit([]);
+                        self.wait()?;
+                        pending = 0;
+                    }
+                    let mut to = texture.as_image_copy();
+                    to.mip_level = mip;
+                    to.origin.y = y;
+                    self.queue.write_texture(to, part, layout, extent);
+                    pending += part.len();
+                    Ok(())
+                })?;
+            }
+            Ok(texture.create_view(&Default::default()))
+        }).collect::<Res<Vec<_>>>()?;
         let bytes = words.size() + short.size() + long.size() + texture_bytes + mats.size() + shapes.size() + placed.size() + joints.size();
         let base = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.layouts[0], entries: &[
             wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &self.eyes, offset: 0, size: NonZeroU64::new(std::mem::size_of::<Eye>() as u64) }) },
@@ -613,7 +639,6 @@ impl Gpu {
             model.words = Vec::new();
         }
         (model.short, model.long) = (Vec::new(), Vec::new());
-        model.textures.iter_mut().for_each(|t| t.levels = Vec::new());
         let bounds = pose.bounds();
         let triangles = pose.placed.iter().map(|p| model.prims[p.prim as usize].triangles).sum();
         let mut s = Scene { model, pose, bounds, triangles, floor: floor.unwrap_or(bounds.lo.y), draws: Vec::new(), words, shapes, placed, joints, short, long, base, materials, bytes };
@@ -1046,6 +1071,39 @@ fn bind(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEnt
     wgpu::BindGroupEntry { binding, resource }
 }
 
+const TEXTURE_BATCH: usize = 32 << 20;
+
+// A compressed mip occupies complete blocks even when its logical size is
+// 1x1. Layout strides count block rows, while origins and extents use texels.
+fn texture_rows(
+    format: wgpu::TextureFormat,
+    size: wgpu::Extent3d,
+    data: &[u8],
+    mut send: impl FnMut(u32, &[u8], wgpu::TexelCopyBufferLayout, wgpu::Extent3d) -> Res<()>,
+) -> Res<()> {
+    let physical = size.physical_size(format);
+    let (bw, bh) = format.block_dimensions();
+    let stride = physical.width / bw * format.block_copy_size(None).ok_or("unknown texture block size")?;
+    let rows = physical.height / bh;
+    if stride == 0 || rows == 0 || u64::from(rows) * u64::from(stride) != data.len() as u64 {
+        return Err(format!("invalid {:?} texture level {}x{} ({} bytes)", format, size.width, size.height, data.len()));
+    }
+    let stride = stride as usize;
+    let batch = (TEXTURE_BATCH / stride).max(1) * stride;
+    let mut y = 0;
+    for part in data.chunks(batch) {
+        let lines = (part.len() / stride) as u32;
+        let layout = wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(stride as u32),
+            rows_per_image: Some(lines),
+        };
+        send(y, part, layout, wgpu::Extent3d { height: lines * bh, ..physical })?;
+        y += lines * bh;
+    }
+    Ok(())
+}
+
 fn flat_texture(width: u32, height: u32, layers: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::TextureDescriptor<'static> {
     wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width, height, depth_or_array_layers: layers }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] }
 }
@@ -1207,6 +1265,34 @@ mod material_sampler_tests {
 #[cfg(test)]
 mod complex_4k_preview_tests {
     use super::*;
+    #[test]
+    fn upload_strips_cover_physical_block_rows_once() {
+        use wgpu::TextureFormat as F;
+        for (format, w, h, stride, rows, block) in [
+            (F::Rgba8UnormSrgb, 8191, 1026, 32764, 1026, 1),
+            (F::Bc1RgbaUnorm, 2, 1, 8, 1, 4),
+            (F::Bc3RgbaUnormSrgb, 19, 9, 80, 3, 4),
+            (F::Bc5RgUnorm, 1, 9, 16, 3, 4),
+            (F::Bc7RgbaUnorm, 9, 1, 48, 1, 4),
+        ] {
+            let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+            let data = vec![1u8; (rows * stride) as usize];
+            let mut used = 0;
+            texture_rows(format, size, &data, |y, part, layout, extent| {
+                assert!(part.len() <= TEXTURE_BATCH);
+                assert_eq!(part.as_ptr(), data[used..].as_ptr());
+                assert_eq!(y, used as u32 / stride * block);
+                assert_eq!(extent.width, w.next_multiple_of(block));
+                assert_eq!(extent.height, part.len() as u32 / stride * block);
+                assert_eq!(layout.bytes_per_row, Some(stride));
+                assert_eq!(layout.rows_per_image, Some(extent.height / block));
+                used += part.len();
+                Ok(())
+            }).unwrap();
+            assert_eq!(used, data.len());
+            assert!(texture_rows(format, size, &data[1..], |_, _, _, _| unreachable!()).is_err());
+        }
+    }
     #[test]
     fn shared_upload_guard_refuses_unsupported_bc() {
         use crate::texture::Role;

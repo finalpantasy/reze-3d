@@ -1,5 +1,5 @@
 //! Texture sizes from real size: pixels per metre of surface, never larger than the source.
-use crate::glb::{for_each, list, named_texture_slots, Doc};
+use crate::glb::{for_each, list, named_texture_slots, texture_infos, Doc};
 use crate::profile::Kind;
 use crate::scene::Scene;
 use rayon::prelude::*;
@@ -90,41 +90,107 @@ pub(crate) fn split_roles(d: &mut Doc) -> Result<(), String> {
     Ok(())
 }
 
-pub fn plan(d: &Doc, scene: &Scene, kind: &Kind, metres_per_unit: f64) -> Result<Vec<Image>, String> {
-    // surface area and UV area per material, at full detail
-    let mut areas = vec![(0.0f64, 0.0f64); list(&d.json, "materials").len()];
+/// Each texture binding can select a different set, even in a single material.
+struct Binding {
+    image: usize,
+    set: u64,
+    area_scale: f64,
+}
+
+/// UV coverage before a slot's own transform. The scene's first UV channel
+/// has already been scaled for simplification on raw integer meshes. Read
+/// those stored values once per set to avoid applying a different slot's scale.
+fn uv_area(d: &Doc, p: &crate::scene::Prim, attrs: &Value, set: u64) -> Result<f64, String> {
+    let key = format!("TEXCOORD_{set}");
+    let Some(id) = attrs[&key].as_u64() else {
+        // Missing UV0 has its own rule in the ship report.
+        if set == 0 { return Ok(0.0); }
+        return Err(format!("a textured mesh needs {key} but does not have it"));
+    };
+    let acc = &d.json["accessors"][id as usize];
+    if acc["type"] != "VEC2" {
+        return Err(format!("{key} must contain two numbers per vertex"));
+    }
+    let stored;
+    let coords = if set == 0 && (acc["componentType"] == 5126 || acc["normalized"] == true) {
+        p.uvs.as_slice()
+    } else {
+        stored = d.floats(id as usize)?.0;
+        stored.as_chunks::<2>().0
+    };
+    if coords.len() != p.positions.len() {
+        return Err(format!("{key} has {} pairs for {} vertices", coords.len(), p.positions.len()));
+    }
+    Ok(p.indices.chunks_exact(3).map(|t| {
+        let [a,b,c] = std::array::from_fn(|k| glam::Vec2::from(coords[t[k] as usize]));
+        (b - a).perp_dot(c - a).abs() as f64
+    }).sum())
+}
+
+/// UV area per square metre. The ratio cancels the triangle area factor 1/2.
+/// Plan for the least dense actual use of a shared image, so a small copy or
+/// a different material cannot reduce the detail on a larger panel.
+fn coverage(d: &Doc, scene: &Scene, metres: f64) -> Result<BTreeMap<usize, (f64, MapRole)>, String> {
+    let mut uses = BTreeMap::new();
+    let mut materials = Vec::new();
+    for m in list(&d.json, "materials") {
+        let mut bindings = Vec::new();
+        texture_infos(&mut m.clone(), &mut |slot, info| {
+            let Some(t) = info["index"].as_u64() else { return };
+            let tex = &d.json["textures"][t as usize];
+            let Some(index) = tex["source"].as_u64().or_else(|| tex.pointer("/extensions/KHR_texture_basisu/source").and_then(Value::as_u64)) else { return };
+            let image = index as usize;
+            let transform = &info["extensions"]["KHR_texture_transform"];
+            let set = transform["texCoord"].as_u64().or_else(|| info["texCoord"].as_u64()).unwrap_or(0);
+            // Offset and rotation do not change area. Reflection changes its sign only.
+            let scale = |i: usize| transform["scale"][i].as_f64().unwrap_or(1.0);
+            bindings.push(Binding { image, set, area_scale: (scale(0) * scale(1)).abs() });
+            uses.entry(image).or_insert((0.0, role(slot)));
+        });
+        materials.push(bindings);
+    }
+    let mut largest = BTreeMap::<(usize, usize), f64>::new();
     for n in &scene.nodes {
-        for p in n.mesh.map_or(&[][..], |m| &scene.meshes[m]) {
-            let Some(area) = p.material.and_then(|m| areas.get_mut(m)) else { continue };
-            if p.uvs.is_empty() {
-                continue;
-            }
+        let Some(mesh) = n.mesh else { continue };
+        for (pi, p) in scene.meshes[mesh].iter().enumerate() {
+            if p.material.and_then(|m| materials.get(m)).is_none_or(Vec::is_empty) { continue; }
+            let mut area = 0.0;
             for t in p.indices.chunks_exact(3) {
-                let q: [glam::Vec3; 3] = std::array::from_fn(|k| n.world.transform_point3(p.positions[t[k] as usize]));
-                let u: [glam::Vec2; 3] = std::array::from_fn(|k| p.uvs[t[k] as usize].into());
-                area.0 += (q[1] - q[0]).cross(q[2] - q[0]).length() as f64 / 2.0 * metres_per_unit * metres_per_unit;
-                area.1 += (u[1] - u[0]).perp_dot(u[2] - u[0]).abs() as f64 / 2.0;
+                let [a, b, c] = std::array::from_fn(|k| p.positions[t[k] as usize]);
+                let ab = n.world.transform_vector3(b - a);
+                let ac = n.world.transform_vector3(c - a);
+                area += ab.cross(ac).length() as f64;
+            }
+            let entry = largest.entry((mesh, pi)).or_default();
+            *entry = entry.max(area * metres * metres);
+        }
+    }
+    for ((mesh, pi), surface) in largest {
+        let p = &scene.meshes[mesh][pi];
+        let attrs = &d.json["meshes"][mesh]["primitives"][pi]["attributes"];
+        let mut areas = BTreeMap::new();
+        for binding in &materials[p.material.unwrap()] {
+            let area = match areas.entry(binding.set) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => *e.insert(uv_area(d, p, attrs, binding.set)?),
+            };
+            if surface <= 0.0 { continue; }
+            let ratio = area * binding.area_scale / surface;
+            let required = &mut uses.get_mut(&binding.image).unwrap().0;
+            if ratio > 0.0 && (*required == 0.0 || ratio < *required) {
+                *required = ratio;
             }
         }
     }
-    // image -> (surface, UV area, role)
-    let mut uses: BTreeMap<usize, (f64, f64, MapRole)> = BTreeMap::new();
-    for (mi, m) in list(&d.json, "materials").iter().enumerate() {
-        let mut m = m.clone();
-        named_texture_slots(&mut m, &mut |slot, t| {
-            let Some(index) = t.as_u64() else { return };
-            let tex = &d.json["textures"][index as usize];
-            let Some(img) = tex["source"].as_u64().or_else(|| tex.pointer("/extensions/KHR_texture_basisu/source").and_then(Value::as_u64)) else { return };
-            let role = role(slot);
-            let e = uses.entry(img as usize).or_insert((0.0, 0.0, role));
-            e.0 += areas[mi].0;
-            e.1 += areas[mi].1;
-        });
-    }
+    Ok(uses)
+}
+
+pub fn plan(d: &Doc, scene: &Scene, kind: &Kind, metres_per_unit: f64) -> Result<Vec<Image>, String> {
+    let uses = coverage(d, scene, metres_per_unit)?;
     uses.into_iter()
         .collect::<Vec<_>>()
         .into_par_iter()
-        .map(|(index, (surface, uv, role))| {
+        .map(|(index, (ratio, role))| {
             let img = &d.json["images"][index];
             let view = img["bufferView"].as_u64().ok_or("a texture is not inside the .glb; export a self-contained file")?;
             let view = &d.json["bufferViews"][view as usize];
@@ -136,7 +202,7 @@ pub fn plan(d: &Doc, scene: &Scene, kind: &Kind, metres_per_unit: f64) -> Result
             }
             let (width, height, rgba) = decode_png_to_rgba(bytes).map_err(|e| format!("texture {index}: {e}"))?;
             // pixels per metre = sqrt(UV area / surface area) * size
-            let per_pixel = if surface > 0.0 { (uv / surface).sqrt() } else { 0.0 };
+            let per_pixel = ratio.sqrt();
             let fit = |full: u32| {
                 let wanted = if per_pixel > 0.0 { (kind.px_per_m / per_pixel).ceil() } else { full as f64 };
                 let ceiling = (1u32 << full.max(1).ilog2()).min(kind.texture_max);
@@ -150,34 +216,8 @@ pub fn plan(d: &Doc, scene: &Scene, kind: &Kind, metres_per_unit: f64) -> Result
         .collect()
 }
 
-/// Area average; good for shrinking.
-fn resize(img: &Image, w: u32, h: u32) -> Vec<u8> {
-    let (sw, sh) = (img.width as usize, img.height as usize);
-    let mut out = vec![0u8; (w * h * 4) as usize];
-    out.par_chunks_mut(w as usize * 4).enumerate().for_each(|(y, row)| {
-        let (y0, y1) = (y * sh / h as usize, ((y + 1) * sh).div_ceil(h as usize));
-        for x in 0..w as usize {
-            let (x0, x1) = (x * sw / w as usize, ((x + 1) * sw).div_ceil(w as usize));
-            let mut sum = [0u32; 4];
-            for sy in y0..y1 {
-                for sx in x0..x1 {
-                    for k in 0..4 {
-                        sum[k] += img.rgba[(sy * sw + sx) * 4 + k] as u32;
-                    }
-                }
-            }
-            let n = ((y1 - y0) * (x1 - x0)) as u32;
-            let mut px = sum.map(|s| ((s + n / 2) / n) as u8);
-            if img.role == MapRole::Normal {
-                let v = glam::Vec3::new(px[0] as f32, px[1] as f32, px[2] as f32) / 127.5 - glam::Vec3::ONE;
-                let v = (v.normalize_or(glam::Vec3::Z) + glam::Vec3::ONE) * 127.5;
-                px = [v.x.round() as u8, v.y.round() as u8, v.z.round() as u8, px[3]];
-            }
-            row[x * 4..x * 4 + 4].copy_from_slice(&px);
-        }
-    });
-    out
-}
+mod resize;
+use resize::resize;
 
 /// Side of the patches a loss is looked for in: a small sign must not drown in a large plain wall.
 const PATCH: usize = 16;
@@ -219,7 +259,7 @@ pub fn spare(images: &mut [Image], loss: f64, min: u32) {
         // a slope that is off by little already bends a highlight
         let loss = if img.role == MapRole::Normal { loss * 0.5 } else { loss };
         let (w, h) = img.size;
-        let full = resize(img, w, h);
+        let full = if (w, h) == (img.width, img.height) { Cow::Borrowed(&img.rgba) } else { Cow::Owned(resize(img, w, h)) };
         let fits = |(sw, sh): (u32, u32)| sw >= min.min(w) && sh >= min.min(h) && change(&full, w, h, &resize(img, sw, sh), sw, sh) <= loss;
         let mut size = img.size;
         while let Some(next) = [(size.0 / 2, size.1 / 2), (size.0 / 2, size.1), (size.0, size.1 / 2)].into_iter().find(|s| s.0 > 0 && s.1 > 0 && fits(*s)) {

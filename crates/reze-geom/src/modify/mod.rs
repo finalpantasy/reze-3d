@@ -62,6 +62,32 @@ fn budget(tris: usize, what: &str) -> RezeResult<()> {
     }
 }
 
+/// Positive independent scales preserve tangent directions and handedness.
+/// Integer multiples of a tile still meet along the same repeating seams.
+pub(crate) fn tile_uv(
+    mut mesh: MeshData,
+    count: [u32; 2],
+    offset: [f64; 2],
+) -> RezeResult<MeshData> {
+    mesh.validate_uv1()?;
+    if mesh.indices.is_empty() || mesh.uvs.len() != mesh.positions.len() || mesh.uvs.is_empty() {
+        return Err(bad("tile_uv needs an existing UV0 coordinate at each vertex"));
+    }
+    if count.contains(&0) || count.iter().any(|&n| n > (1 << 24)) {
+        return Err(bad("tile_uv needs positive whole counts representable in UV0"));
+    }
+    for uv in &mut mesh.uvs {
+        for k in 0..2 {
+            let value = (uv[k] as f64 * count[k] as f64 + offset[k]) as f32;
+            if !value.is_finite() {
+                return Err(bad("tile_uv produced a non-finite coordinate"));
+            }
+            uv[k] = value;
+        }
+    }
+    Ok(mesh)
+}
+
 pub fn apply(
     base: &MeshData,
     other: Option<&MeshData>,
@@ -135,6 +161,7 @@ pub fn apply(
         Modifier::Slice { point: p, normal } => {
             edit::slice(base, point(p)?, glam::DVec3::from_array(*normal))
         }
+        Modifier::TileUv { count, offset } => tile_uv(base.clone(), *count, *offset),
         Modifier::Wireframe { thickness } => {
             edit::wireframe(base, positive(thickness, "wireframe: thickness")?, warnings)
         }

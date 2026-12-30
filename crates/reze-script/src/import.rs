@@ -145,12 +145,11 @@ pub fn import(
     }
 
     let materials = if matches!(ext.as_str(), "glb" | "gltf") {
-        // A static import bakes every GPU instance into its solids: hold that to the budget first.
-        if json.as_ref().is_some_and(|root| on_nodes(root, "EXT_mesh_gpu_instancing")) {
-            let model = reze_io::load(&path, options).map_err(fail)?;
-            check_model_budget(&model, false, "import", &path, MAX_RIG_IMPORT_BYTES).map_err(fail)?;
-        }
-        match reze_io::capture_script_parts(&path, options).map_err(fail)? {
+        let parts = reze_io::capture_script_parts_with_instance_check(&path, options, |model, image_bytes| {
+            let estimate = estimate_model_bytes(model, false, image_bytes);
+            check_model_budget(estimate, "import", &path, MAX_RIG_IMPORT_BYTES).map(|_| ())
+        }).map_err(fail)?;
+        match parts {
             ScriptImportParts::Legacy(parts) => parts,
             ScriptImportParts::Captured(parts) => {
                 let mut out = Vec::new();
@@ -197,8 +196,13 @@ pub fn import(
                 "emissive": m.emissive,
                 "double_sided": m.double_sided,
             });
-            if m.alpha == "BLEND" {
-                made["alpha_mode"] = json!({"mode": "blend"});
+            match m.alpha {
+                "BLEND" => made["alpha_mode"] = json!(AlphaMode::Blend),
+                "MASK" => made["alpha_mode"] = json!(AlphaMode::Mask { cutoff: m.alpha_cutoff }),
+                _ => {}
+            }
+            if let Some(coat) = m.clearcoat {
+                made["clearcoat"] = json!(coat);
             }
             let clean = sanitize(&format!("{stem}_{}", m.name));
             let textured = [
@@ -327,8 +331,8 @@ fn check_file_budget(path: &Path, max_bytes: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn estimate_model_bytes(model: &reze_io::Model, keep_rig: bool) -> (usize, &'static str) {
-    let img_bytes: usize = model.images.iter().map(|i| i.data.len()).fold(0usize, usize::saturating_add);
+fn estimate_model_bytes(model: &reze_io::Model, keep_rig: bool, captured_image_bytes: usize) -> (usize, &'static str) {
+    let img_bytes: usize = model.images.iter().map(|i| i.data.len()).fold(captured_image_bytes, usize::saturating_add);
     // each node that places a mesh gets its own copy of it
     let mut placed = vec![0usize; model.meshes.len()];
     for mi in model.nodes.iter().filter_map(|n| n.mesh) {
@@ -387,6 +391,42 @@ fn estimate_model_bytes(model: &reze_io::Model, keep_rig: bool) -> (usize, &'sta
     (total, biggest)
 }
 
+/// A script places only the selected scene. Preserve source node indices
+/// for the skin joints and animation channels while pruning dormant bindings.
+fn select_rig_scene(model: &mut reze_io::Model) -> Result<(), String> {
+    if model.scene_nodes.is_empty() {
+        return Ok(());
+    }
+    let selected = |i: usize| model.scene_nodes.get(i).copied().unwrap_or(true);
+    let mut skins = HashMap::new();
+    for (i, n) in model.nodes.iter_mut().enumerate() {
+        if !selected(i) {
+            n.mesh = None;
+            n.skin = None;
+        } else if let Some(si) = n.skin {
+            skins.insert(si, 0);
+        }
+    }
+    for (i, skin) in std::mem::take(&mut model.skins).into_iter().enumerate() {
+        let Some(index) = skins.get_mut(&i) else { continue };
+        if skin.joints.iter().any(|&j| !selected(j)) {
+            return Err(format!("skin '{}' has a joint outside the selected scene", skin.name));
+        }
+        *index = model.skins.len();
+        model.skins.push(skin);
+    }
+    for n in &mut model.nodes {
+        if let Some(i) = n.skin {
+            n.skin = Some(skins[&i]);
+        }
+    }
+    for clip in &mut model.clips {
+        clip.channels.retain(|c| selected(c.node));
+    }
+    model.clips.retain(|c| !c.channels.is_empty());
+    Ok(())
+}
+
 /// Computes world transforms in a single `O(N)` pass over topological `order`
 /// (replaces the `O(N * D)` parent-chain walk in `reze_io::Model::world`).
 fn compute_world(nodes: &[reze_io::Node], order: &[usize]) -> Vec<DMat4> {
@@ -408,13 +448,11 @@ fn on_nodes(root: &Value, extension: &str) -> bool {
 
 /// The estimated memory of the model, or the plain refusal when it is over the budget.
 fn check_model_budget(
-    model: &reze_io::Model,
-    keep_rig: bool,
+    (est_bytes, biggest): (usize, &str),
     what: &str,
     path: &Path,
     max_bytes: usize,
 ) -> Result<usize, String> {
-    let (est_bytes, biggest) = estimate_model_bytes(model, keep_rig);
     if est_bytes > max_bytes {
         return Err(format!(
             "{what} '{}' is estimated at {:.1} MB (mostly {biggest}), over the {:.1} MB import budget; simplify or split the model before importing",
@@ -438,10 +476,14 @@ pub fn import_with_budget(
     check_file_budget(path, max_bytes)?;
     // a rig keeps the file as it is, and `unit` and `up` place the whole of it at the end
     let model = reze_io::load(path, if keep_rig { Options::default() } else { options })?;
-    let est_bytes = check_model_budget(&model, keep_rig, "rigged import", path, max_bytes)?;
+    let estimate = estimate_model_bytes(&model, keep_rig, 0);
+    let est_bytes = check_model_budget(estimate, "rigged import", path, max_bytes)?;
+    let mut model = model;
+    select_rig_scene(&mut model)?;
     let looks = build_model_looks(&model, path, stem)?;
     let look = |prim: &reze_io::Prim| prim.material.and_then(|m| looks.get(m).cloned().flatten());
-    let order = parents_first(&model.nodes);
+    let mut order = parents_first(&model.nodes);
+    order.retain(|&i| model.in_scene(i));
     let world = compute_world(&model.nodes, &order);
 
     if !keep_rig {
@@ -960,7 +1002,7 @@ fn build_model_looks(model: &reze_io::Model, path: &Path, stem: &str) -> Result<
             }
             let alpha_mode = match m.alpha {
                 "BLEND" => AlphaMode::Blend,
-                "MASK" => AlphaMode::Mask { cutoff: 0.5 },
+                "MASK" => AlphaMode::Mask { cutoff: m.alpha_cutoff },
                 _ => AlphaMode::Opaque,
             };
             let def = MaterialDef {
@@ -989,8 +1031,10 @@ fn build_model_looks(model: &reze_io::Model, path: &Path, stem: &str) -> Result<
                 "emissive": m.emissive,
                 "double_sided": m.double_sided,
             });
-            if m.alpha == "BLEND" {
-                made["alpha_mode"] = json!({"mode": "blend"});
+            match m.alpha {
+                "BLEND" => made["alpha_mode"] = json!(AlphaMode::Blend),
+                "MASK" => made["alpha_mode"] = json!(AlphaMode::Mask { cutoff: m.alpha_cutoff }),
+                _ => {}
             }
             let clean = sanitize(&format!("{stem}_{}", m.name));
             let tag = path
@@ -1079,14 +1123,14 @@ fn validate_skin_streams(
             if !ws[k].is_finite() || ws[k] < 0.0 {
                 return Err(format!("skinned mesh '{mesh_name}' vertex {vi} has invalid weight {}", ws[k]));
             }
-            if ws[k] > 1e-6 {
+            if ws[k] > 0.0 {
                 if js[k] as usize >= n_joints {
                     return Err(format!("skinned mesh '{mesh_name}' vertex {vi} joint {} out of range ({n_joints})", js[k]));
                 }
                 sum += ws[k];
             }
         }
-        if sum <= 1e-9 {
+        if sum == 0.0 {
             return Err(format!("skinned mesh '{mesh_name}' vertex {vi} has zero total skin weight"));
         }
     }
@@ -1487,15 +1531,11 @@ mod tests {
         assert!(err.contains("512.0 MB") && err.contains("budget"), "unexpected refusal: {err}");
     }
 
-    /// The textured fixture, with `extension` added to the node that holds its mesh.
-    fn with_node_extension(extension: &str) -> Vec<u8> {
+    fn textured_glb(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
         let glb: &[u8] = include_bytes!("../tests/fixtures/core.glb");
         let n = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let mut doc: Value = serde_json::from_slice(&glb[20..20 + n]).unwrap();
-        let nodes = doc["nodes"].as_array_mut().unwrap();
-        let node = nodes.iter_mut().find(|n| n["mesh"].is_u64()).unwrap();
-        node["extensions"] = json!({ extension: {"light": 0} });
-        doc["extensionsUsed"].as_array_mut().map(|a| a.push(json!(extension)));
+        edit(&mut doc);
         let mut text = serde_json::to_vec(&doc).unwrap();
         text.resize(text.len().next_multiple_of(4), b' ');
         let rest = &glb[20 + n..];
@@ -1506,6 +1546,55 @@ mod tests {
         out.extend(text);
         out.extend(rest);
         out
+    }
+
+    /// The textured fixture, with `extension` added to the node that holds its mesh.
+    fn with_node_extension(extension: &str) -> Vec<u8> {
+        textured_glb(|doc| {
+            let nodes = doc["nodes"].as_array_mut().unwrap();
+            let node = nodes.iter_mut().find(|n| n["mesh"].is_u64()).unwrap();
+            node["extensions"] = json!({ extension: {"light": 0} });
+            doc["extensionsUsed"].as_array_mut().map(|a| a.push(json!(extension)));
+        })
+    }
+
+    #[test]
+    fn instanced_capture_reads_only_images_referenced_by_its_materials() {
+        let dir = std::env::temp_dir().join(format!("reze-instance-images-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("panels.glb");
+        let mut image_bytes = 0;
+        let glb = textured_glb(|doc| {
+            let ext = "EXT_mesh_gpu_instancing";
+            doc["extensionsUsed"] = json!([ext]);
+            // The first three positions also make three distinct translations.
+            doc["nodes"][0]["extensions"] = json!({(ext): {"attributes": {"TRANSLATION": 0}}});
+            for image in doc["images"].as_array().unwrap() {
+                let view = image["bufferView"].as_u64().unwrap() as usize;
+                image_bytes += doc["bufferViews"][view]["byteLength"].as_u64().unwrap() as usize;
+            }
+            doc["images"].as_array_mut().unwrap().push(json!({"uri": "unused.png"}));
+        });
+        std::fs::write(&path, glb).unwrap();
+        let (parts, read) = reze_files::noting(|| import(&dir, "panels.glb", None, None, true, &mut Vec::new()));
+        let parts = parts.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parts.len(), 2);
+        for (recipe, ..) in &parts {
+            assert_eq!(recipe["mesh"]["indices"].as_array().unwrap().len(), 3);
+        }
+        assert!(!read.keys().any(|p| p.ends_with("unused.png")), "{read:?}");
+
+        // Five images are bound to ten material slots. Charge all five, once each.
+        let result = reze_io::capture_script_parts_with_instance_check(&path, Options::default(), |model, bytes| {
+            assert_eq!(bytes, image_bytes);
+            assert_eq!(model.nodes.iter().filter(|n| n.mesh.is_some()).count(), 3);
+            let (base, _) = estimate_model_bytes(model, false, 0);
+            let estimate = estimate_model_bytes(model, false, bytes);
+            assert_eq!(estimate.0, base + image_bytes);
+            check_model_budget(estimate, "import", &path, base).map(|_| ())
+        });
+        assert!(result.err().expect("must refuse before baking").contains("budget"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
